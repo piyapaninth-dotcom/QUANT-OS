@@ -1,5 +1,6 @@
 """SQLAlchemy models. SQLite in dev/test, Postgres in Docker; same models."""
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import JSON, Boolean, DateTime, Integer, String, create_engine, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -19,7 +20,7 @@ class AuditLog(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     actor: Mapped[str] = mapped_column(String(64))
     action: Mapped[str] = mapped_column(String(64), index=True)
-    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
 class RiskDecisionRecord(Base):
@@ -27,8 +28,8 @@ class RiskDecisionRecord(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     trade_id: Mapped[str] = mapped_column(String(64), index=True)
     approved: Mapped[bool] = mapped_column(Boolean)
-    proposal: Mapped[dict] = mapped_column(JSON)
-    decision: Mapped[dict] = mapped_column(JSON)
+    proposal: Mapped[dict[str, Any]] = mapped_column(JSON)
+    decision: Mapped[dict[str, Any]] = mapped_column(JSON)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -65,7 +66,7 @@ def db_ok(s: Session) -> bool:
         return False
 
 
-def audit(s: Session, actor: str, action: str, **detail) -> None:
+def audit(s: Session, actor: str, action: str, **detail: Any) -> None:
     s.add(AuditLog(actor=actor, action=action, detail=detail))
 
 

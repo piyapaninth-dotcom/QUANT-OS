@@ -21,6 +21,6 @@ def max_quantity(risk_budget: Decimal, entry: Decimal, stop: Decimal, taker_fee:
 
 
 def liquidation_price(direction: Direction, entry: Decimal, leverage: int, mmr: Decimal) -> Decimal:
-    # shortcut: isolated-margin, single-bracket approximation; use exchange-reported liq price for live positions (Phase 7).
+    # shortcut: isolated-margin, single-bracket approximation; perpetuals are out of scope for v1 (spot only, D-001).
     inv = Decimal(1) / Decimal(leverage)
     return entry * (1 - inv + mmr) if direction == Direction.LONG else entry * (1 + inv - mmr)

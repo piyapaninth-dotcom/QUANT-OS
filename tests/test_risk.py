@@ -57,8 +57,16 @@ def test_kill_switch_rejects(cfg, portfolio, market):
     assert has(run(cfg, portfolio, market, kill=True), "kill_switch_engaged")
 
 
-def test_live_mode_rejected_when_disabled(cfg, portfolio, market):
-    assert has(run(cfg, portfolio, market, mode=TradingMode.LIVE), "live_trading_disabled")
+@pytest.mark.parametrize("mode", ["LIVE", "TESTNET"])
+def test_non_simulated_mode_rejected(cfg, portfolio, market, mode):
+    # Even a caller that bypasses the TradingMode enum gets no decision at all outside simulation.
+    with pytest.raises(ValueError, match="non-simulated mode"):
+        run(cfg, portfolio, market, mode=mode)
+
+
+@pytest.mark.parametrize("mode", list(TradingMode))
+def test_simulated_modes_allowed(cfg, portfolio, market, mode):
+    assert run(cfg, portfolio, market, mode=mode).approved
 
 
 def test_duplicate_trade_id(cfg, portfolio, market):

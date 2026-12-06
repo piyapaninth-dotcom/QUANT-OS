@@ -12,12 +12,14 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class TradingMode(StrEnum):
+    """Every mode is simulated. Live/testnet exchange execution does not exist (docs/DECISIONS.md D-002)."""
     DEV = "DEV"
     BACKTEST = "BACKTEST"
-    TESTNET = "TESTNET"
     PAPER = "PAPER"
-    SHADOW = "SHADOW"
-    LIVE = "LIVE"
+
+
+# The risk engine rejects anything not in here, even if a caller bypasses the enum.
+SIMULATED_MODES = frozenset(TradingMode)
 
 
 class Settings(BaseSettings):
@@ -25,31 +27,17 @@ class Settings(BaseSettings):
 
     app_env: str = "dev"  # dev | test | prod
     trading_mode: TradingMode = TradingMode.PAPER
-    live_trading_enabled: bool = False
     database_url: str = f"sqlite:///{ROOT / 'tradeplat.db'}"
     risk_config_path: Path = ROOT / "config" / "risk.toml"
     operator_token: SecretStr | None = None
     log_level: str = "INFO"
-
-    binance_testnet_api_key: SecretStr | None = None
-    binance_testnet_api_secret: SecretStr | None = None
-    binance_live_api_key: SecretStr | None = None
-    binance_live_api_secret: SecretStr | None = None
+    # AI research provider only (Milestone 8). No exchange trading credentials exist in this app.
     anthropic_api_key: SecretStr | None = None
-
-    @model_validator(mode="after")
-    def _guard(self):
-        if self.app_env == "test" and (self.binance_live_api_key or self.binance_live_api_secret):
-            raise ValueError("APP_ENV=test must not have live Binance credentials")
-        if self.trading_mode == TradingMode.LIVE and not self.live_trading_enabled:
-            raise ValueError("TRADING_MODE=LIVE requires LIVE_TRADING_ENABLED=true")
-        return self
 
 
 class RiskConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    live_trading_enabled: bool
     max_risk_per_trade_pct: Decimal
     max_daily_loss_pct: Decimal
     max_weekly_loss_pct: Decimal
@@ -71,7 +59,7 @@ class RiskConfig(BaseModel):
     sha256: str  # hash of the file bytes, stored with every risk decision
 
     @model_validator(mode="after")
-    def _sane(self):
+    def _sane(self) -> "RiskConfig":
         if "price" not in self.max_data_age_seconds or "default" not in self.max_data_age_seconds:
             raise ValueError("max_data_age_seconds needs 'price' and 'default'")
         if self.max_leverage < 1:

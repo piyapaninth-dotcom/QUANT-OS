@@ -106,7 +106,7 @@ class TradeProposal(Strict):
     approval_status: ApprovalStatus = ApprovalStatus.PENDING
 
     @model_validator(mode="after")
-    def _check(self):
+    def _check(self) -> "TradeProposal":
         if self.timeframe not in INTERVALS:
             raise ValueError(f"unsupported timeframe {self.timeframe}")
         e, s, t = self.proposed_entry, self.proposed_stop_loss, self.proposed_take_profit

@@ -5,8 +5,6 @@ from decimal import Decimal as D
 import pytest
 
 os.environ["APP_ENV"] = "test"
-os.environ.pop("BINANCE_LIVE_API_KEY", None)
-os.environ.pop("BINANCE_LIVE_API_SECRET", None)
 
 from tradeplat.core.config import ROOT, load_risk_config  # noqa: E402
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, SymbolRules  # noqa: E402

@@ -1,5 +1,7 @@
 # Risk management
 
+> **Note (2026-12-07):** the sizing, leverage and liquidation rules below were written for USDT-M perpetuals and are kept for the future perpetuals version. v1 is spot, long-only, no leverage (D-001); Milestone 4/5 adds the spot path (leverage fixed at 1, no liquidation).
+
 Code: `tradeplat/trading/risk.py`, `tradeplat/trading/sizing.py`. Config: `config/risk.toml`.
 
 ## Principles
@@ -45,7 +47,7 @@ Leverage is **not** in this formula: leverage changes margin, not the loss from 
 | 18 | Duplicate trade_id / same symbol+direction already open | – |
 | 19 | Kill switch engaged → reject everything | – |
 | + | Exchange filters: minQty, maxQty, minNotional | from exchangeInfo |
-| + | Mode LIVE while live trading disabled → reject | `live_trading_enabled` |
+| + | Mode not in `DEV/BACKTEST/PAPER` → engine raises, no decision produced (D-002) | – |
 
 Liquidation price is an isolated-margin approximation (`entry*(1 ∓ 1/L ± mmr)`). Phase 7 replaces it with the exchange-reported liquidation price for open positions.
 
@@ -55,4 +57,4 @@ Stored in DB (`system_state`). Engage: `POST /kill-switch/engage` (no auth: anyo
 
 ## Defaults
 
-`config/risk.toml` ships with conservative development values. They are not advice and not "safe" for live trading; set live values deliberately.
+`config/risk.toml` ships with conservative development values. They are not advice. There is no live trading (D-002).

@@ -1,10 +1,13 @@
 """HTTP API. Run: uvicorn tradeplat.api.main:app"""
 import hmac
 import logging
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.logging import setup_logging
@@ -17,7 +20,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         setup_logging(settings.log_level)
         app.state.settings = settings
         app.state.risk = load_risk_config(settings.risk_config_path)
@@ -27,44 +30,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="tradeplat", lifespan=lifespan)
 
-    def session(request: Request):
+    def session(request: Request) -> Iterator[Session]:
         with request.app.state.sessions() as s, s.begin():
             yield s
 
-    def operator(request: Request, authorization: str = Header(default="")):
+    def operator(request: Request, authorization: str = Header(default="")) -> str:
         token = request.app.state.settings.operator_token
-        if token is None:
+        secret = token.get_secret_value().strip() if token else ""
+        # A blank `OPERATOR_TOKEN=` in .env parses as "", which would match a missing header: refuse instead.
+        if not secret:
             raise HTTPException(503, "OPERATOR_TOKEN not configured")
-        given = authorization.removeprefix("Bearer ").encode()
-        if not hmac.compare_digest(given, token.get_secret_value().encode()):
+        scheme, _, given = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode(), secret.encode()):
             raise HTTPException(401, "invalid operator token")
         return "operator"
 
     @app.get("/health")
-    def health(request: Request, s=Depends(session)):
+    def health(request: Request, s: Session = Depends(session)) -> dict[str, Any]:
         ok = db_ok(s)
         st = get_state(s) if ok else None
         return {
             "status": "ok" if ok else "degraded",
             "db": ok,
             "mode": request.app.state.settings.trading_mode,
-            "live_trading_enabled": request.app.state.settings.live_trading_enabled
-            and request.app.state.risk.live_trading_enabled,
+            "live_trading_enabled": False,  # no live execution path exists (D-002)
             "kill_switch": st.kill_switch if st else None,
             "risk_config_sha256": request.app.state.risk.sha256,
             "time": utcnow().isoformat(),
         }
 
     @app.get("/risk/config")
-    def risk_config(request: Request):
-        return request.app.state.risk.model_dump(mode="json")  # read-only; no write endpoint exists
+    def risk_config(request: Request) -> dict[str, Any]:
+        cfg: dict[str, Any] = request.app.state.risk.model_dump(mode="json")
+        return cfg  # read-only; no write endpoint exists
 
     class Reason(BaseModel):
         reason: str = Field(min_length=3, max_length=500)
         actor: str = Field(default="unknown", max_length=64)
 
     @app.post("/kill-switch/engage")
-    def engage(body: Reason, s=Depends(session)):
+    def engage(body: Reason, s: Session = Depends(session)) -> dict[str, bool]:
         # Unauthenticated on purpose: any component or person may stop trading.
         st = get_state(s)
         st.kill_switch, st.kill_switch_reason, st.updated_at = True, body.reason, utcnow()
@@ -73,7 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"kill_switch": True}
 
     @app.post("/kill-switch/release")
-    def release(body: Reason, s=Depends(session), who=Depends(operator)):
+    def release(body: Reason, s: Session = Depends(session), who: str = Depends(operator)) -> dict[str, bool]:
         st = get_state(s)
         st.kill_switch, st.kill_switch_reason, st.updated_at = False, None, utcnow()
         audit(s, who, "kill_switch_release", reason=body.reason)
@@ -81,7 +86,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"kill_switch": False}
 
     @app.get("/audit")
-    def audit_log(s=Depends(session), _=Depends(operator)):
+    def audit_log(s: Session = Depends(session), _: str = Depends(operator)) -> list[dict[str, Any]]:
         return [{"at": a.at, "actor": a.actor, "action": a.action, "detail": a.detail} for a in recent_audit(s)]
 
     return app

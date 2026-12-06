@@ -33,9 +33,9 @@ flowchart LR
     RE -->|needs approval| AP[Approval service]
   end
   subgraph D[Execution]
-    RE -->|approved plan| EX[Execution service<br/>holds API keys]
+    RE -->|approved plan| EX[Paper execution service]
     AP --> EX
-    EX --> BX[Binance Futures]
+    EX --> BX[Paper exchange simulator]
     EX --> REC[Reconciler]
   end
   subgraph E[Learning & observability]
@@ -52,12 +52,12 @@ flowchart LR
 
 1. **LLM agents** see market data, news and portfolio summaries. They never see API keys and cannot call the exchange.
 2. **Risk engine** (`tradeplat/trading/risk.py`) is pure deterministic code. Its config is a file loaded read-only at startup; there is no API to change it. The config hash is stored with every decision.
-3. **Execution service** is the only code that loads exchange credentials. It accepts only `RiskDecision(approved=True)` plans (plus a valid human approval when required).
+3. **Execution service** is a paper simulator. No code in the app loads exchange trading credentials, and no setting exists for them. It accepts only `RiskDecision(approved=True)` plans.
 4. **Kill switch** state lives in the DB and is checked by the risk engine and the executor. Engaging is unauthenticated (any component may stop trading); releasing needs the operator token.
 
 ## Trading modes
 
-`DEV → BACKTEST → TESTNET → PAPER → SHADOW → LIVE`. Default is `PAPER`. `LIVE` refuses to start unless both the env flag `LIVE_TRADING_ENABLED=true` and `live_trading_enabled = true` in the risk file are set, and a human approval record exists (Phase 6/13).
+`DEV`, `BACKTEST`, `PAPER`. All are simulated; default is `PAPER`. `TESTNET`, `SHADOW` and `LIVE` were removed (D-002): setting `TRADING_MODE=LIVE` fails at startup, and the risk engine raises instead of deciding if handed any non-simulated mode.
 
 ## Code layout (real directories only; new ones appear with their phase)
 
@@ -72,7 +72,7 @@ tests/
 docs/
 ```
 
-## Binance facts this design depends on (checked 2026-12-06)
+## Binance futures facts (checked 2026-12-06; historical, v1 uses spot public data, D-001)
 
 - REST prod `https://fapi.binance.com`, testnet/demo `https://demo-fapi.binance.com`.
 - WS prod is split into `wss://fstream.binance.com/{public|market|private}/...`; legacy `/ws` paths are gone. Demo WS `wss://demo-fstream.binance.com`.

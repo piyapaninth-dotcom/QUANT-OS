@@ -1,9 +1,35 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets: only .env.example is committed
 .env
+.env.*
+!.env.example
+
+# Local databases
 *.db
 *.db-journal
+*.sqlite
+*.sqlite3
+
+# Frontend (Milestone 9)
 node_modules/
 .next/
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

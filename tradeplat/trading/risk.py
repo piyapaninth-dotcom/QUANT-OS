@@ -2,10 +2,8 @@
 from datetime import datetime
 from decimal import Decimal
 
-from tradeplat.core.config import RiskConfig, TradingMode
-from tradeplat.core.schemas import (
-    MarketSnapshot, PortfolioSnapshot, RiskDecision, TradeProposal,
-)
+from tradeplat.core.config import SIMULATED_MODES, RiskConfig, TradingMode
+from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, RiskDecision, TradeProposal
 from tradeplat.trading.sizing import BPS, liquidation_price, loss_per_unit, max_quantity
 
 HUNDRED = Decimal(100)
@@ -13,14 +11,17 @@ HUNDRED = Decimal(100)
 
 def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: RiskConfig, *,
              mode: TradingMode, kill_switch: bool, now: datetime) -> RiskDecision:
+    if mode not in SIMULATED_MODES:
+        # Fail closed: no decision object at all outside simulation (D-002). Callers treat errors as rejection.
+        raise ValueError(f"non-simulated mode {mode!r}: paper trading only")
     v: list[str] = []
     eq = pf.equity
-    pct = lambda x: x / eq * HUNDRED  # noqa: E731
+
+    def pct(x: Decimal) -> Decimal:
+        return x / eq * HUNDRED
 
     if kill_switch:
         v.append("kill_switch_engaged")
-    if mode == TradingMode.LIVE and not cfg.live_trading_enabled:
-        v.append("live_trading_disabled_in_risk_config")
     if mkt.symbol != p.symbol:
         v.append("market_snapshot_symbol_mismatch")
 

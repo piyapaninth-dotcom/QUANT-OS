@@ -1,8 +1,10 @@
-# tradeplat: multi-agent AI futures trading platform (Binance USDⓈ-M)
+# QUANT OS (package: `tradeplat`): crypto market intelligence and paper-trading platform
 
-**Status: Phase 1 (foundation).** No market data, agents, strategies or order execution yet. Nothing here places orders. Live trading is disabled by default and stays disabled until you deliberately enable it.
+**Status: Milestone 0 (safety & hygiene) done.** No market data, strategies or order simulation yet.
 
-See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for what exists and what doesn't, and [docs/](docs/) for design.
+**Paper trading only.** There is no live or testnet mode and no setting for exchange trading keys; nothing here can place a real order. v1 covers spot markets, long-only.
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for what exists and what's next, [docs/DECISIONS.md](docs/DECISIONS.md) for why, and [docs/](docs/) for design.
 
 ## Quick start (Windows / PowerShell)
 
@@ -19,8 +21,16 @@ Copy-Item .env.example .env
 .venv\Scripts\python -m pytest -q
 ```
 ```powershell
-.venv\Scripts\uvicorn tradeplat.api.main:app --port 8000
+.venv\Scripts\ruff check .
 ```
+```powershell
+.venv\Scripts\mypy
+```
+```powershell
+.venv\Scripts\uvicorn tradeplat.api.main:app --host 127.0.0.1 --port 8000
+```
+
+Keep `--host 127.0.0.1`: the API has no user accounts yet and must not be reachable from other machines.
 
 Then open http://localhost:8000/health or http://localhost:8000/docs.
 
@@ -40,7 +50,7 @@ docker compose up --build
 | POST | `/kill-switch/release` | operator token | Resume. Body `{"reason": "..."}` |
 | GET | `/audit` | operator token | Recent audit entries |
 
-Operator token: set `OPERATOR_TOKEN` in `.env`, send `Authorization: Bearer <token>`.
+Operator token: set `OPERATOR_TOKEN` in `.env` (generate with `python -c "import secrets; print(secrets.token_urlsafe(32))"`), send `Authorization: Bearer <token>`. If it is blank, the protected endpoints stay locked (HTTP 503).
 
 ## Changing risk limits
 

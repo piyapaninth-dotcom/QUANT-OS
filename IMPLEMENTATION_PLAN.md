@@ -1,5 +1,7 @@
 # Implementation plan and status
 
+> **Superseded by [docs/ROADMAP.md](docs/ROADMAP.md)** (2026-12-07). Kept for history. It describes the original Binance-futures design with testnet/live phases; v1 is now spot, paper-only (docs/DECISIONS.md D-001, D-002).
+
 Legend: ✅ implemented + tested · 🟡 partial · ⬜ not started. "Tested" means automated tests in `tests/` pass; nothing has been verified against a real exchange yet.
 
 ## Status

@@ -1,5 +1,7 @@
 # Agent design (runtime agents, Phase 4)
 
+> **Partly superseded (2026-12-07, docs/DECISIONS.md D-004).** In QUANT OS the AI layer is a research copilot: deterministic strategies produce signals, the risk engine approves or rejects, AI only explains and summarizes. An AI "orchestrator" producing trade proposals is no longer the plan. The prompt-injection policy below still applies.
+
 Runtime agents are scheduled Python tasks in the worker process. Claude Code development subagents have nothing to do with them.
 
 ## Common contract

@@ -1,5 +1,7 @@
 # Execution engine (Phase 7)
 
+> **Partly superseded (2026-12-07, docs/DECISIONS.md D-002).** v1 has no real-exchange adapter: no API keys, no `algoOrder`, no `newClientOrderId` sent anywhere. The order state machine below is kept as the starting point for the **paper exchange** (Milestone 5), minus the SUBMITTED/UNKNOWN exchange states. Binance-specific rules are historical.
+
 ## State machine
 
 ```mermaid

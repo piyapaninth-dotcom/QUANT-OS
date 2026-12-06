@@ -1,5 +1,7 @@
 # Data pipeline (Phase 2)
 
+> **Note (2026-12-07):** written for Binance USDⓈ-M futures. v1 is spot (D-001): Milestone 2 replaces these endpoints with Binance **spot public** market data (no keys). Funding/open-interest rows are out of scope for v1. The storage, gap and freshness rules still apply.
+
 ## Sources (Binance USDⓈ-M, public endpoints)
 
 | Data | REST | WS stream (prod `/market` or `/public` route) |

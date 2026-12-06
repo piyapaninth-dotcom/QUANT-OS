@@ -1,7 +1,7 @@
 # Risk limits. Human-edited only; the app reads this file at startup and never writes it.
 # These are conservative DEVELOPMENT defaults, not advice and not tuned for live trading.
 
-live_trading_enabled = false
+# Paper trading only: there is no live-trading switch (docs/DECISIONS.md D-002).
 
 max_risk_per_trade_pct = "0.5"        # % of equity lost if the stop is hit (incl. fees + slippage)
 max_daily_loss_pct = "2"
