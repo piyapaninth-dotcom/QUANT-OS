@@ -1,6 +1,6 @@
 # QUANT OS roadmap
 
-Replaces `IMPLEMENTATION_PLAN.md` (kept for history). Scope: crypto **spot**, long-only, **paper trading only** (docs/DECISIONS.md D-001, D-002).
+Replaces `IMPLEMENTATION_PLAN.md` (kept for history). Scope: crypto **spot**, long-only, **paper trading only** (docs/DECISIONS.md D-002, D-011). Python 3.14 (D-009).
 
 Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not started.
 "Tested" means automated tests in `tests/` were actually run and passed.
@@ -8,7 +8,7 @@ Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not sta
 | # | Milestone | Status |
 |---|---|---|
 | 0 | Safety & hygiene | ✅ 2026-12-07 |
-| 1 | Foundation completion | ⬜ |
+| 1 | Foundation completion | 🟡 implemented and verified locally; awaiting first CI run (no GitHub remote yet) |
 | 2 | Market data (spot) | ⬜ |
 | 3 | Quantitative analytics | ⬜ |
 | 4 | Strategies & signals | ⬜ |
@@ -35,20 +35,21 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 | Dependency ranges + `requirements-lock.txt` | D-007 |
 | `docs/ROADMAP.md`, `docs/DECISIONS.md` | this file |
 
-## M1: Foundation completion
+## M1: Foundation completion 🟡
 
 **Depends on:** M0.
 
-| Task | Notes |
+| Task | Result |
 |---|---|
-| Alembic, with a baseline migration of the 3 current tables | Replaces `create_all` |
-| `SPOT` market type in schemas (leverage = 1, LONG only) | D-001; perpetual code untouched |
-| Docker build uses `requirements-lock.txt` | Needs Docker Desktop installed |
-| GitHub Actions: pytest, ruff, mypy, pip-audit | Needs a GitHub remote |
-| Audit `actor` taken from auth, not from the request body | Low-severity issue carried from the audit |
+| Python 3.14 everywhere (venv, Docker, CI) | D-009 |
+| Alembic, reviewed baseline `0001`, explicit `alembic upgrade head`; app refuses an outdated schema | D-010, DATABASE.md |
+| Spot only: perpetual code removed, perpetual tests replaced with spot tests, generic controls kept | D-011 |
+| Server-controlled audit identity (`local-operator` / `unauthenticated`) | D-012 |
+| Pinned Docker images + actions, lock file as constraints, Compose requires `POSTGRES_PASSWORD` | D-013 |
+| GitHub Actions: Ruff, strict Mypy, pytest (SQLite + PostgreSQL 16), `alembic check`, pip-audit, Docker build + Compose startup + `/health` | `.github/workflows/ci.yml` |
 
-**Acceptance:** a fresh clone becomes a passing test suite and a running API using only the README commands. `alembic upgrade head` then `downgrade base` works on an empty DB.
-**Tests:** migration up/down on SQLite. Spot-proposal schema tests (SHORT rejected, leverage ≠ 1 rejected).
+**Acceptance:** tests, Ruff and Mypy pass on Python 3.14. Migrations round-trip with no drift on SQLite (locally) and PostgreSQL 16 (CI). The documented startup sequence works: verified locally on SQLite, and by the CI Docker job on PostgreSQL.
+**Remaining for ✅:** the first green CI run, which needs the GitHub remote.
 
 ## M2: Market data (spot)
 
@@ -163,10 +164,10 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 
 | Issue | Severity | Planned |
 |---|---|---|
-| Audit `actor` is supplied by the caller (can be spoofed) | Low | M1 |
-| `create_all` instead of migrations | Medium | M1 |
-| Docker setup never run (no Docker on dev machine) | Medium | M1 |
-| Lock file built on Python 3.15/Windows; Docker uses 3.12 | Low | M1 |
+| Docker image and Compose never run on a real Docker host yet (no Docker on dev machine) | Medium | First CI run |
+| Lock file is frozen on Windows; Linux wheels verified, but Linux-only transitive deps would be unpinned | Low | Revisit if CI shows drift |
+| SQLite returns times without timezone; Postgres keeps it | Low | Guard when code first compares DB times (M2+) |
+| No GitHub remote yet: CI never executed | Medium | Your decision |
 | No user accounts / rate limiting / CORS: localhost only | Medium | M9 |
 | Duplicate-trade protection relies on the caller's `seen_trade_ids` | Medium | M5 (persisted idempotency keys) |
 | Correlation groups are static | Low | M3/M7 |

@@ -1,7 +1,5 @@
-"""Position sizing for linear USDT-M perpetuals. Leverage does not appear: it changes margin, not loss."""
+"""Position sizing for spot, long-only (D-011)."""
 from decimal import ROUND_DOWN, Decimal
-
-from tradeplat.core.schemas import Direction
 
 BPS = Decimal(10_000)
 
@@ -11,7 +9,7 @@ def floor_to_step(value: Decimal, step: Decimal) -> Decimal:
 
 
 def loss_per_unit(entry: Decimal, stop: Decimal, taker_fee: Decimal, slippage_bps: Decimal) -> Decimal:
-    """USDT lost per 1 contract unit if entered at `entry` and stopped at `stop` (taker both ways)."""
+    """Quote currency lost per 1 unit bought at `entry` and sold at `stop` (taker fee both ways + entry slippage)."""
     return abs(entry - stop) + entry * taker_fee + stop * taker_fee + entry * slippage_bps / BPS
 
 
@@ -20,7 +18,6 @@ def max_quantity(risk_budget: Decimal, entry: Decimal, stop: Decimal, taker_fee:
     return floor_to_step(risk_budget / loss_per_unit(entry, stop, taker_fee, slippage_bps), step)
 
 
-def liquidation_price(direction: Direction, entry: Decimal, leverage: int, mmr: Decimal) -> Decimal:
-    # shortcut: isolated-margin, single-bracket approximation; perpetuals are out of scope for v1 (spot only, D-001).
-    inv = Decimal(1) / Decimal(leverage)
-    return entry * (1 - inv + mmr) if direction == Direction.LONG else entry * (1 + inv - mmr)
+def cash_required(qty: Decimal, entry: Decimal, taker_fee: Decimal, slippage_bps: Decimal) -> Decimal:
+    """Cash needed to buy `qty` at `entry`, paying the taker fee and worst-case entry slippage."""
+    return qty * entry * (1 + taker_fee + slippage_bps / BPS)

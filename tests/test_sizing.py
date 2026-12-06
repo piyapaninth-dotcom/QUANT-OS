@@ -1,7 +1,8 @@
 from decimal import Decimal as D
 
-from tradeplat.core.schemas import Direction
-from tradeplat.trading.sizing import floor_to_step, liquidation_price, loss_per_unit, max_quantity
+from tradeplat.trading.sizing import cash_required, floor_to_step, loss_per_unit, max_quantity
+
+FEE, SLIP = D("0.001"), D(5)  # spot taker 0.1%, 5 bps slippage
 
 
 def test_floor_to_step_never_rounds_up():
@@ -10,20 +11,16 @@ def test_floor_to_step_never_rounds_up():
 
 
 def test_loss_per_unit_includes_fees_and_slippage():
-    # 1000 move + 100000*0.0005 + 99000*0.0005 + 100000*5bps
-    assert loss_per_unit(D(100000), D(99000), D("0.0005"), D(5)) == D("1149.5")
+    # 1000 move + 100000*0.001 buy fee + 99000*0.001 sell fee + 100000*5bps slippage
+    assert loss_per_unit(D(100000), D(99000), FEE, SLIP) == D("1249")
 
 
 def test_max_quantity_respects_budget():
-    q = max_quantity(D(50), D(100000), D(99000), D("0.0005"), D(5), D("0.001"))
-    assert q == D("0.043")
-    assert q * loss_per_unit(D(100000), D(99000), D("0.0005"), D(5)) <= D(50)
+    q = max_quantity(D(50), D(100000), D(99000), FEE, SLIP, D("0.001"))
+    assert q == D("0.040")
+    assert q * loss_per_unit(D(100000), D(99000), FEE, SLIP) <= D(50)
 
 
-def test_short_sizing_symmetric():
-    assert max_quantity(D(50), D(100000), D(101000), D("0.0005"), D(5), D("0.001")) == D("0.043")
-
-
-def test_liquidation_price_direction():
-    assert liquidation_price(Direction.LONG, D(100), 10, D("0.004")) == D("90.4")
-    assert liquidation_price(Direction.SHORT, D(100), 10, D("0.004")) == D("109.6")
+def test_cash_required_includes_fee_and_slippage():
+    # 0.01 BTC at 100000 = 1000 notional; + 0.1% fee (1) + 5 bps slippage (0.5)
+    assert cash_required(D("0.01"), D(100000), FEE, SLIP) == D("1001.5")

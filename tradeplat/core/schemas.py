@@ -13,13 +13,14 @@ class Strict(BaseModel):
 
 
 class Direction(StrEnum):
+    # Analysis vocabulary. Trades are LONG only in v1 (no short selling, D-011).
     LONG = "LONG"
     SHORT = "SHORT"
 
 
 class MarketType(StrEnum):
-    # Only contract type the sizing math supports. Anything else fails validation.
-    USDT_M_PERPETUAL = "USDT_M_PERPETUAL"
+    # v1 is spot only (D-011). Anything else, including perpetual futures, fails validation.
+    SPOT = "SPOT"
 
 
 class Regime(StrEnum):
@@ -87,10 +88,8 @@ class TradeProposal(Strict):
     proposed_stop_loss: Decimal = Positive
     proposed_take_profit: Decimal = Positive
     proposed_position_size: Decimal = Positive
-    leverage: int = Field(ge=1)
     estimated_risk: Decimal = Field(ge=0)
     estimated_fees: Decimal = Field(ge=0)
-    estimated_funding: Decimal
     expected_reward_to_risk: Decimal = Positive
     confidence_score: float = Field(ge=0, le=1)
     supporting_evidence: list[Evidence] = Field(min_length=1)
@@ -98,7 +97,6 @@ class TradeProposal(Strict):
     news_context: str
     technical_context: str
     volume_context: str
-    derivatives_context: str
     invalidation_conditions: list[str] = Field(min_length=1)
     data_timestamps: dict[str, AwareDatetime]
     agent_reports: list[str]
@@ -106,27 +104,27 @@ class TradeProposal(Strict):
     approval_status: ApprovalStatus = ApprovalStatus.PENDING
 
     @model_validator(mode="after")
-    def _check(self) -> "TradeProposal":
+    def _check(self) -> TradeProposal:
         if self.timeframe not in INTERVALS:
             raise ValueError(f"unsupported timeframe {self.timeframe}")
+        if self.direction != Direction.LONG:
+            raise ValueError("spot v1 is long-only: short selling is not supported")
         e, s, t = self.proposed_entry, self.proposed_stop_loss, self.proposed_take_profit
-        if self.direction == Direction.LONG and not (s < e < t):
+        if not (s < e < t):
             raise ValueError("LONG needs stop < entry < take_profit")
-        if self.direction == Direction.SHORT and not (t < e < s):
-            raise ValueError("SHORT needs take_profit < entry < stop")
         return self
 
 
 class Position(Strict):
+    """A spot holding (always long in v1)."""
     symbol: str
-    direction: Direction
-    notional: Decimal = Field(ge=0)  # absolute USDT notional at mark
+    notional: Decimal = Field(ge=0)  # USDT value at current price
     unrealized_pnl: Decimal = Decimal(0)
 
 
 class PortfolioSnapshot(Strict):
     equity: Decimal = Positive
-    available_margin: Decimal = Field(ge=0)
+    available_cash: Decimal = Field(ge=0)  # free quote currency (USDT) for new spot buys
     peak_equity: Decimal = Positive
     realized_pnl_today: Decimal
     realized_pnl_week: Decimal
@@ -135,13 +133,12 @@ class PortfolioSnapshot(Strict):
 
 
 class SymbolRules(Strict):
-    """From exchangeInfo filters (PRICE_FILTER, LOT_SIZE, MIN_NOTIONAL) + leverage bracket."""
+    """Spot symbol filters from the exchange (PRICE_FILTER, LOT_SIZE, NOTIONAL/MIN_NOTIONAL)."""
     tick_size: Decimal = Positive
     step_size: Decimal = Positive
     min_qty: Decimal = Positive
     max_qty: Decimal = Positive
     min_notional: Decimal = Field(ge=0)
-    maint_margin_rate: Decimal = Field(ge=0, lt=1)
 
 
 class MarketSnapshot(Strict):
@@ -159,8 +156,7 @@ class RiskDecision(Strict):
     max_quantity: Decimal
     notional: Decimal
     estimated_loss_at_stop: Decimal
-    margin_required: Decimal
-    liquidation_price: Decimal | None
+    cash_required: Decimal  # notional + entry fee + entry slippage
     risk_config_sha256: str
     mode: TradingMode
     evaluated_at: datetime

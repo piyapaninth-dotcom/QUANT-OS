@@ -1,0 +1,103 @@
+# CI: runs on every push and pull request. Needs no secrets (the app has no API keys).
+# Actions and images are pinned to exact commits/digests (D-013); the comment shows the human-readable version.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: ruff, mypy, pytest (SQLite + PostgreSQL 16), pip-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.16-trixie@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-throwaway   # disposable test container, deleted after the run; not a secret
+          POSTGRES_DB: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      TEST_POSTGRES_URL: postgresql+psycopg://ci:ci-throwaway@localhost:5432/ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14.10"
+          cache: pip
+          cache-dependency-path: requirements-lock.txt
+      - name: Install (exact versions from the lock file)
+        run: python -m pip install -c requirements-lock.txt -e ".[dev,postgres]"
+      - name: Ruff
+        run: ruff check .
+      - name: Mypy (strict)
+        run: mypy
+      - name: Pytest
+        run: pytest -q -rs
+      - name: Models match migrations
+        run: |
+          DATABASE_URL="$TEST_POSTGRES_URL" alembic upgrade head
+          DATABASE_URL="$TEST_POSTGRES_URL" alembic check
+      - name: Dependency vulnerability audit
+        run: pip-audit --skip-editable
+
+  docker:
+    name: docker build, documented startup sequence, health check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      POSTGRES_PASSWORD: ci-throwaway-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compose refuses to start without POSTGRES_PASSWORD
+        run: |
+          cp .env.example .env
+          if POSTGRES_PASSWORD= docker compose config > /dev/null 2>&1; then
+            echo "docker compose accepted an empty POSTGRES_PASSWORD"; exit 1
+          fi
+      - name: Build image
+        run: docker compose build
+      - name: Start database
+        run: docker compose up -d --wait db
+      - name: App refuses an unmigrated database
+        run: |
+          set +e
+          timeout 120 docker compose run --rm -T api
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ] || [ "$code" -eq 124 ]; then
+            echo "expected the app to refuse an unmigrated database, got exit code $code"; exit 1
+          fi
+      - name: Migrate (explicit step, as documented)
+        run: docker compose run --rm -T api alembic upgrade head
+      - name: Start API and check /health
+        run: |
+          docker compose up -d api
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 2; done
+          curl -fsS http://127.0.0.1:8000/health | python3 -c "
+          import json, sys
+          h = json.load(sys.stdin)
+          assert h['status'] == 'ok' and h['db'] is True, h
+          assert h['mode'] == 'PAPER' and h['live_trading_enabled'] is False, h
+          print('health ok:', h)"
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Clean up
+        if: always()
+        run: docker compose down -v

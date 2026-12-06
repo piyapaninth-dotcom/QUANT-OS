@@ -1,6 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.conftest import migrate
 from tradeplat.api.main import create_app
 from tradeplat.core.config import Settings, TradingMode
 from tradeplat.core.logging import redact
@@ -36,9 +37,8 @@ def test_redaction():
 
 
 @pytest.fixture
-def client(tmp_path):
-    s = Settings(_env_file=None, app_env="test", database_url=f"sqlite:///{tmp_path / 't.db'}",
-                 operator_token="op-secret")
+def client(db_url):
+    s = Settings(_env_file=None, app_env="test", database_url=db_url, operator_token="op-secret")
     with TestClient(create_app(s)) as c:
         yield c
 
@@ -65,7 +65,7 @@ PROTECTED = [("get", "/audit", None), ("post", "/kill-switch/release", {"reason"
 
 
 def make_client(tmp_path, **settings):
-    s = Settings(app_env="test", database_url=f"sqlite:///{tmp_path / 'a.db'}", **settings)
+    s = Settings(app_env="test", database_url=migrate(f"sqlite:///{tmp_path / 'a.db'}"), **settings)
     return TestClient(create_app(s))
 
 
@@ -73,8 +73,10 @@ def make_client(tmp_path, **settings):
 @pytest.mark.parametrize("method,path,body", PROTECTED)
 def test_blank_operator_token_locks_protected_endpoints(tmp_path, token, method, path, body):
     with make_client(tmp_path, _env_file=None, operator_token=token) as c:
+        c.post("/kill-switch/engage", json={"reason": "engage first"})
         for headers in ({}, {"Authorization": ""}, {"Authorization": "Bearer "}, {"Authorization": f"Bearer {token}"}):
             assert c.request(method, path, json=body, headers=headers).status_code == 503
+        assert c.get("/health").json()["kill_switch"] is True  # still engaged
 
 
 @pytest.mark.parametrize("method,path,body", PROTECTED)
@@ -88,11 +90,82 @@ def test_blank_operator_token_from_env_file_locks_endpoints(tmp_path, method, pa
 
 @pytest.mark.parametrize("method,path,body", PROTECTED)
 def test_missing_or_wrong_credentials_rejected(client, method, path, body):
-    bad = [{}, {"Authorization": ""}, {"Authorization": "Bearer "}, {"Authorization": "Bearer wrong"},
-           {"Authorization": "op-secret"}, {"Authorization": "Basic op-secret"}]
+    client.post("/kill-switch/engage", json={"reason": "engage first"})
+    bad = [
+        {}, {"Authorization": ""}, {"Authorization": "Bearer"}, {"Authorization": "Bearer "},
+        {"Authorization": "Bearer   "}, {"Authorization": "Bearer wrong"}, {"Authorization": "bearer wrong"},
+        {"Authorization": "Bearer op-secretX"}, {"Authorization": "Bearer op-secre"},
+        {"Authorization": "Bearer op-secret extra"}, {"Authorization": "Bearerop-secret"},
+        {"Authorization": "op-secret"}, {"Authorization": "Basic op-secret"}, {"Authorization": "Token op-secret"},
+        {"X-Operator-Token": "op-secret"}, {"Cookie": "token=op-secret"},
+    ]
     for headers in bad:
         assert client.request(method, path, json=body, headers=headers).status_code == 401, headers
-    assert client.get("/health").json()["kill_switch"] is False  # nothing changed
+    assert client.get("/health").json()["kill_switch"] is True  # still engaged: no bad credential released it
+    actions = [a["action"] for a in client.get("/audit", headers={"Authorization": "Bearer op-secret"}).json()]
+    assert "kill_switch_release" not in actions
+
+
+def test_bearer_scheme_is_case_insensitive(client):
+    # RFC 7235: auth schemes are case-insensitive. The token itself must still match exactly.
+    client.post("/kill-switch/engage", json={"reason": "engage first"})
+    r = client.post("/kill-switch/release", json={"reason": "resume"}, headers={"Authorization": "bearer op-secret"})
+    assert r.status_code == 200 and client.get("/health").json()["kill_switch"] is False
+
+
+@pytest.mark.parametrize("token", [None, "", "   "])
+def test_engage_works_without_any_operator_token(tmp_path, token):
+    # Fail-safe: stopping trading must work even when the operator token is missing or misconfigured,
+    # and an empty "Bearer " must never count as authenticated.
+    with make_client(tmp_path, _env_file=None, operator_token=token) as c:
+        for headers in ({}, {"Authorization": "Bearer "}, {"Authorization": "Bearer wrong"}):
+            assert c.post("/kill-switch/engage", json={"reason": "stop now"}, headers=headers).status_code == 200
+        assert c.get("/health").json()["kill_switch"] is True
+
+
+def test_audit_actor_is_server_controlled(client):
+    op = {"Authorization": "Bearer op-secret"}
+    client.post("/kill-switch/engage", json={"reason": "anon stop", "actor": "admin"})
+    client.post("/kill-switch/engage", json={"reason": "bad token", "actor": "admin"},
+                headers={"Authorization": "Bearer wrong"})  # wrong token must still engage
+    client.post("/kill-switch/engage", json={"reason": "op stop"}, headers=op)
+    client.post("/kill-switch/release", json={"reason": "resume", "actor": "someone-else"}, headers=op)
+    log = client.get("/audit", headers=op).json()
+    assert [(a["action"], a["actor"]) for a in log] == [
+        ("kill_switch_release", "local-operator"),
+        ("kill_switch_engage", "local-operator"),
+        ("kill_switch_engage", "unauthenticated"),
+        ("kill_switch_engage", "unauthenticated"),
+    ]
+    assert "admin" not in str(log) and "someone-else" not in str(log)  # claimed names are never stored
+    assert all(a["detail"]["source_ip"] for a in log if a["action"] == "kill_switch_engage")
+
+
+SPOOF_HEADERS = {"X-Forwarded-For": "6.6.6.6", "X-Real-IP": "7.7.7.7", "Forwarded": "for=8.8.8.8",
+                 "X-Actor": "admin", "X-User": "admin", "X-Remote-User": "admin", "X-Operator": "admin"}
+
+
+def test_audit_actor_and_source_cannot_be_spoofed_by_headers(client):
+    op = {"Authorization": "Bearer op-secret"}
+    client.post("/kill-switch/engage", json={"reason": "anon", "actor": "admin"}, headers=SPOOF_HEADERS)
+    r = client.post("/kill-switch/engage", json={"reason": "operator stop"}, headers={**SPOOF_HEADERS, **op})
+    assert r.status_code == 200
+    log = client.get("/audit", headers=op).json()
+    assert [a["actor"] for a in log] == ["local-operator", "unauthenticated"]
+    text = str(log)
+    assert "admin" not in text and not any(ip in text for ip in ("6.6.6.6", "7.7.7.7", "8.8.8.8"))
+
+
+def test_server_launch_commands_ignore_proxy_headers():
+    # Uvicorn trusts X-Forwarded-For from 127.0.0.1 by default, which lets a local caller fake the audited
+    # source_ip (verified 2026-12-07). There is no proxy in front of the API, so every launch command must
+    # disable proxy headers.
+    from tradeplat.core.config import ROOT
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert '"--no-proxy-headers"' in dockerfile.split("CMD", 1)[1]
+    for doc in ("README.md", "docs/DATABASE.md"):
+        launches = [ln for ln in (ROOT / doc).read_text(encoding="utf-8").splitlines() if "uvicorn tradeplat" in ln]
+        assert launches and all("--no-proxy-headers" in ln for ln in launches), doc
 
 
 def test_risk_config_read_only(client):

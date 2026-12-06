@@ -1,24 +1,32 @@
+# Startup sequence (D-010, docs/DATABASE.md):
+#   docker compose up -d --wait db
+#   docker compose run --rm api alembic upgrade head
+#   docker compose up -d api
+# POSTGRES_PASSWORD must be set in .env; there is no default.
+
 services:
   db:
-    image: timescale/timescaledb:latest-pg16
+    # PostgreSQL 16, pinned by version and digest (D-013). TimescaleDB is reconsidered in Milestone 2.
+    image: postgres:16.16-trixie@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     environment:
       POSTGRES_USER: tradeplat
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (see .env.example)}
       POSTGRES_DB: tradeplat
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U tradeplat"]
       interval: 5s
       retries: 10
+    # No ports published: only the api container can reach the database.
 
   api:
     build: .
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://tradeplat:${POSTGRES_PASSWORD:-change-me}@db:5432/tradeplat
+      DATABASE_URL: postgresql+psycopg://tradeplat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/tradeplat
     depends_on:
       db: {condition: service_healthy}
-    ports: ["127.0.0.1:8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]   # localhost only: no user accounts yet
     volumes: ["./config:/app/config:ro"]   # risk config mounted read-only
 
 volumes:

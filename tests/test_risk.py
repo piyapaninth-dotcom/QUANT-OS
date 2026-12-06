@@ -16,17 +16,22 @@ def run(cfg, pf, mkt, mode=TradingMode.PAPER, kill=False, **over):
 def test_clean_proposal_approved(cfg, portfolio, market):
     d = run(cfg, portfolio, market)
     assert d.approved, d.violations
-    assert d.max_quantity == D("0.043")
+    assert d.max_quantity == D("0.040")
     assert d.notional == D("1000.000")
-    assert d.margin_required == D("500")
+    assert d.estimated_loss_at_stop == D("12.49")  # 0.010 x 1249
+    assert d.cash_required == D("1001.5")          # 1000 + 0.1% fee + 5 bps slippage
     assert d.risk_config_sha256 == cfg.sha256
 
 
-def test_leverage_does_not_change_loss(cfg, portfolio, market):
-    a = run(cfg, portfolio, market, leverage=1)
-    b = run(cfg, portfolio, market, leverage=3)
-    assert a.estimated_loss_at_stop == b.estimated_loss_at_stop
-    assert a.max_quantity == b.max_quantity
+@pytest.mark.parametrize("over,expected", [
+    ({"direction": "SHORT"}, "short_selling_not_allowed"),
+    ({"market_type": "USDT_M_PERPETUAL"}, "unsupported_market_type"),
+])
+def test_engine_rejects_short_and_non_spot_even_if_schema_bypassed(cfg, portfolio, market, over, expected):
+    # model_construct skips validation: the engine must not rely on the schema alone.
+    p = TradeProposal.model_construct(**{**TradeProposal(**proposal_dict()).__dict__, **over})
+    d = evaluate(p, portfolio, market, cfg, mode=TradingMode.PAPER, kill_switch=False, now=NOW)
+    assert not d.approved and has(d, expected), d.violations
 
 
 def has(d, prefix):
@@ -34,12 +39,12 @@ def has(d, prefix):
 
 
 @pytest.mark.parametrize("over,expected", [
-    ({"proposed_position_size": "0.044"}, "size_exceeds_risk_budget"),
+    ({"proposed_position_size": "0.041"}, "size_exceeds_risk_budget"),
     ({"proposed_position_size": "0.0105"}, "quantity_not_multiple_of_step"),
     ({"proposed_entry": "100000.05"}, "price_not_multiple_of_tick"),
-    ({"leverage": 5}, "leverage_above_max"),
     ({"data_timestamps": {"price": NOW - timedelta(seconds=61)}}, "stale_data:price"),
-    ({"data_timestamps": {"funding": NOW}}, "missing_price_timestamp"),
+    ({"data_timestamps": {"orderbook": NOW}}, "missing_price_timestamp"),
+    ({"data_timestamps": {"price": NOW, "orderbook": NOW - timedelta(seconds=31)}}, "stale_data:orderbook"),
     ({"data_timestamps": {"price": NOW + timedelta(minutes=5)}}, "future_timestamp"),
     ({"symbol": "ETHUSDT"}, "market_snapshot_symbol_mismatch"),
 ])
@@ -74,9 +79,9 @@ def test_duplicate_trade_id(cfg, portfolio, market):
     assert has(run(cfg, portfolio, market), "duplicate_trade_id")
 
 
-def test_same_symbol_direction_open(cfg, portfolio, market):
-    portfolio.positions.append(Position(symbol="BTCUSDT", direction="LONG", notional=D(100)))
-    assert has(run(cfg, portfolio, market), "same_symbol_direction_already_open")
+def test_symbol_already_held(cfg, portfolio, market):
+    portfolio.positions.append(Position(symbol="BTCUSDT", notional=D(100)))
+    assert has(run(cfg, portfolio, market), "symbol_already_held")
 
 
 def test_spread_and_volume(cfg, portfolio, market):
@@ -88,9 +93,9 @@ def test_spread_and_volume(cfg, portfolio, market):
 
 def test_exposure_limits(cfg, portfolio, market):
     portfolio.positions += [
-        Position(symbol="ETHUSDT", direction="LONG", notional=D(2000)),
-        Position(symbol="SOLUSDT", direction="SHORT", notional=D(2000)),
-        Position(symbol="ADAUSDT", direction="LONG", notional=D(1500)),
+        Position(symbol="ETHUSDT", notional=D(2000)),
+        Position(symbol="SOLUSDT", notional=D(2000)),
+        Position(symbol="ADAUSDT", notional=D(1500)),
     ]
     d = run(cfg, portfolio, market)
     for v in ("total_exposure_too_large", "max_concurrent_positions", "correlated_exposure_too_high"):
@@ -98,7 +103,7 @@ def test_exposure_limits(cfg, portfolio, market):
 
 
 def test_symbol_concentration(cfg, portfolio, market):
-    portfolio.positions.append(Position(symbol="BTCUSDT", direction="SHORT", notional=D(2000)))
+    portfolio.positions.append(Position(symbol="BTCUSDT", notional=D(2000)))
     assert has(run(cfg, portfolio, market), "symbol_concentration_too_high")
 
 
@@ -111,17 +116,20 @@ def test_loss_limits(cfg, portfolio, market):
         assert has(d, v), d.violations
 
 
-def test_insufficient_margin(cfg, portfolio, market):
-    portfolio.available_margin = D(100)
-    assert has(run(cfg, portfolio, market), "insufficient_margin")
+def test_insufficient_cash(cfg, portfolio, market):
+    portfolio.available_cash = D(100)
+    assert has(run(cfg, portfolio, market), "insufficient_cash")
 
 
-def test_liquidation_too_close(cfg, portfolio, market):
-    # 3x long: liq ~ 66.7% of entry -> distance 33.4k; stop 20k away needs 40k buffer -> reject
-    d = run(cfg, portfolio, market, leverage=3, proposed_stop_loss="80000", proposed_position_size="0.001")
-    assert has(d, "liquidation_too_close_to_stop"), d.violations
+def test_cash_check_includes_fees_and_slippage(cfg, portfolio, market):
+    # 1000 notional costs 1001.5 with fee + slippage: exactly-the-notional cash is not enough.
+    portfolio.available_cash = D(1000)
+    assert has(run(cfg, portfolio, market), "insufficient_cash")
+    portfolio.available_cash = D("1001.5")
+    assert run(cfg, portfolio, market).approved
 
 
 def test_all_violations_reported_not_just_first(cfg, portfolio, market):
-    d = run(cfg, portfolio, market, kill=True, leverage=5, proposed_position_size="0.044")
+    d = run(cfg, portfolio, market, kill=True, proposed_position_size="0.041",
+            data_timestamps={"price": NOW - timedelta(seconds=61)})
     assert len(d.violations) >= 3

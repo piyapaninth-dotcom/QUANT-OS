@@ -1,0 +1,2 @@
+Alembic migration scripts. One file per schema change, applied in order.
+Commands and rules: docs/DATABASE.md. Never edit a migration that has been committed; add a new one.

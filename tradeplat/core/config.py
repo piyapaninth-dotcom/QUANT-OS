@@ -42,7 +42,6 @@ class RiskConfig(BaseModel):
     max_daily_loss_pct: Decimal
     max_weekly_loss_pct: Decimal
     max_drawdown_pct: Decimal
-    max_leverage: int
     max_position_notional_pct: Decimal
     max_total_exposure_pct: Decimal
     max_symbol_concentration_pct: Decimal
@@ -51,7 +50,6 @@ class RiskConfig(BaseModel):
     max_order_notional_usdt: Decimal
     min_24h_quote_volume_usdt: Decimal
     max_spread_bps: Decimal
-    min_liquidation_buffer: Decimal
     taker_fee_rate: Decimal
     slippage_bps: Decimal
     correlation_groups: tuple[tuple[str, ...], ...]
@@ -59,11 +57,9 @@ class RiskConfig(BaseModel):
     sha256: str  # hash of the file bytes, stored with every risk decision
 
     @model_validator(mode="after")
-    def _sane(self) -> "RiskConfig":
+    def _sane(self) -> RiskConfig:
         if "price" not in self.max_data_age_seconds or "default" not in self.max_data_age_seconds:
             raise ValueError("max_data_age_seconds needs 'price' and 'default'")
-        if self.max_leverage < 1:
-            raise ValueError("max_leverage must be >= 1")
         return self
 
 

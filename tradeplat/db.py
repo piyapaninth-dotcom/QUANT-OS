@@ -2,8 +2,13 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, create_engine, select, text
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import JSON, Boolean, DateTime, Engine, Integer, MetaData, String, create_engine, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from tradeplat.core.config import ROOT
 
 
 def utcnow() -> datetime:
@@ -11,7 +16,14 @@ def utcnow() -> datetime:
 
 
 class Base(DeclarativeBase):
-    pass
+    # Fixed constraint names, identical on SQLite and Postgres, so later migrations can refer to them by name.
+    metadata = MetaData(naming_convention={
+        "ix": "ix_%(column_0_label)s",
+        "uq": "uq_%(table_name)s_%(column_0_name)s",
+        "ck": "ck_%(table_name)s_%(constraint_name)s",
+        "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+        "pk": "pk_%(table_name)s",
+    })
 
 
 class AuditLog(Base):
@@ -42,10 +54,25 @@ class SystemState(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+def alembic_config(url: str | None = None) -> Config:
+    cfg = Config(str(ROOT / "alembic.ini"))
+    if url:
+        cfg.attributes["database_url"] = url
+    return cfg
+
+
+def check_schema_current(engine: Engine) -> None:
+    """Refuse to run against a database whose schema is not at the latest migration (D-010: no silent migrating)."""
+    head = ScriptDirectory.from_config(alembic_config()).get_current_head()
+    with engine.connect() as c:
+        current = MigrationContext.configure(c).get_current_revision()
+    if current != head:
+        raise RuntimeError(f"database schema is at revision {current}, code expects {head}: run `alembic upgrade head`")
+
+
 def make_sessionmaker(url: str) -> sessionmaker[Session]:
     engine = create_engine(url, connect_args={"check_same_thread": False} if url.startswith("sqlite") else {})
-    # shortcut: create_all instead of Alembic migrations; switch to Alembic before the first Postgres deploy (Phase 2).
-    Base.metadata.create_all(engine)
+    check_schema_current(engine)
     return sessionmaker(engine, expire_on_commit=False)
 
 

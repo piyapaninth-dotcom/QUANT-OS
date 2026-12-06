@@ -1,4 +1,4 @@
-"""HTTP API. Run: uvicorn tradeplat.api.main:app"""
+"""HTTP API. Run: uvicorn tradeplat.api.main:app --host 127.0.0.1 --no-proxy-headers (after `alembic upgrade head`)."""
 import hmac
 import logging
 from collections.abc import AsyncIterator, Iterator
@@ -14,6 +14,20 @@ from tradeplat.core.logging import setup_logging
 from tradeplat.db import audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
 
 log = logging.getLogger("api")
+
+# Audit identities are decided by the server, never taken from the request (D-012).
+LOCAL_OPERATOR = "local-operator"  # whoever holds OPERATOR_TOKEN; replaced by real user accounts in Milestone 9
+UNAUTHENTICATED = "unauthenticated"
+
+
+def _operator_secret(request: Request) -> str:
+    token = request.app.state.settings.operator_token
+    return token.get_secret_value().strip() if token else ""
+
+
+def _token_matches(secret: str, authorization: str) -> bool:
+    scheme, _, given = authorization.partition(" ")
+    return bool(secret) and scheme.lower() == "bearer" and hmac.compare_digest(given.strip().encode(), secret.encode())
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -35,15 +49,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield s
 
     def operator(request: Request, authorization: str = Header(default="")) -> str:
-        token = request.app.state.settings.operator_token
-        secret = token.get_secret_value().strip() if token else ""
+        secret = _operator_secret(request)
         # A blank `OPERATOR_TOKEN=` in .env parses as "", which would match a missing header: refuse instead.
         if not secret:
             raise HTTPException(503, "OPERATOR_TOKEN not configured")
-        scheme, _, given = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode(), secret.encode()):
+        if not _token_matches(secret, authorization):
             raise HTTPException(401, "invalid operator token")
-        return "operator"
+        return LOCAL_OPERATOR
 
     @app.get("/health")
     def health(request: Request, s: Session = Depends(session)) -> dict[str, Any]:
@@ -65,16 +77,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return cfg  # read-only; no write endpoint exists
 
     class Reason(BaseModel):
+        # Unknown fields (e.g. an old client's "actor") are ignored, not rejected: engaging must never fail on them.
         reason: str = Field(min_length=3, max_length=500)
-        actor: str = Field(default="unknown", max_length=64)
 
     @app.post("/kill-switch/engage")
-    def engage(body: Reason, s: Session = Depends(session)) -> dict[str, bool]:
-        # Unauthenticated on purpose: any component or person may stop trading.
+    def engage(body: Reason, request: Request, s: Session = Depends(session),
+               authorization: str = Header(default="")) -> dict[str, bool]:
+        # Unauthenticated on purpose: any component or person may stop trading. A wrong token still engages.
+        actor = LOCAL_OPERATOR if _token_matches(_operator_secret(request), authorization) else UNAUTHENTICATED
+        source = request.client.host if request.client else None
         st = get_state(s)
         st.kill_switch, st.kill_switch_reason, st.updated_at = True, body.reason, utcnow()
-        audit(s, body.actor, "kill_switch_engage", reason=body.reason)
-        log.warning("KILL SWITCH ENGAGED by %s: %s", body.actor, body.reason)
+        audit(s, actor, "kill_switch_engage", reason=body.reason, source_ip=source)
+        log.warning("KILL SWITCH ENGAGED by %s from %s: %s", actor, source, body.reason)
         return {"kill_switch": True}
 
     @app.post("/kill-switch/release")

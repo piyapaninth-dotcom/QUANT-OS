@@ -3,8 +3,8 @@ from datetime import datetime
 from decimal import Decimal
 
 from tradeplat.core.config import SIMULATED_MODES, RiskConfig, TradingMode
-from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, RiskDecision, TradeProposal
-from tradeplat.trading.sizing import BPS, liquidation_price, loss_per_unit, max_quantity
+from tradeplat.core.schemas import Direction, MarketSnapshot, MarketType, PortfolioSnapshot, RiskDecision, TradeProposal
+from tradeplat.trading.sizing import BPS, cash_required, loss_per_unit, max_quantity
 
 HUNDRED = Decimal(100)
 
@@ -25,11 +25,17 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
     if mkt.symbol != p.symbol:
         v.append("market_snapshot_symbol_mismatch")
 
+    # Scope (D-011). The schema already enforces these; re-checked here so the engine never trusts its input.
+    if p.market_type != MarketType.SPOT:
+        v.append(f"unsupported_market_type:{p.market_type}")
+    if p.direction != Direction.LONG:
+        v.append("short_selling_not_allowed")
+
     # Duplicates
     if p.trade_id in pf.seen_trade_ids:
         v.append("duplicate_trade_id")
-    if any(x.symbol == p.symbol and x.direction == p.direction for x in pf.positions):
-        v.append("same_symbol_direction_already_open")
+    if any(x.symbol == p.symbol for x in pf.positions):
+        v.append("symbol_already_held")
 
     # Data freshness
     if "price" not in p.data_timestamps:
@@ -74,15 +80,10 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
     if notional > cfg.max_order_notional_usdt:
         v.append("order_notional_too_large")
 
-    # Leverage, margin, liquidation
-    if p.leverage > cfg.max_leverage:
-        v.append(f"leverage_above_max:{p.leverage}>{cfg.max_leverage}")
-    margin = notional / p.leverage
-    if margin > pf.available_margin:
-        v.append("insufficient_margin")
-    liq = liquidation_price(p.direction, p.proposed_entry, p.leverage, r.maint_margin_rate)
-    if abs(p.proposed_entry - liq) < cfg.min_liquidation_buffer * abs(p.proposed_entry - p.proposed_stop_loss):
-        v.append("liquidation_too_close_to_stop")
+    # Cash (spot: no leverage, the full cost incl. fee and slippage must be available)
+    cash = cash_required(qty, p.proposed_entry, cfg.taker_fee_rate, cfg.slippage_bps)
+    if cash > pf.available_cash:
+        v.append("insufficient_cash")
 
     # Exposure
     existing = sum((x.notional for x in pf.positions), Decimal(0))
@@ -112,6 +113,6 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
 
     return RiskDecision(
         trade_id=p.trade_id, approved=not v, violations=v, max_quantity=max_qty, notional=notional,
-        estimated_loss_at_stop=loss, margin_required=margin, liquidation_price=liq,
+        estimated_loss_at_stop=loss, cash_required=cash,
         risk_config_sha256=cfg.sha256, mode=mode, evaluated_at=now,
     )

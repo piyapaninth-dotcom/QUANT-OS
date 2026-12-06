@@ -5,10 +5,10 @@
 | Area | Choice | Why |
 |---|---|---|
 | Shape | **Modular monolith** (one Python package, one API process, one worker process) | One deploy, one DB, no network hops between risk and execution. Split out services only when load proves it. |
-| Language | Python 3.12+ (dev box runs 3.15) | Quant ecosystem, async I/O, Pydantic schemas. |
+| Language | Python 3.14 everywhere: venv, Docker, CI (D-009) | Quant ecosystem, async I/O, Pydantic schemas. |
 | API | FastAPI + Uvicorn | Typed request/response validation, OpenAPI docs for free. |
 | Schemas | Pydantic v2, `extra="forbid"` | Every agent output and trade proposal is a validated object; unknown fields are rejected. |
-| DB | SQLAlchemy 2. **SQLite in dev/test**, **PostgreSQL** (+TimescaleDB for candles, Phase 2) in Docker | No Docker on the dev box today; the same models run on both. |
+| DB | SQLAlchemy 2 + Alembic migrations (explicit, D-010). **SQLite in dev/test**, **PostgreSQL 16** in Docker and CI | The same models and migrations run on both. See DATABASE.md. |
 | Cache/coordination | None yet. Redis only when two processes need shared short-lived state. | YAGNI. |
 | Money math | `decimal.Decimal` everywhere in risk/sizing/execution | Float rounding in quantities and stops is a real-money bug. |
 | AI | Anthropic Claude API behind a provider interface (Phase 4) | Agents return JSON validated by Pydantic; text never reaches the exchange. |
@@ -20,7 +20,7 @@
 ```mermaid
 flowchart LR
   subgraph A[Data intelligence]
-    MD[Binance REST/WS] --> ST[(DB: candles, funding, OI)]
+    MD[Binance spot public REST/WS] --> ST[(DB: candles, tickers)]
     NW[News / macro providers] --> NS[(DB: news, events)]
   end
   subgraph B[AI research]
@@ -66,17 +66,12 @@ tradeplat/
   core/        config, logging, schemas (shared contracts)
   trading/     risk engine + position sizing
   api/         FastAPI app
-  db.py        SQLAlchemy models + session
+  db.py        SQLAlchemy models, session, schema-version check
+migrations/        Alembic migration scripts (alembic.ini at the root)
 config/risk.toml   risk limits (human-edited, read-only to the app)
 tests/
 docs/
+.github/workflows/ci.yml
 ```
 
-## Binance futures facts (checked 2026-12-06; historical, v1 uses spot public data, D-001)
-
-- REST prod `https://fapi.binance.com`, testnet/demo `https://demo-fapi.binance.com`.
-- WS prod is split into `wss://fstream.binance.com/{public|market|private}/...`; legacy `/ws` paths are gone. Demo WS `wss://demo-fstream.binance.com`.
-- Conditional orders (STOP_MARKET, TAKE_PROFIT_MARKET, trailing) go through `POST /fapi/v1/algoOrder`; `/fapi/v1/order` rejects them (-4120).
-- HTTP 503 "Unknown error" means order status is **unknown**: reconcile, never blind-retry.
-- Limits: 2400 request weight/min per IP, 1200 orders/min per account. Watch `X-MBX-USED-WEIGHT-1M`.
-- Intervals include 3m and 12h.
+Market scope: spot only, long-only (D-011). The Binance futures notes that used to be here were removed with the futures code; they are in Git history (commit `2e53e3e`).

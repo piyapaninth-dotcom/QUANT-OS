@@ -1,0 +1,18 @@
+# Keep secrets, local environments and junk out of the Docker build context.
+.env
+.env.*
+!.env.example
+.git
+.github
+.venv*
+**/__pycache__
+**/*.pyc
+*.egg-info
+.pytest_cache
+.ruff_cache
+.mypy_cache
+*.db
+*.sqlite*
+.vs
+.vscode
+.idea
