@@ -1,0 +1,34 @@
+# Risk limits. Human-edited only; the app reads this file at startup and never writes it.
+# These are conservative DEVELOPMENT defaults, not advice and not tuned for live trading.
+
+live_trading_enabled = false
+
+max_risk_per_trade_pct = "0.5"        # % of equity lost if the stop is hit (incl. fees + slippage)
+max_daily_loss_pct = "2"
+max_weekly_loss_pct = "5"
+max_drawdown_pct = "10"               # from peak equity
+max_leverage = 3
+max_position_notional_pct = "20"      # single new position notional, % of equity
+max_total_exposure_pct = "50"         # all positions after the trade, % of equity
+max_symbol_concentration_pct = "25"   # all positions in one symbol after the trade
+max_correlated_exposure_pct = "35"    # all positions in one correlation group after the trade
+max_concurrent_positions = 3
+max_order_notional_usdt = "5000"
+min_24h_quote_volume_usdt = "50000000"
+max_spread_bps = "5"
+min_liquidation_buffer = "2"          # liquidation distance must be >= this x stop distance
+
+taker_fee_rate = "0.0005"
+slippage_bps = "5"
+
+# shortcut: static groups, replace with rolling-correlation clusters once candle storage exists (Phase 3).
+correlation_groups = [
+  ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"],
+]
+
+[max_data_age_seconds]
+price = 60          # required on every proposal
+orderbook = 30
+funding = 900
+open_interest = 900
+default = 3600

@@ -1,0 +1,57 @@
+import os
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+
+import pytest
+
+os.environ["APP_ENV"] = "test"
+os.environ.pop("BINANCE_LIVE_API_KEY", None)
+os.environ.pop("BINANCE_LIVE_API_SECRET", None)
+
+from tradeplat.core.config import ROOT, load_risk_config  # noqa: E402
+from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, SymbolRules  # noqa: E402
+
+NOW = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def cfg():
+    return load_risk_config(ROOT / "config" / "risk.toml")
+
+
+def ev():
+    return {"claim": "4H higher low above 1D EMA50", "source_id": "candles:BTCUSDT:4h", "observed_at": NOW}
+
+
+def proposal_dict(**over):
+    # Equity 10_000, risk 0.5% = 50 USDT. Entry 100000, stop 99000 (1% away).
+    # per-unit loss = 1000 + 50 + 49.5 + 50 = 1149.5 -> max qty floor(50/1149.5, 0.001) = 0.043
+    d = dict(
+        trade_id="t-00000001", symbol="BTCUSDT", market_type="USDT_M_PERPETUAL", direction="LONG",
+        strategy_id="swing_trend", strategy_version="0.1.0", timeframe="4h", market_regime="WEAK_UPTREND",
+        proposed_entry="100000", proposed_stop_loss="99000", proposed_take_profit="103000",
+        proposed_position_size="0.010", leverage=2, estimated_risk="11.5", estimated_fees="1",
+        estimated_funding="0.2", expected_reward_to_risk="3", confidence_score=0.6,
+        supporting_evidence=[ev()], contradictory_evidence=[], news_context="none material",
+        technical_context="uptrend", volume_context="normal", derivatives_context="funding neutral",
+        invalidation_conditions=["4H close below 99000"],
+        data_timestamps={"price": NOW - timedelta(seconds=5), "funding": NOW - timedelta(seconds=60)},
+        agent_reports=["r1"],
+    )
+    d.update(over)
+    return d
+
+
+@pytest.fixture
+def portfolio():
+    return PortfolioSnapshot(equity=D(10_000), available_margin=D(10_000), peak_equity=D(10_000),
+                             realized_pnl_today=D(0), realized_pnl_week=D(0))
+
+
+@pytest.fixture
+def market():
+    return MarketSnapshot(
+        symbol="BTCUSDT", bid=D("99999.9"), ask=D("100000.0"), quote_volume_24h=D("10000000000"),
+        rules=SymbolRules(tick_size=D("0.1"), step_size=D("0.001"), min_qty=D("0.001"), max_qty=D("1000"),
+                          min_notional=D("100"), maint_margin_rate=D("0.004")),
+    )
