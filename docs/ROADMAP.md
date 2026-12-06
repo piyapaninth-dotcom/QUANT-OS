@@ -8,7 +8,7 @@ Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not sta
 | # | Milestone | Status |
 |---|---|---|
 | 0 | Safety & hygiene | ✅ 2026-12-07 |
-| 1 | Foundation completion | 🟡 implemented and verified locally; awaiting first CI run (no GitHub remote yet) |
+| 1 | Foundation completion | ✅ 2026-12-07 (GitHub Actions CI green) |
 | 2 | Market data (spot) | ⬜ |
 | 3 | Quantitative analytics | ⬜ |
 | 4 | Strategies & signals | ⬜ |
@@ -35,7 +35,7 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 | Dependency ranges + `requirements-lock.txt` | D-007 |
 | `docs/ROADMAP.md`, `docs/DECISIONS.md` | this file |
 
-## M1: Foundation completion 🟡
+## M1: Foundation completion ✅
 
 **Depends on:** M0.
 
@@ -49,7 +49,9 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 | GitHub Actions: Ruff, strict Mypy, pytest (SQLite + PostgreSQL 16), `alembic check`, pip-audit, Docker build + Compose startup + `/health` | `.github/workflows/ci.yml` |
 
 **Acceptance:** tests, Ruff and Mypy pass on Python 3.14. Migrations round-trip with no drift on SQLite (locally) and PostgreSQL 16 (CI). The documented startup sequence works: verified locally on SQLite, and by the CI Docker job on PostgreSQL.
-**Remaining for ✅:** the first green CI run, which needs the GitHub remote.
+**CI result:** ✅ the first GitHub Actions run on `main` passed (2026-12-07, commit `02e3051`):
+- `checks` job: Ruff · strict Mypy · pytest, including the PostgreSQL 16 migration integration tests · `alembic check` · pip-audit security audit.
+- `docker` job: image build · Compose refuses an empty `POSTGRES_PASSWORD` · app refuses an unmigrated database · explicit `alembic upgrade head` · `/health` smoke test (`ok`, `PAPER`, `live_trading_enabled: false`).
 
 ## M2: Market data (spot)
 
@@ -164,10 +166,10 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 
 | Issue | Severity | Planned |
 |---|---|---|
-| Docker image and Compose never run on a real Docker host yet (no Docker on dev machine) | Medium | First CI run |
+| Docker image and Compose never run on a real Docker host yet (no Docker on dev machine) | Medium | ✅ Resolved 2026-12-07: CI `docker` job green |
 | Lock file is frozen on Windows; Linux wheels verified, but Linux-only transitive deps would be unpinned | Low | Revisit if CI shows drift |
 | SQLite returns times without timezone; Postgres keeps it | Low | Guard when code first compares DB times (M2+) |
-| No GitHub remote yet: CI never executed | Medium | Your decision |
+| No GitHub remote yet: CI never executed | Medium | ✅ Resolved 2026-12-07: pushed to GitHub, CI green |
 | No user accounts / rate limiting / CORS: localhost only | Medium | M9 |
 | Duplicate-trade protection relies on the caller's `seen_trade_ids` | Medium | M5 (persisted idempotency keys) |
 | Correlation groups are static | Low | M3/M7 |
