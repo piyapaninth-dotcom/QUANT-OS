@@ -201,6 +201,7 @@ The old `actor` body field was removed. If an old client still sends it, it is i
 - If either clock is unavailable or not trustworthy (no measurement, implausible or stale offset, local clock moved backwards), **fail closed**: store nothing that cycle.
 - Known limitation: this cannot protect against both clocks being wrong in the same direction (both too fast).
 - This also covers the earlier concern that a wrong but plausible server time (within the 60 s limit) could close a candle early: it can no longer make a candle look closed before the local clock agrees.
+- **Milestone 2.3a (implemented, locally tested; no worker exists yet):** `tradeplat/market_data/trusted_clock.py` provides the pure helper `trusted_now(local_now_ms, offset, previous)`. It defers all offset-trust decisions to `closure.exchange_now_ms`, returns `effective_ms = min(exchange, local)` (give it to `normalize_batch`), or a `ClockRefusal` (`NO_OFFSET`, `OFFSET_NOT_TRUSTED`, `LOCAL_CLOCK_BACKWARDS`, `EFFECTIVE_TIME_REGRESSED`; zero tolerance). The caller keeps `previous` and replaces it only with an accepted result. Regression across a worker restart is not detected. Obeying a refusal is the worker's job (2.3d).
 
 ### D-015 addendum: 2.1 follow-up after the independent review (2026-12-07)
 

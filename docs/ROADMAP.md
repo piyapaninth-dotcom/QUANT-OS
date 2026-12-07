@@ -9,7 +9,7 @@ Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not sta
 |---|---|---|
 | 0 | Safety & hygiene | ✅ 2026-12-07 |
 | 1 | Foundation completion | ✅ 2026-12-07 (GitHub Actions CI green) |
-| 2 | Market data (spot) | 🟡 in progress: 2.0 ✅, 2.1 storage ✅ (pushed, CI green on PostgreSQL 16), 2.2 Binance public REST adapter ✅ implemented, awaiting review (D-016). **Required in 2.3:** `min(exchange_now, local_now)` closure (fail closed), and same-slot insert recovery: catch IntegrityError, roll back, retry in a fresh transaction, re-read, record differing values as an issue, never drop the loser's data (D-015 addendum) |
+| 2 | Market data (spot) | 🟡 in progress: 2.0 ✅, 2.1 storage ✅ (pushed, CI green on PostgreSQL 16), 2.2 Binance public REST adapter ✅ implemented, awaiting review (D-016). **2.3a trusted clock ✅ implemented locally (`trusted_clock.py`, pure helper only; not yet committed or CI-verified; no worker yet).** **Required in 2.3:** `min(exchange_now, local_now)` closure (fail closed), and same-slot insert recovery: catch IntegrityError, roll back, retry in a fresh transaction, re-read, record differing values as an issue, never drop the loser's data (D-015 addendum) |
 | 3 | Quantitative analytics | ⬜ |
 | 4 | Strategies & signals | ⬜ |
 | 5 | Paper exchange & ledger | ⬜ |
