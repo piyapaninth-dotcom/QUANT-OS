@@ -6,6 +6,7 @@ from enum import StrEnum
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from tradeplat.core.config import TradingMode
+from tradeplat.core.timeframes import Timeframe
 
 
 class Strict(BaseModel):
@@ -50,7 +51,8 @@ class ApprovalStatus(StrEnum):
     EXPIRED = "EXPIRED"
 
 
-INTERVALS = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w"}
+# Derived from the Timeframe enum so the two can never drift apart (D-014). Exactly the 8 timeframes we store data for.
+INTERVALS = frozenset(t.value for t in Timeframe)
 
 Positive = Field(gt=0)
 

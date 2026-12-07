@@ -29,6 +29,25 @@ def test_invalid_proposals_rejected(over):
         TradeProposal(**proposal_dict(**over))
 
 
+def test_intervals_are_exactly_the_timeframe_enum():
+    from tradeplat.core.schemas import INTERVALS
+    from tradeplat.core.timeframes import Timeframe
+    assert INTERVALS == {t.value for t in Timeframe}
+    assert len(INTERVALS) == 8
+
+
+@pytest.mark.parametrize("tf", ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"])
+def test_every_supported_timeframe_is_accepted(tf):
+    assert TradeProposal(**proposal_dict(timeframe=tf)).timeframe == tf
+
+
+@pytest.mark.parametrize("tf", ["3m", "2h", "6h", "8h", "12h", "3d"])
+def test_timeframes_removed_in_d014_are_rejected(tf):
+    # These were accepted before D-014, but no market data is stored for them.
+    with pytest.raises(ValidationError):
+        TradeProposal(**proposal_dict(timeframe=tf))
+
+
 def test_missing_field_rejected():
     d = proposal_dict()
     del d["invalidation_conditions"]
