@@ -9,7 +9,7 @@ Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not sta
 |---|---|---|
 | 0 | Safety & hygiene | ✅ 2026-12-07 |
 | 1 | Foundation completion | ✅ 2026-12-07 (GitHub Actions CI green) |
-| 2 | Market data (spot) | ⬜ |
+| 2 | Market data (spot) | 🟡 in progress: 2.0 ✅ approved, 2.1 storage ✅ implemented, independent review done, follow-up (F1 race fix, F4 fingerprint, docs, PostgreSQL tests) awaiting approval. **Required in 2.3:** `min(exchange_now, local_now)` closure (fail closed), and same-slot insert recovery: catch IntegrityError, roll back, retry in a fresh transaction, re-read, record differing values as an issue, never drop the loser's data (D-015 addendum) |
 | 3 | Quantitative analytics | ⬜ |
 | 4 | Strategies & signals | ⬜ |
 | 5 | Paper exchange & ledger | ⬜ |
@@ -168,8 +168,10 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 |---|---|---|
 | Docker image and Compose never run on a real Docker host yet (no Docker on dev machine) | Medium | ✅ Resolved 2026-12-07: CI `docker` job green |
 | Lock file is frozen on Windows; Linux wheels verified, but Linux-only transitive deps would be unpinned | Low | Revisit if CI shows drift |
-| SQLite returns times without timezone; Postgres keeps it | Low | Guard when code first compares DB times (M2+) |
+| SQLite returns times without timezone; Postgres keeps it | Low | Market data stores times as UTC milliseconds and reads timestamps through `as_utc()` (2.1). Guard any new code that compares DB times |
 | No GitHub remote yet: CI never executed | Medium | ✅ Resolved 2026-12-07: pushed to GitHub, CI green |
+| 2.1 PostgreSQL behaviour (NUMERIC, correction race, rollback triggers, alembic check) has only run on SQLite so far | Medium | The tests exist (`tests/test_market_integrity.py`, `test_market_postgres.py`, parametrized `empty_db`/`migrated_db`) and run on the CI PostgreSQL 16 service; first CI run must be green before 2.2 relies on them |
+| `store_candles` does not check candle closure; same-slot insert race rolls back the loser's whole batch | Medium | 2.3 worker: closure rule and retry-in-fresh-transaction (D-015 addendum) |
 | No user accounts / rate limiting / CORS: localhost only | Medium | M9 |
 | Duplicate-trade protection relies on the caller's `seen_trade_ids` | Medium | M5 (persisted idempotency keys) |
 | Correlation groups are static | Low | M3/M7 |

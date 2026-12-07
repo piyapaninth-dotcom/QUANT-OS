@@ -151,3 +151,71 @@ The old `actor` body field was removed. If an old client still sends it, it is i
 **Updating a pin:** change the version and the digest/SHA together, in one reviewed commit.
 
 > **Addendum (security review, 2026-12-07):** the recorded `source_ip` was spoofable. Uvicorn trusts `X-Forwarded-For` from 127.0.0.1 by default; this was verified against a live server, which recorded `6.6.6.6`. Every launch command now uses `--no-proxy-headers`: the Dockerfile CMD, README and DATABASE.md. `test_server_launch_commands_ignore_proxy_headers` guards this. The `actor` was never affected.
+
+## D-014: supported timeframes and the candle-closure rule (2026-12-07)
+
+**Decision (product owner, Milestone 2 plan).** Exactly eight timeframes exist: `1m 5m 15m 30m 1h 4h 1d 1w`, defined once in `tradeplat/core/timeframes.py`. `INTERVALS` in `schemas.py` is derived from that enum, so the two cannot drift apart.
+
+**Compatibility audit.** `INTERVALS` was used in two places only (its definition and the `TradeProposal` timeframe check). Nothing else in code, tests or docs used `3m, 2h, 6h, 8h, 12h, 3d`. `TradeProposal` now rejects those six. That is stricter, not looser, and no market data would exist for them.
+
+**Time grid (UTC milliseconds).** Days start 00:00 UTC. Weeks start Monday 00:00 UTC (anchor 1970-01-05, because the epoch was a Thursday). UTC has no daylight saving.
+
+**A candle is closed only when** `open + duration + settle <= exchange_now`, with `settle` = 2 s. `exchange_now` is the local clock plus an offset measured against the exchange's server-time endpoint (round-trip midpoint).
+
+**Implemented in 2.0 (pure functions, no worker yet):**
+- `measure_offset` refuses a non-positive server time, a clock that went backwards, and a request slower than **2,000 ms**.
+- `exchange_now_ms` returns `None` (no exchange time) when there is no offset, when the offset exceeds **60,000 ms** in either direction, when the measurement is older than 10 minutes, or when our clock moved backwards. An offset above **2,000 ms** is flagged `is_suspicious` so the caller can log a warning.
+- `closure_state` says CLOSED / FORMING / FUTURE. `normalize_batch` accepts only CLOSED candles, drops FORMING ones and rejects FUTURE ones.
+- A wrong-but-plausible server time (within 60 s) can still shift "now" by up to that much. The 2 s margin only covers round-trip uncertainty.
+
+**Not implemented yet (planned for the 2.3 sync worker):** nothing yet *forces* a caller to obey a `None` clock. The worker must store nothing for that cycle, and it must log suspicious offsets.
+
+**Duplicates inside one batch (implemented in 2.0, `normalize_batch`).**
+- Copies of a slot are identical only if every value matches, including `provider_close_time_ms`. Source and fetch time do not count.
+- Any disagreement is a **conflict**: neither copy is stored (valid or not), and the result lists all copies in arrival order with each copy's own problems.
+- Identical copies collapse to one survivor, chosen by earliest `fetched_at`, then smallest `source`. The survivor alone is then validated, so an invalid candle becomes a recorded rejection, never a silent drop. The outcome does not depend on arrival order.
+- *Planned for 2.3:* re-fetching a conflicted slot on the next cycle, and recording conflicts in `market_data_issues` (the table arrives in 2.1).
+
+**Value limits (implemented in 2.0).** Candle and ticker numbers must fit `NUMERIC(38,18)`: at most 20 digits before the decimal point and 18 after, ignoring trailing zeros (`tradeplat/core/decimals.py`, reused by the database column type in 2.1). Anything else is `VALUE_OUT_OF_RANGE`, rejected for that candle only.
+
+**Normalisation (implemented in 2.0).** Every timestamp in the market-data models becomes UTC (naive timestamps are refused). A negative zero becomes a plain zero.
+
+**Pre-epoch times are unsupported.** `Timeframe.floor` returns a negative number before the first candle (for weeks, before 1970-01-05). That is never a valid candle.
+
+*(This entry was revised before commit, after the independent review of 2.0.)*
+
+## D-015: exact decimals, immutable candles, audited corrections; closure rule for the 2.3 worker (2026-12-07)
+
+**Decision (product owner, Milestone 2).**
+
+**Exact decimals.** `ExactDecimal` (`tradeplat/db_types.py`): PostgreSQL `NUMERIC(38,18)`, SQLite `VARCHAR(40)` canonical text. At most 20 integer and 18 fractional digits (the shared helper in `core/decimals.py`, also used by candle validation). No rounding: floats, strings, NaN, Infinity and out-of-range values are refused. The migration carries its own frozen copy of the column type, so later changes to the class cannot alter old migrations.
+
+**Immutable candles.** The repository only inserts. Identical copies are skipped; different copies are recorded in `market_data_issues` with the stored and proposed values in full; the stored candle is never overwritten. Issues are deduplicated by a fingerprint (the same conflict seen again raises `occurrences`; a resolved issue stays resolved). Enforcement is in code and tests, not a database trigger.
+
+**Audited correction.** The only code that changes a stored candle is `market_data/corrections.py`, reached by the manual CLI `python -m tradeplat.market_data resolve`. It requires a meaningful reason, always records the fixed identity `local-operator` (`core/identity.py`, no actor option exists), bumps `candles.revision`, preserves the original values in the issue and in the `audit_log` entry, and changes candle, issue and audit entry in one transaction. Stale or already-resolved issues are refused. Replacing a candle also requires repeating the issue id (`--confirm-issue-id`).
+
+**Migration 0002** adds `candles`, `market_symbols`, `tickers`, `sync_state` and `market_data_issues`. `worker_lease` waits for 0003 (Milestone 2.3). The application still never migrates by itself and refuses an unmigrated database.
+
+**Requirement for the 2.3 sync worker (not implemented yet; it extends D-014).**
+- A candle is closed only if the settlement rule holds against **both** clocks: `open + duration + settle <= min(exchange_now, local_now)`.
+- If either clock is unavailable or not trustworthy (no measurement, implausible or stale offset, local clock moved backwards), **fail closed**: store nothing that cycle.
+- Known limitation: this cannot protect against both clocks being wrong in the same direction (both too fast).
+- This also covers the earlier concern that a wrong but plausible server time (within the 60 s limit) could close a candle early: it can no longer make a candle look closed before the local clock agrees.
+
+### D-015 addendum: 2.1 follow-up after the independent review (2026-12-07)
+
+**Closure is the caller's job (F3).** `repository.store_candles()` is a persistence layer. It re-checks structure (`candle_problems`) but does **not** decide whether a candle is closed: it will store a candle that is still forming or dated in the future. The caller must pass only candles that already passed validation **and** the closure rule. In 2.3 the worker must enforce `effective_time = min(exchange_now, local_now)`: the settlement rule against both clocks, fail closed if either clock is unavailable or untrustworthy. Because stored candles are immutable, a forming candle that slipped in could only be fixed by the audited correction, which is why this must not be left to chance.
+
+**Concurrent corrections (F1, fixed).** Both writes of a correction are conditional `UPDATE`s with a row-count check: the candle only `WHERE revision = <revision read>`, the issue only `WHERE status = 'OPEN'`. The loser of a race matches 0 rows, raises, and the caller's transaction rolls back (including a candle update that had already succeeded in that transaction). The audit entry is written last, so a refused or stale attempt leaves none. On PostgreSQL the second `UPDATE` first waits for the other transaction's row lock and then re-checks the condition. Callers must use `with session.begin():`.
+
+**Recurring conflicts (F4, fixed).** The fingerprint of a `conflicting_candle` issue now includes the stored candle's **revision**. The same proposed values against a corrected candle open a **new** issue; repeats against the same revision still only raise `occurrences`. (Issues recorded before this change cannot exist: nothing was released.)
+
+**Concurrent insert of the same slot (F2, contract documented; recovery deferred to 2.3).** Today, if two writers insert the same slot at the same moment, the first commit wins; the second gets `IntegrityError` and its **whole batch** (candles and issues) is rolled back. Nothing stored is overwritten, but the failed attempt does not record what the loser fetched. The 2.3 worker must therefore:
+1. catch the same-slot uniqueness error;
+2. roll the failed transaction back;
+3. retry in a **fresh** transaction;
+4. re-read the stored candle (the retry then records any difference as a `market_data_issues` row, or skips an identical copy);
+5. never silently discard the losing writer's data.
+The 2.3 single-worker lease makes this rare, but the retry is still required (a stale worker after a lease takeover). Tested today: the loser's failure, that nothing is overwritten, and that a fresh retry records the difference (`tests/test_market_integrity.py`).
+
+**PostgreSQL note.** `NUMERIC(38,18)` rejects more than 20 integer digits but silently **rounds** a 19th fractional digit. `ExactDecimal` and candle validation are therefore the only guard against excess fraction digits; the database does not catch them.

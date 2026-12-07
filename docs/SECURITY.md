@@ -9,6 +9,7 @@
 - **Approvals** (Phase 6): authenticated operator only; an agent cannot approve; approvals expire.
 - **External content** (news, web pages) is untrusted data. See the prompt-injection policy in AGENT_DESIGN.md. Agents have no action-taking tools.
 - **Audit log**: kill-switch changes, risk decisions, approvals and orders are written to the `audit_log` table. There is no delete endpoint. The `actor` is decided by the server, never taken from the request: `local-operator` (valid token) or `unauthenticated` (plus source IP). Until user accounts exist (Milestone 9), `local-operator` means whoever holds `OPERATOR_TOKEN` (D-012).
+- **Market data** (Milestone 2.1): stored candles are insert-only in code. The only way to change one is the manual, audited CLI `python -m tradeplat.market_data resolve`: it needs a written reason, always records `local-operator`, preserves the original values, and works in one transaction (D-015). The database itself does not block direct SQL edits.
 - **Static checks**: Ruff with the bandit (`S`) security rules, and Mypy strict, must pass.
 - **Dependencies**: version ranges in `pyproject.toml`, exact versions in `requirements-lock.txt`. Run `pip-audit` in CI (Milestone 1).
 - **Backups**: Postgres `pg_dump` nightly in the Docker setup (Phase 11 runbook). SQLite dev DB is disposable.

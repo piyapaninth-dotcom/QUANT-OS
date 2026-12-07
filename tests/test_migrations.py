@@ -2,8 +2,6 @@
 
 Runs on SQLite always, and on PostgreSQL when TEST_POSTGRES_URL is set (CI provides PostgreSQL 16).
 """
-import os
-
 import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
@@ -16,22 +14,9 @@ from tradeplat.api.main import create_app
 from tradeplat.core.config import Settings
 from tradeplat.db import Base, alembic_config
 
-TABLES = {"audit_log", "risk_decisions", "system_state"}
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def empty_db(request, tmp_path):
-    if request.param == "sqlite":
-        yield f"sqlite:///{tmp_path / 'm.db'}"
-        return
-    url = os.environ.get("TEST_POSTGRES_URL")
-    if not url:
-        if os.environ.get("CI"):  # GitHub Actions sets CI=true: Postgres coverage must not silently vanish there
-            pytest.fail("TEST_POSTGRES_URL must be set in CI")
-        pytest.skip("TEST_POSTGRES_URL not set (CI runs these against PostgreSQL 16)")
-    command.downgrade(alembic_config(url), "base")  # start empty; the CI database is throwaway
-    yield url
-    command.downgrade(alembic_config(url), "base")
+BASELINE_TABLES = {"audit_log", "risk_decisions", "system_state"}  # revision 0001 (Milestone 1)
+MARKET_TABLES = {"candles", "market_symbols", "tickers", "sync_state", "market_data_issues"}  # revision 0002
+TABLES = BASELINE_TABLES | MARKET_TABLES  # `empty_db` (any engine) comes from conftest.py
 
 
 def tables(url):
@@ -87,8 +72,8 @@ def test_upgrade_again_keeps_data(empty_db):
         engine.dispose()
 
 
-def test_app_refuses_unmigrated_database(tmp_path):
-    s = Settings(_env_file=None, app_env="test", database_url=f"sqlite:///{tmp_path / 'empty.db'}")
+def test_app_refuses_unmigrated_database(empty_db):
+    s = Settings(_env_file=None, app_env="test", database_url=empty_db)
     with pytest.raises(RuntimeError, match="alembic upgrade head"), TestClient(create_app(s)):
         pass
 
@@ -96,3 +81,86 @@ def test_app_refuses_unmigrated_database(tmp_path):
 def test_app_starts_on_migrated_database(db_url):
     with TestClient(create_app(Settings(_env_file=None, app_env="test", database_url=db_url))) as c:
         assert c.get("/health").json()["status"] == "ok"
+
+
+# --- revision 0002 (Milestone 2.1) ---
+
+def test_market_tables_arrive_with_0002_and_leave_with_its_downgrade(empty_db):
+    cfg = alembic_config(empty_db)
+    command.upgrade(cfg, "0001")
+    assert tables(empty_db) == BASELINE_TABLES
+    command.upgrade(cfg, "0002")
+    assert tables(empty_db) == TABLES
+    command.downgrade(cfg, "0001")
+    assert tables(empty_db) == BASELINE_TABLES
+
+
+def test_upgrading_a_milestone_1_database_keeps_its_data(empty_db):
+    """A database created by Milestone 1 (revision 0001) with real rows survives the upgrade, both ways."""
+    cfg = alembic_config(empty_db)
+    command.upgrade(cfg, "0001")
+    engine = create_engine(empty_db)
+    try:
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO audit_log (at, actor, action, detail) "
+                           "VALUES (CURRENT_TIMESTAMP, 'local-operator', 'm1_row', '{}')"))
+            c.execute(text("INSERT INTO system_state (id, kill_switch, kill_switch_reason, updated_at) "
+                           "VALUES (1, true, 'm1 reason', CURRENT_TIMESTAMP)"))
+        command.upgrade(cfg, "head")
+        assert tables(empty_db) == TABLES
+        with engine.connect() as c:
+            assert c.execute(text("SELECT count(*) FROM audit_log WHERE action = 'm1_row'")).scalar() == 1
+            assert c.execute(text("SELECT kill_switch_reason FROM system_state WHERE id = 1")).scalar() == "m1 reason"
+        command.downgrade(cfg, "0001")  # removes only the market data
+        with engine.connect() as c:
+            assert c.execute(text("SELECT count(*) FROM audit_log WHERE action = 'm1_row'")).scalar() == 1
+    finally:
+        engine.dispose()
+
+
+def test_app_refuses_a_database_still_at_revision_0001(empty_db):
+    url = empty_db
+    command.upgrade(alembic_config(url), "0001")
+    s = Settings(_env_file=None, app_env="test", database_url=url)
+    with pytest.raises(RuntimeError, match=r"revision 0001.*alembic upgrade head"), TestClient(create_app(s)):
+        pass
+
+
+def test_startup_never_migrates_by_itself(empty_db):
+    url = empty_db
+    command.upgrade(alembic_config(url), "0001")
+    s = Settings(_env_file=None, app_env="test", database_url=url)
+    with pytest.raises(RuntimeError), TestClient(create_app(s)):
+        pass
+    assert tables(url) == BASELINE_TABLES  # still exactly as it was: the failed start changed nothing
+
+
+def test_market_tables_have_the_planned_keys_and_constraints(migrated_db):
+    engine = create_engine(migrated_db)
+    try:
+        insp = inspect(engine)
+        pk = {t: insp.get_pk_constraint(t)["constrained_columns"] for t in MARKET_TABLES}
+        assert pk["candles"] == ["exchange", "symbol", "timeframe", "open_time_ms"]
+        assert pk["market_symbols"] == pk["tickers"] == ["exchange", "symbol"]
+        assert pk["sync_state"] == ["exchange", "symbol", "timeframe"]
+        assert pk["market_data_issues"] == ["id"]
+        assert {c["name"] for c in insp.get_unique_constraints("market_data_issues")} == {
+            "uq_market_data_issues_fingerprint"}
+        assert {c["name"] for c in insp.get_check_constraints("candles")} == {
+            "ck_candles_open_time_nonneg", "ck_candles_revision_positive"}
+        assert "worker_lease" not in insp.get_table_names()  # arrives with 0003 in Milestone 2.3
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_price_columns_are_text_not_numeric():
+    """Guards the SQLite float trap: a NUMERIC-affinity column would turn '0.00000001' into a float on write."""
+    url = "sqlite://"
+    engine = create_engine(url)
+    try:
+        Base.metadata.create_all(engine)
+        with engine.connect() as c:
+            declared = {r[1]: r[2] for r in c.execute(text("PRAGMA table_info(candles)"))}
+        assert {declared[k] for k in ("open", "high", "low", "close", "volume", "quote_volume")} == {"VARCHAR(40)"}
+    finally:
+        engine.dispose()

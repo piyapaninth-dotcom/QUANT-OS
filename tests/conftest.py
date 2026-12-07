@@ -20,6 +20,42 @@ def migrate(url: str) -> str:
     return url
 
 
+@pytest.fixture(params=["sqlite", "postgres"])
+def empty_db(request, tmp_path):
+    """URL of an EMPTY database, on SQLite and (when TEST_POSTGRES_URL is set) PostgreSQL. Tests migrate it."""
+    if request.param == "sqlite":
+        yield f"sqlite:///{tmp_path / 'm.db'}"
+        return
+    url = os.environ.get("TEST_POSTGRES_URL")
+    if not url:
+        if os.environ.get("CI"):  # GitHub Actions sets CI=true: Postgres coverage must not silently vanish there
+            pytest.fail("TEST_POSTGRES_URL must be set in CI")
+        pytest.skip("TEST_POSTGRES_URL not set (CI runs these against PostgreSQL 16)")
+    command.downgrade(alembic_config(url), "base")  # start empty; the CI database is throwaway
+    yield url
+    command.downgrade(alembic_config(url), "base")
+
+
+@pytest.fixture
+def migrated_db(empty_db):
+    """The same, migrated to the latest revision."""
+    return migrate(empty_db)
+
+
+@pytest.fixture
+def postgres_db():
+    """A migrated, empty PostgreSQL 16 database for behaviour SQLite cannot show. Skipped locally without
+    TEST_POSTGRES_URL; fails (never skips) in CI, where the service always exists."""
+    url = os.environ.get("TEST_POSTGRES_URL")
+    if not url:
+        if os.environ.get("CI"):
+            pytest.fail("TEST_POSTGRES_URL must be set in CI")
+        pytest.skip("TEST_POSTGRES_URL not set (CI runs these against PostgreSQL 16)")
+    command.downgrade(alembic_config(url), "base")
+    yield migrate(url)
+    command.downgrade(alembic_config(url), "base")
+
+
 @pytest.fixture
 def db_url(tmp_path):
     return migrate(f"sqlite:///{tmp_path / 't.db'}")

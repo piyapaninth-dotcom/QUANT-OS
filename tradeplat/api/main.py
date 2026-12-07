@@ -10,14 +10,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from tradeplat.core.config import Settings, load_risk_config
+from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
 from tradeplat.db import audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
 
 log = logging.getLogger("api")
 
-# Audit identities are decided by the server, never taken from the request (D-012).
-LOCAL_OPERATOR = "local-operator"  # whoever holds OPERATOR_TOKEN; replaced by real user accounts in Milestone 9
-UNAUTHENTICATED = "unauthenticated"
+# Audit identities are decided by the server, never taken from the request (D-012). Defined in core/identity.py.
 
 
 def _operator_secret(request: Request) -> str:

@@ -9,9 +9,9 @@
 | CI | SQLite **and** PostgreSQL 16 (migration tests) | `TEST_POSTGRES_URL` in the workflow |
 | Docker Compose | PostgreSQL 16 (`postgres:16.16-trixie`, pinned by digest) | built by `docker-compose.yml` from `POSTGRES_PASSWORD` |
 
-The same SQLAlchemy models (`tradeplat/db.py`) run on both engines. TimescaleDB is reconsidered in Milestone 2 if candle volume justifies it (D-013).
+The same SQLAlchemy models (`tradeplat/db.py`) run on both engines. TimescaleDB was reconsidered in Milestone 2 and rejected for now (ordinary PostgreSQL handles the expected candle volume: about 1.1 million rows a year for BTC and ETH at all 8 timeframes). Revisit beyond roughly 100 million rows.
 
-## Tables (revision 0001)
+## Tables, revision 0001 (Milestone 1)
 
 | Table | Purpose | Key columns |
 |---|---|---|
@@ -23,11 +23,60 @@ Times are stored as `TIMESTAMP WITH TIME ZONE` on Postgres. **SQLite has no time
 
 Constraint names follow a fixed convention (`pk_<table>`, `ix_<table>_<column>`, …), set on `Base.metadata`. Names are therefore identical on SQLite and Postgres, and later migrations can refer to them.
 
+## Market data tables, revision 0002 (Milestone 2.1)
+
+| Table | Key | Holds |
+|---|---|---|
+| `candles` | `(exchange, symbol, timeframe, open_time_ms)` | One **closed** candle: OHLC, volume, quote volume, trade count, `provider_close_time_ms`, `source`, `fetched_at`, `revision` (1 = as first stored) |
+| `market_symbols` | `(exchange, symbol)` | Spot pairs and their trading filters (tick size, step size, min/max quantity, min notional) |
+| `tickers` | `(exchange, symbol)` | Latest price snapshot, overwritten each cycle |
+| `sync_state` | `(exchange, symbol, timeframe)` | Newest candle stored, last success and attempt, failure count, last error |
+| `market_data_issues` | `id` (unique `fingerprint`) | Rejected candles, conflicts and gaps, with the full stored and proposed values |
+
+`worker_lease` (the single-worker lock) arrives with migration `0003` in Milestone 2.3.
+
+- Times are integer **milliseconds since 1970 (UTC)** (`open_time_ms`), which avoids SQLite's missing-timezone problem. `fetched_at` and similar columns are timezone-aware; `tradeplat.db.as_utc()` makes SQLite and PostgreSQL values agree when reading.
+- Exchange, symbol and timeframe are plain strings checked in code. Adding a timeframe needs no migration.
+- There are no numeric CHECK constraints (such as high >= low) in the database: on SQLite the numbers are text, so SQL comparisons would be wrong. Validation is in code (`market_data/validation.py`).
+
+### Exact decimals (`ExactDecimal`, D-015)
+
+| | PostgreSQL | SQLite |
+|---|---|---|
+| Column | `NUMERIC(38,18)` | `VARCHAR(40)` holding canonical text |
+| Why | exact | SQLAlchemy's Numeric goes through a float on SQLite, and a NUMERIC-affinity column would turn the text into a float |
+
+Up to 20 digits before the decimal point and 18 after (trailing zeros ignored). Nothing is ever rounded: floats, strings, NaN, Infinity and values that do not fit are refused. SQLAlchemy reports that refusal as `StatementError`, with the original `ValueError` or `TypeError` in `.orig`. **Never compare or add these columns in SQL** (on SQLite `'9' > '10'`); do arithmetic in Python. Beware: Python's own `Decimal` arithmetic (`-x`, `x + 0`) rounds to 28 digits by default; use `copy_abs()` / `copy_negate()` on 38-digit values.
+
+### Candles are immutable (D-015)
+
+`market_data/repository.py` can only **insert** candles. A fetched candle that is already stored is skipped when identical, and recorded in `market_data_issues` (stored and proposed values in full) when different; the stored candle is never overwritten. The same conflict seen again only raises `occurrences` (the fingerprint includes the stored candle's `revision`, so the same proposal against a corrected candle is a new issue).
+
+Contract for callers (D-015 addendum): `store_candles` does **not** check that a candle is closed; the caller must pass only validated, closed candles. Two writers inserting the same slot at once: the first commit wins, the second gets `IntegrityError` and its whole batch rolls back (nothing is overwritten). The 2.3 worker must roll back, retry in a fresh transaction and record any difference as an issue. Corrections use conditional `UPDATE`s (`WHERE revision = …`, `WHERE status = 'OPEN'`) with row-count checks, so two operators cannot both resolve one issue.
+
+This is enforced by the code and its tests, **not by the database**: someone with direct SQL access can still change a row. (A database trigger or a restricted worker role is a possible later hardening.)
+
+### Correcting a conflicting candle (manual, audited)
+
+```powershell
+.venv\Scripts\python -m tradeplat.market_data issues list
+.venv\Scripts\python -m tradeplat.market_data issues show 1
+.venv\Scripts\python -m tradeplat.market_data resolve 1 --keep-stored --reason "Stored value matches two other exchanges"
+.venv\Scripts\python -m tradeplat.market_data resolve 1 --use-proposed 0 --reason "Confirmed on the exchange website" --confirm-issue-id 1
+```
+
+- A meaningful `--reason` is required (at least 3 words, 15 characters).
+- The actor is always `local-operator`. There is no option to name anyone else.
+- `--use-proposed` replaces the candle, raises its `revision` by 1, closes the issue and writes an `audit_log` entry holding the reason, the original values and the new values, all in one transaction.
+- The original candle stays on file permanently, inside the issue (`stored_values`, never edited or deleted) and in the audit entry.
+- Stale issues (the candle changed since) and issues that are already resolved are refused.
+- Like the API, the command refuses a database that has not been migrated.
+
 ## Migrations (Alembic)
 
 A **migration** is a numbered script that changes the database structure. The database records which scripts it has run, in the `alembic_version` table, so every copy of the database can be brought to exactly the same structure without losing data.
 
-- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above).
+- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables below).
 - Config: `alembic.ini` (contains **no** database URL), `migrations/env.py` (reads `DATABASE_URL`, like the app).
 
 ### Migrations are explicit (D-010)
@@ -35,7 +84,7 @@ A **migration** is a numbered script that changes the database structure. The da
 The app **never** changes the schema by itself. At startup it checks that the database is at the latest revision. If not, it refuses to start with:
 
 ```
-database schema is at revision None, code expects 0001: run `alembic upgrade head`
+database schema is at revision None, code expects 0002: run `alembic upgrade head`
 ```
 
 ### Startup sequence: local (PowerShell)

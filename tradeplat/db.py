@@ -1,18 +1,40 @@
 """SQLAlchemy models. SQLite in dev/test, Postgres in Docker; same models."""
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import JSON, Boolean, DateTime, Engine, Integer, MetaData, String, create_engine, select, text
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Engine,
+    Integer,
+    MetaData,
+    SmallInteger,
+    String,
+    UniqueConstraint,
+    create_engine,
+    select,
+    text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from tradeplat.core.config import ROOT
+from tradeplat.db_types import ExactDecimal
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def as_utc(value: datetime) -> datetime:
+    """SQLite returns times without a timezone (they were stored as UTC); PostgreSQL returns the session's zone."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class Base(DeclarativeBase):
@@ -52,6 +74,104 @@ class SystemState(Base):
     kill_switch: Mapped[bool] = mapped_column(Boolean, default=False)
     kill_switch_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# --- Market data (Milestone 2.1, migration 0002). Prices and quantities are ExactDecimal: see db_types.py. ---
+# Exchange, symbol and timeframe are plain strings validated in code, so adding one needs no migration.
+
+class MarketSymbolRow(Base):
+    """One spot trading pair and its trading filters, as last reported by the exchange (mutable)."""
+    __tablename__ = "market_symbols"
+    exchange: Mapped[str] = mapped_column(String(16), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    base_asset: Mapped[str] = mapped_column(String(20))
+    quote_asset: Mapped[str] = mapped_column(String(20))
+    is_trading: Mapped[bool] = mapped_column(Boolean)
+    tick_size: Mapped[Decimal] = mapped_column(ExactDecimal())
+    step_size: Mapped[Decimal] = mapped_column(ExactDecimal())
+    min_qty: Mapped[Decimal] = mapped_column(ExactDecimal())
+    max_qty: Mapped[Decimal] = mapped_column(ExactDecimal())
+    min_notional: Mapped[Decimal] = mapped_column(ExactDecimal())
+    source: Mapped[str] = mapped_column(String(64))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CandleRow(Base):
+    """One CLOSED candle. Never updated by the worker or API; only the audited correction command bumps `revision`."""
+    __tablename__ = "candles"
+    exchange: Mapped[str] = mapped_column(String(16), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    timeframe: Mapped[str] = mapped_column(String(3), primary_key=True)
+    open_time_ms: Mapped[int] = mapped_column(BigInteger, primary_key=True)  # UTC milliseconds
+    open: Mapped[Decimal] = mapped_column(ExactDecimal())
+    high: Mapped[Decimal] = mapped_column(ExactDecimal())
+    low: Mapped[Decimal] = mapped_column(ExactDecimal())
+    close: Mapped[Decimal] = mapped_column(ExactDecimal())
+    volume: Mapped[Decimal] = mapped_column(ExactDecimal())
+    quote_volume: Mapped[Decimal | None] = mapped_column(ExactDecimal(), nullable=True)
+    trade_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider_close_time_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source: Mapped[str] = mapped_column(String(64))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revision: Mapped[int] = mapped_column(SmallInteger, default=1)  # 1 = as first stored; +1 per audited correction
+    __table_args__ = (
+        CheckConstraint("open_time_ms >= 0", name="open_time_nonneg"),
+        CheckConstraint("revision >= 1", name="revision_positive"),
+    )
+
+
+class TickerRow(Base):
+    """Latest price snapshot per pair (overwritten each cycle)."""
+    __tablename__ = "tickers"
+    exchange: Mapped[str] = mapped_column(String(16), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    last_price: Mapped[Decimal] = mapped_column(ExactDecimal())
+    bid: Mapped[Decimal | None] = mapped_column(ExactDecimal(), nullable=True)
+    ask: Mapped[Decimal | None] = mapped_column(ExactDecimal(), nullable=True)
+    volume_24h: Mapped[Decimal] = mapped_column(ExactDecimal())
+    quote_volume_24h: Mapped[Decimal] = mapped_column(ExactDecimal())
+    price_change_pct_24h: Mapped[Decimal | None] = mapped_column(ExactDecimal(), nullable=True)
+    exchange_time_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source: Mapped[str] = mapped_column(String(64))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class SyncStateRow(Base):
+    """Where the worker is up to, per series, and how healthy it is."""
+    __tablename__ = "sync_state"
+    exchange: Mapped[str] = mapped_column(String(16), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    timeframe: Mapped[str] = mapped_column(String(3), primary_key=True)
+    newest_open_time_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # newest candle stored
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
+class MarketDataIssue(Base):
+    """Investigation record: a rejected candle, a conflict, a gap. Never deleted; resolution is recorded in place."""
+    __tablename__ = "market_data_issues"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(16))
+    symbol: Mapped[str] = mapped_column(String(20))
+    timeframe: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    open_time_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    kind: Mapped[str] = mapped_column(String(48))
+    severity: Mapped[str] = mapped_column(String(8))  # INFO | WARNING | ERROR
+    detail: Mapped[str] = mapped_column(String(500))
+    stored_values: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)  # the stored candle, in full
+    proposed_values: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)  # candidates, in order
+    fingerprint: Mapped[str] = mapped_column(String(64))  # SHA-256 of what the issue is about: repeats count, not add
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(12), default="OPEN", index=True)  # OPEN | RESOLVED
+    resolution: Mapped[str | None] = mapped_column(String(32), nullable=True)  # KEPT_STORED | REPLACED_WITH_PROPOSED
+    resolution_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    __table_args__ = (UniqueConstraint("fingerprint"),)
 
 
 def alembic_config(url: str | None = None) -> Config:
