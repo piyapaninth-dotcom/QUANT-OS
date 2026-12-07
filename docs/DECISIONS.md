@@ -261,7 +261,7 @@ Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
 
 ## D-017: worker lease and fenced writes (Milestone 2.3b) (2026-12-08)
 
-**Status.** Implemented locally. The PostgreSQL concurrency tests (`tests/test_lease.py`) have **not** been run yet, so the guarantee below is a design claim until CI passes them. No worker exists.
+**Status.** Milestone 2.3b passed PostgreSQL 16 integration testing in GitHub Actions run #7 on the feature branch `feat/milestone-2.3b-lease` (commit `f013a9f`): 966 tests passed, none failed or skipped, including the transaction-identity, locking and concurrency tests in `tests/test_lease.py`. Merge into `main` is pending. The tests support the guarantee below for the cases they cover; they do not prove it for every timing. No worker exists.
 
 **Decision (product owner).** One row, `worker_lease.market_sync` (migration 0003), decides who may write. PostgreSQL's clock decides expiry (`clock_timestamp()`, read after the row lock). Lease 60 s, intended renewal every 15 s; lock, statement and idle-in-transaction timeouts 5 s, 10 s, 15 s. Every acquisition raises `fencing_token`; renewal and release do not. An expired lease cannot be renewed.
 
@@ -284,6 +284,6 @@ Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
 - The id query runs under `no_autoflush`. SQLAlchemy otherwise flushes pending changes before any query, which would send them before the check.
 - The final lease check locks and **re-reads the row from the database** (`populate_existing`), not from the session's cache.
 - A static test allows `repository.py` only `scalar`, `scalars`, `add`, `add_all` and `flush` on its session, and only `select` and `Session` from SQLAlchemy. It catches accidents, not deliberately dynamic code.
-- The listener, check order and wiring are tested locally on SQLite with fake transaction-id SQL functions. Real ids, raw SQL, locks, expiry and concurrency still need the PostgreSQL tests, which have **not** been run.
+- The listener, check order and wiring are tested locally on SQLite with fake transaction-id SQL functions. Real ids, raw SQL, locks, expiry and concurrency are covered by the PostgreSQL tests, which passed in CI run #7.
 
 **Deferred.** The worker loop and its renewal timer, polling, sync-state updates (they belong inside the same fenced transaction), the same-slot `IntegrityError` retry (still required in 2.3, D-015 addendum), and `provider_state`.
