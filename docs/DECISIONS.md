@@ -258,3 +258,32 @@ Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
 - Neither host showed a limitation for these four endpoints.
 
 **Known limitations.** The local budget counts the larger of our own sends and the exchange's last reported count plus anything we sent after that report. The ban state and the weight budget live in memory, so a restart forgets them (2.3 must persist what matters). The local budget cannot see other programs sharing the IP, except through the exchange's own used-weight header. The 2026-03-27 changelog says some endpoints cost weight 0 on success; we still charge the documented weight (more cautious). An empty order book appears as bid and ask of 0, which `ticker_problems` reports. The transport is not thread-safe: 2.3 must use one transport per worker thread or add locking. HTTP 418, 451 and 429 handling is tested only with mocked replies (the probe never saw them). The adapter has only run against mocked replies and two single-shot probes, never a long unattended run.
+
+## D-017: worker lease and fenced writes (Milestone 2.3b) (2026-12-08)
+
+**Status.** Implemented locally. The PostgreSQL concurrency tests (`tests/test_lease.py`) have **not** been run yet, so the guarantee below is a design claim until CI passes them. No worker exists.
+
+**Decision (product owner).** One row, `worker_lease.market_sync` (migration 0003), decides who may write. PostgreSQL's clock decides expiry (`clock_timestamp()`, read after the row lock). Lease 60 s, intended renewal every 15 s; lock, statement and idle-in-transaction timeouts 5 s, 10 s, 15 s. Every acquisition raises `fencing_token`; renewal and release do not. An expired lease cannot be renewed.
+
+**Transaction ownership.** `market_data/lease.py` offers `acquire`, `renew`, `release` and `store_batch_fenced`. None takes or returns a session or connection. The module opens the transaction (READ COMMITTED), locks the lease row, checks holder, token and expiry, runs `repository.store_batch`, checks again, and alone commits or rolls back. `repository.py` must never commit, roll back, close or begin (tested).
+
+**Guarantee.** A write made through `store_batch_fenced` cannot commit after a successor has acquired the lease, because the successor needs the row lock the write holds.
+
+**Failures.** `LeaseLost`: stop and exit. `LeaseRowMissing`, `LeaseBackendError`: refuse. Database errors pass through; the lease module has then committed nothing, but data that misused code committed by itself (see below) stays stored whatever error follows. `CommitOutcomeUnknown`: the connection failed at COMMIT; nothing is retried automatically.
+
+**Known limitations.**
+- A commit may land slightly after `expires_at`, before any successor can acquire.
+- Not fenced: writes through another session, use of the private guard, direct SQL, requests to the exchange.
+- A database restore or failover to an older copy rewinds the lease row.
+- PostgreSQL 16 has no whole-transaction timeout: a very long chain of short statements delays a successor (and is rolled back if it ends after expiry).
+- **Unsupported internal misuse:** raw `COMMIT`/`ROLLBACK` SQL or `Session.connection().commit()` inside the write. It is detected only when the write returns (if the write raises first, the id is never checked). Data it already committed cannot be undone, and statements it sends or flushes before returning run without the lock or timeouts; a second raw `COMMIT` would store them.
+
+**Transaction-boundary guard (added after independent review, option B).**
+- A `before_commit` listener on the guard's own session refuses `Session.commit()` during the write, before anything is sent; a caught and ignored refusal still fails the whole write.
+- The guard records PostgreSQL's transaction id (`pg_current_xact_id()`) after locking the row, and requires the same id (`pg_current_xact_id_if_assigned()`) **before** the final flush and again after it.
+- The id query runs under `no_autoflush`. SQLAlchemy otherwise flushes pending changes before any query, which would send them before the check.
+- The final lease check locks and **re-reads the row from the database** (`populate_existing`), not from the session's cache.
+- A static test allows `repository.py` only `scalar`, `scalars`, `add`, `add_all` and `flush` on its session, and only `select` and `Session` from SQLAlchemy. It catches accidents, not deliberately dynamic code.
+- The listener, check order and wiring are tested locally on SQLite with fake transaction-id SQL functions. Real ids, raw SQL, locks, expiry and concurrency still need the PostgreSQL tests, which have **not** been run.
+
+**Deferred.** The worker loop and its renewal timer, polling, sync-state updates (they belong inside the same fenced transaction), the same-slot `IntegrityError` retry (still required in 2.3, D-015 addendum), and `provider_state`.

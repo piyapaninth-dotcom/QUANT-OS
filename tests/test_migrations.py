@@ -9,6 +9,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 from tradeplat.api.main import create_app
 from tradeplat.core.config import Settings
@@ -16,7 +17,7 @@ from tradeplat.db import Base, alembic_config
 
 BASELINE_TABLES = {"audit_log", "risk_decisions", "system_state"}  # revision 0001 (Milestone 1)
 MARKET_TABLES = {"candles", "market_symbols", "tickers", "sync_state", "market_data_issues"}  # revision 0002
-TABLES = BASELINE_TABLES | MARKET_TABLES  # `empty_db` (any engine) comes from conftest.py
+TABLES = BASELINE_TABLES | MARKET_TABLES | {"worker_lease"}  # revision 0003; `empty_db` is in conftest.py
 
 
 def tables(url):
@@ -90,7 +91,7 @@ def test_market_tables_arrive_with_0002_and_leave_with_its_downgrade(empty_db):
     command.upgrade(cfg, "0001")
     assert tables(empty_db) == BASELINE_TABLES
     command.upgrade(cfg, "0002")
-    assert tables(empty_db) == TABLES
+    assert tables(empty_db) == BASELINE_TABLES | MARKET_TABLES
     command.downgrade(cfg, "0001")
     assert tables(empty_db) == BASELINE_TABLES
 
@@ -148,9 +149,55 @@ def test_market_tables_have_the_planned_keys_and_constraints(migrated_db):
             "uq_market_data_issues_fingerprint"}
         assert {c["name"] for c in insp.get_check_constraints("candles")} == {
             "ck_candles_open_time_nonneg", "ck_candles_revision_positive"}
-        assert "worker_lease" not in insp.get_table_names()  # arrives with 0003 in Milestone 2.3
     finally:
         engine.dispose()
+
+
+# --- revision 0003 (Milestone 2.3b) ---
+
+LEASE_ROWS = text("SELECT name, holder_id, fencing_token, expires_at FROM worker_lease")
+
+
+def test_0003_adds_one_free_lease_row_and_its_downgrade_removes_only_the_lease(empty_db):
+    cfg = alembic_config(empty_db)
+    command.upgrade(cfg, "0002")
+    engine = create_engine(empty_db)
+    try:
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO sync_state (exchange, symbol, timeframe, consecutive_failures) "
+                           "VALUES ('binance', 'BTCUSDT', '1h', 0)"))
+        command.upgrade(cfg, "0003")
+        with engine.begin() as c:
+            assert c.execute(LEASE_ROWS).all() == [("market_sync", None, 0, None)]
+            c.execute(text("UPDATE worker_lease SET fencing_token = 7"))
+        command.downgrade(cfg, "0002")
+        assert tables(empty_db) == BASELINE_TABLES | MARKET_TABLES
+        with engine.connect() as c:
+            assert c.execute(text("SELECT count(*) FROM sync_state")).scalar() == 1
+        command.upgrade(cfg, "0003")
+        with engine.connect() as c:
+            assert c.execute(LEASE_ROWS).all() == [("market_sync", None, 0, None)]  # the token is lost: documented
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("change", ["fencing_token = -1", "holder_id = 'half-held'",
+                                    "expires_at = CURRENT_TIMESTAMP"])
+def test_lease_constraints_refuse_impossible_rows(migrated_db, change):
+    engine = create_engine(migrated_db)
+    try:
+        with pytest.raises(IntegrityError), engine.begin() as c:
+            c.execute(text(f"UPDATE worker_lease SET {change}"))  # noqa: S608  (fixed test strings)
+    finally:
+        engine.dispose()
+
+
+def test_a_database_still_at_0002_is_refused(empty_db):
+    command.upgrade(alembic_config(empty_db), "0002")
+    s = Settings(_env_file=None, app_env="test", database_url=empty_db)
+    with pytest.raises(RuntimeError, match=r"revision 0002.*0003"), TestClient(create_app(s)):
+        pass
+    assert tables(empty_db) == BASELINE_TABLES | MARKET_TABLES
 
 
 def test_sqlite_price_columns_are_text_not_numeric():

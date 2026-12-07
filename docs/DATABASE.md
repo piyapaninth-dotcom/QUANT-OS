@@ -33,7 +33,7 @@ Constraint names follow a fixed convention (`pk_<table>`, `ix_<table>_<column>`,
 | `sync_state` | `(exchange, symbol, timeframe)` | Newest candle stored, last success and attempt, failure count, last error |
 | `market_data_issues` | `id` (unique `fingerprint`) | Rejected candles, conflicts and gaps, with the full stored and proposed values |
 
-`worker_lease` (the single-worker lock) arrives with migration `0003` in Milestone 2.3.
+`worker_lease` (the single-worker lock) arrives with migration `0003`, described below.
 
 - Times are integer **milliseconds since 1970 (UTC)** (`open_time_ms`), which avoids SQLite's missing-timezone problem. `fetched_at` and similar columns are timezone-aware; `tradeplat.db.as_utc()` makes SQLite and PostgreSQL values agree when reading.
 - Exchange, symbol and timeframe are plain strings checked in code. Adding a timeframe needs no migration.
@@ -72,11 +72,23 @@ This is enforced by the code and its tests, **not by the database**: someone wit
 - Stale issues (the candle changed since) and issues that are already resolved are refused.
 - Like the API, the command refuses a database that has not been migrated.
 
+## Worker lease, revision 0003 (Milestone 2.3b)
+
+| Table | Key | Holds |
+|---|---|---|
+| `worker_lease` | `name` | `holder_id`, `fencing_token` (BIGINT, +1 per acquisition), `acquired_at`, `heartbeat_at`, `expires_at`, `holder_label` (diagnostics) |
+
+- The migration inserts the one row, `market_sync`, free with token 0. The application never creates it: a missing row stops the operation.
+- A row is either free (holder and all three times empty) or held (all set); a CHECK constraint enforces this.
+- **Using** the lease needs PostgreSQL. SQLite gets the same table so migrations and models can be tested, but the lease functions refuse it.
+- **Upgrade:** stop workers, then `alembic upgrade head`, then `alembic current` (expect `0003`). The API also refuses to start until this is done.
+- **Downgrade removes the lease state.** The token restarts at 0 after the next upgrade. Never downgrade while a worker is running.
+
 ## Migrations (Alembic)
 
 A **migration** is a numbered script that changes the database structure. The database records which scripts it has run, in the `alembic_version` table, so every copy of the database can be brought to exactly the same structure without losing data.
 
-- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables below).
+- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables; `0003_worker_lease.py` creates `worker_lease`).
 - Config: `alembic.ini` (contains **no** database URL), `migrations/env.py` (reads `DATABASE_URL`, like the app).
 
 ### Migrations are explicit (D-010)
@@ -84,7 +96,7 @@ A **migration** is a numbered script that changes the database structure. The da
 The app **never** changes the schema by itself. At startup it checks that the database is at the latest revision. If not, it refuses to start with:
 
 ```
-database schema is at revision None, code expects 0002: run `alembic upgrade head`
+database schema is at revision None, code expects 0003: run `alembic upgrade head`
 ```
 
 ### Startup sequence: local (PowerShell)

@@ -174,6 +174,25 @@ class MarketDataIssue(Base):
     __table_args__ = (UniqueConstraint("fingerprint"),)
 
 
+class WorkerLeaseRow(Base):
+    """Who may write market data. One row, inserted by migration 0003; used only by market_data/lease.py (D-017)."""
+    __tablename__ = "worker_lease"
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    holder_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    fencing_token: Mapped[int] = mapped_column(BigInteger)  # +1 per acquisition, never reused
+    acquired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    holder_label: Mapped[str | None] = mapped_column(String(64), nullable=True)  # diagnostics only
+    __table_args__ = (
+        CheckConstraint("fencing_token >= 0", name="token_nonneg"),
+        CheckConstraint(
+            "(holder_id IS NULL AND acquired_at IS NULL AND heartbeat_at IS NULL AND expires_at IS NULL) OR "
+            "(holder_id IS NOT NULL AND acquired_at IS NOT NULL AND heartbeat_at IS NOT NULL "
+            "AND expires_at IS NOT NULL)", name="held_or_free"),
+    )
+
+
 def alembic_config(url: str | None = None) -> Config:
     cfg = Config(str(ROOT / "alembic.ini"))
     if url:
