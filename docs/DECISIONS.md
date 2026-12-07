@@ -219,3 +219,41 @@ The old `actor` body field was removed. If an old client still sends it, it is i
 The 2.3 single-worker lease makes this rare, but the retry is still required (a stale worker after a lease takeover). Tested today: the loser's failure, that nothing is overwritten, and that a fresh retry records the difference (`tests/test_market_integrity.py`).
 
 **PostgreSQL note.** `NUMERIC(38,18)` rejects more than 20 integer digits but silently **rounds** a 19th fractional digit. `ExactDecimal` and candle validation are therefore the only guard against excess fraction digits; the database does not catch them.
+
+
+## D-016: Binance public Spot REST adapter (Milestone 2.2) (2026-12-07)
+
+**Decision (product owner).** A read-only adapter for Binance's public Spot market data, behind a provider-neutral interface (`market_data/providers/base.py`). It returns data; it never stores it, never decides a candle is closed and never touches sync state. Those belong to 2.3.
+
+**Approved choices.** Synchronous `httpx.Client`; default host `https://data-api.binance.vision`, `api.binance.com` allowed only when chosen explicitly, **no automatic failover**; local weight budget 1,200 per minute (the exchange allows 6,000); a malformed kline row rejects its whole page; exactly 12 fields per kline row; explicit symbols only for exchange information and tickers (at most 20, no fetch-all); `trust_env=False`, redirects off, TLS verification on; constructor arguments only (no change to `core/config.py`, no new setting); a test-session guard that blocks every non-loopback connection.
+
+**What the code can do.** Four public GET paths only: `/api/v3/time` (weight 1), `/api/v3/exchangeInfo` (20), `/api/v3/klines` (2), `/api/v3/ticker/24hr` (2 for up to 20 symbols). Anything else is refused before a request is made, as are authentication-style parameters. There is no method that places an order or reads an account, and no credential can be passed. The provider package may import only `tradeplat.core` and `tradeplat.market_data` (tested).
+
+**Behaviour worth remembering.**
+- `end_ms` is an **inclusive upper bound on a candle's open time**; `start_ms` and `end_ms` must lie on the timeframe grid. Pagination uses `limit=1000`, is bounded by `max_pages` (default 200, hard cap 500) and `max_candles`. `max_candles` is an exact cap: each request asks for `min(1000, candles still allowed)`, and a reply with more rows than asked for is rejected as malformed. A truncated result gives `next_start_ms` (the open time after the last candle returned) so a later call resumes with no gap or overlap.
+- Prices arrive as strings and become `Decimal` straight from the text. A JSON number with a point or exponent is refused (no float can exist). The response-size limit is enforced while the body is read.
+- Retries (timeouts, connection errors, 500/502/503/504, 429) are bounded: 3 retries, exponential backoff with bounded jitter. The 30 s deadline covers the whole call: backoff sleeps, weight-budget waits, and the connect, read and body-streaming time of every attempt (each request's timeouts are capped to the time left). `Retry-After` is honoured up to 60 s, otherwise `RateLimited` is raised without sleeping. HTTP 418 is never retried and blocks further calls (checked before every attempt) without any request until the ban time; HTTP 451 is raised and never bypassed.
+- Duplicates and out-of-order rows are passed on untouched; `normalize_batch` deals with them. The newest candle is normally still forming and is returned like the others.
+- `server_time()` uses `closure.measure_offset` and additionally rejects an implausible offset (`ClockMeasurementRejected`). The 2.3 rule `min(exchange_now, local_now)` is **not** applied here.
+- Unusable symbol rules (missing filters, non-positive tick or step, `min_qty > max_qty`, negative notional) come back as rejections with a reason, never as a silently defaulted value. A zero minimum notional is valid because the risk rules allow it.
+
+**Public probe, run once on 2026-12-07 from the development machine (`scripts/binance_probe.py`, 6 GET requests per host, 12 in all).**
+
+| Endpoint | `data-api.binance.vision` | `api.binance.com` |
+|---|---|---|
+| `/api/v3/time` | 200 | 200 |
+| `/api/v3/exchangeInfo` (BTCUSDT, ETHUSDT) | 200 | 200 |
+| `/api/v3/klines` 1h, 1d, 1w | 200 | 200 |
+| `/api/v3/ticker/24hr` (explicit symbols) | 200 | 200 |
+
+No 418 or 451 was seen on either host, so nothing is known about how Binance answers a rate-limit or location refusal from this machine: those paths are tested only with mocked replies. Measured clock offsets were +114 ms and -40 ms.
+
+Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
+- Weights match the documentation exactly (the used-weight header rose by 1, 20, 2, 2 per call). The header `X-MBX-USED-WEIGHT-1M` is present on both hosts.
+- `rateLimits` lists `REQUEST_WEIGHT` 6,000 per minute.
+- The two hosts returned identical symbol filters. The filters are `PRICE_FILTER`, `LOT_SIZE` and **`NOTIONAL`** (not `MIN_NOTIONAL`); the adapter reads `NOTIONAL` first and falls back to `MIN_NOTIONAL`.
+- Klines: 12 fields per row; `endTime` is inclusive on the open time; the close time equals open + length - 1; daily and weekly candles sit on the UTC and Monday grids that `timeframes.py` defines.
+- `ticker/24hr` with an explicit `symbols` list returns a list; bid and ask are present; `closeTime` is the end of the 24-hour window, **not** the current time, so it must not be used as a clock.
+- Neither host showed a limitation for these four endpoints.
+
+**Known limitations.** The local budget counts the larger of our own sends and the exchange's last reported count plus anything we sent after that report. The ban state and the weight budget live in memory, so a restart forgets them (2.3 must persist what matters). The local budget cannot see other programs sharing the IP, except through the exchange's own used-weight header. The 2026-03-27 changelog says some endpoints cost weight 0 on success; we still charge the documented weight (more cautious). An empty order book appears as bid and ask of 0, which `ticker_problems` reports. The transport is not thread-safe: 2.3 must use one transport per worker thread or add locking. HTTP 418, 451 and 429 handling is tested only with mocked replies (the probe never saw them). The adapter has only run against mocked replies and two single-shot probes, never a long unattended run.

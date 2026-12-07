@@ -102,3 +102,37 @@ def market():
         rules=SymbolRules(tick_size=D("0.1"), step_size=D("0.001"), min_qty=D("0.001"), max_qty=D("1000"),
                           min_notional=D("100")),
     )
+
+
+def _local_hosts() -> set[str]:
+    from urllib.parse import urlsplit
+    hosts = {"localhost", "127.0.0.1", "::1"}
+    if host := urlsplit(os.environ.get("TEST_POSTGRES_URL", "")).hostname:
+        hosts.add(host)  # the CI / developer test database, if one is configured
+    return hosts
+
+
+@pytest.fixture(autouse=True)
+def _no_external_network(monkeypatch):
+    """Tests never reach the internet: name lookups and connections to anything but loopback (or the configured test
+    database) raise. HTTP behaviour is tested with httpx.MockTransport, which needs no socket at all."""
+    import socket
+    allowed = _local_hosts()
+    real_getaddrinfo, real_connect = socket.getaddrinfo, socket.socket.connect
+
+    def is_allowed(host) -> bool:
+        name = host.decode() if isinstance(host, bytes) else host
+        return name is None or name == "" or name in allowed or str(name).startswith("127.")
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        if not is_allowed(host):
+            raise RuntimeError(f"tests must not use the network (name lookup for {host!r})")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def guarded_connect(self, address):
+        if isinstance(address, tuple) and address and not is_allowed(address[0]):
+            raise RuntimeError(f"tests must not use the network (connect to {address[0]!r})")
+        return real_connect(self, address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)

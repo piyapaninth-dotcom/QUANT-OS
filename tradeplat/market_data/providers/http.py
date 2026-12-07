@@ -1,0 +1,349 @@
+"""A deliberately small HTTP transport for PUBLIC exchange data (Milestone 2.2).
+
+What it can do: HTTPS GET requests, to one allowlisted host, on allowlisted paths, with a fixed set of harmless
+headers. What it cannot do, by construction: any other HTTP method, any other path or host, redirects, credentials
+(there is no way to pass a header or an authentication parameter), unbounded waiting, or unbounded retrying.
+
+Safety rules, all bounded and all testable with injected clock / sleep / random:
+  * Weight budget: a sliding 60 s window of request weights (default 1,200 of the exchange's 6,000 per minute, since
+    the IP may be shared). The exchange's own used-weight header, when larger, wins.
+  * Retries: only for timeouts, connection errors, HTTP 500/502/503/504 and HTTP 429, at most `max_retries` times,
+    exponential backoff with bounded jitter, inside a total deadline.
+  * HTTP 429: wait for `Retry-After` if it is small enough, otherwise raise `RateLimited` immediately.
+  * HTTP 418 (IP ban): never retried. Every later call fails at once, without touching the network, until the ban
+    time has passed. HTTP 451 (location refused): raised, never retried, never bypassed.
+  * JSON numbers with a decimal point or exponent are refused: prices arrive as strings and must never become floats.
+  * The response size limit is enforced while the body is being read.
+No automatic failover to another host: a host is chosen by the caller and stays chosen.
+"""
+import json
+import logging
+import random
+import re
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import TracebackType
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
+
+import httpx
+
+from tradeplat.core.logging import redact
+from tradeplat.market_data.providers.base import (
+    GeoRestricted,
+    MalformedResponse,
+    ProviderBanned,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+    UnsupportedSymbol,
+)
+
+log = logging.getLogger(__name__)
+
+WeightFn = Callable[[Mapping[str, str]], int]
+
+RETRY_STATUSES = frozenset({500, 502, 503, 504})
+# Parameters that only authenticated or private requests use. Refusing them is defence in depth: no allowlisted
+# public endpoint takes them, so a request carrying one is a bug.
+FORBIDDEN_PARAMS = frozenset({"signature", "timestamp", "recvwindow", "apikey", "api_key", "listenkey"})
+INVALID_SYMBOL_CODE = -1121
+_USED_WEIGHT_HEADER = "x-mbx-used-weight-1m"
+_MAX_ITERATIONS = 1_000  # a hard stop for the wait loop, whatever a broken clock does
+
+
+@dataclass(frozen=True)
+class HttpPolicy:
+    connect_timeout_s: float = 5.0
+    read_timeout_s: float = 10.0
+    max_retries: int = 3  # retries after the first attempt
+    backoff_base_s: float = 0.5
+    backoff_cap_s: float = 8.0
+    jitter: float = 0.2  # +/- fraction of the delay
+    deadline_s: float = 30.0  # total time for one call, waits included
+    max_retry_after_s: float = 60.0  # a longer Retry-After is raised, not slept
+    default_ban_s: float = 120.0  # used when a 418 carries no usable Retry-After
+    max_body_bytes: int = 2_000_000
+    weight_budget_per_min: int = 1_200
+    window_s: float = 60.0
+    max_budget_wait_s: float = 30.0
+
+    def __post_init__(self) -> None:
+        positive = (self.connect_timeout_s, self.read_timeout_s, self.backoff_base_s, self.backoff_cap_s,
+                    self.deadline_s, self.max_retry_after_s, self.default_ban_s, self.max_body_bytes,
+                    self.weight_budget_per_min, self.window_s, self.max_budget_wait_s)
+        if min(positive) <= 0 or self.max_retries < 0 or not 0 <= self.jitter < 1:
+            raise ValueError("HttpPolicy values must be positive (retries >= 0, 0 <= jitter < 1)")
+
+
+@dataclass(frozen=True)
+class JsonResponse:
+    data: Any
+    status: int
+    used_weight_1m: int | None  # the exchange's own count, when it reports one
+    elapsed_s: float
+
+
+def validate_base_url(base_url: str, allowed_hosts: frozenset[str]) -> str:
+    """HTTPS, an allowlisted host, nothing else (no credentials, port, path, query or fragment)."""
+    parts = urlsplit(base_url)
+    if (parts.scheme != "https" or parts.hostname not in allowed_hosts or parts.username or parts.password
+            or parts.port is not None or parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise ValueError(f"base URL is not an allowed https host: {base_url!r} (allowed: {sorted(allowed_hosts)})")
+    return f"https://{parts.hostname}"
+
+
+def _refuse_float(text: str) -> Any:
+    raise ValueError(f"JSON number with a decimal point or exponent ({text}): prices must be strings")
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"JSON constant {name} is not allowed")
+
+
+def parse_json(body: bytes) -> Any:
+    return json.loads(body.decode("utf-8"), parse_float=_refuse_float, parse_constant=_refuse_constant)
+
+
+def _header_int(headers: httpx.Headers, name: str) -> int | None:
+    value = headers.get(name)
+    return int(value) if value is not None and re.fullmatch(r"\d{1,9}", value.strip()) else None
+
+
+class WeightBudget:
+    """Sliding-window request-weight budget. `acquire` waits (bounded) or raises `RateLimited`."""
+
+    def __init__(self, budget: int, window_s: float, max_wait_s: float, clock: Callable[[], float],
+                 sleep: Callable[[float], None]) -> None:
+        self._budget, self._window, self._max_wait = budget, window_s, max_wait_s
+        self._clock, self._sleep = clock, sleep
+        self._entries: deque[tuple[float, int, int]] = deque()  # (time, weight, sequence number)
+        self._seq = 0  # numbers every reservation; timestamps cannot tell two requests in one clock tick apart
+        self._server_used = 0
+        self._server_at = float("-inf")
+        self._server_seq = 0  # the exchange's count covers reservations up to and including this number
+
+    def observe(self, used_weight: int) -> None:
+        """The exchange told us how much of the window it has counted."""
+        self._server_used, self._server_at, self._server_seq = used_weight, self._clock(), self._seq
+
+    def _usage_at(self, at: float) -> int:
+        """What would count against the budget at time `at`, given only reservations that have not expired by then."""
+        live = [(w, n) for t, w, n in self._entries if at - t < self._window]
+        local = sum(w for w, _ in live)
+        if at - self._server_at >= self._window:  # the exchange's snapshot has aged out of its window
+            return local
+        # The exchange's count covers what we sent up to its reply; anything we sent after that (for example a request
+        # that timed out and never returned a count) has to be added on top, or the budget could be overspent.
+        sent_since = sum(w for w, n in live if n > self._server_seq)
+        return max(local, self._server_used + sent_since)
+
+    def _used(self, now: float) -> int:
+        while self._entries and now - self._entries[0][0] >= self._window:
+            self._entries.popleft()
+        return self._usage_at(now)
+
+    def _wait_needed(self, now: float, weight: int) -> float:
+        """Seconds until `weight` fits, using the same rule as `_used`. Usage only ever falls as time passes (an entry
+        expires, or the server snapshot ages out), so the answer is the first such moment at which it fits."""
+        moments = {t + self._window for t, _, _ in self._entries}
+        if now - self._server_at < self._window:
+            moments.add(self._server_at + self._window)
+        for moment in sorted(m for m in moments if m > now):
+            if self._usage_at(moment) + weight <= self._budget:
+                return max(0.001, moment - now)
+        return self._window  # unreachable while weight <= budget; a safe bound if it ever happens
+
+    def acquire(self, weight: int, endpoint: str, max_wait_s: float | None = None) -> None:
+        if weight <= 0 or weight > self._budget:
+            raise ValueError(f"request weight {weight} cannot fit a budget of {self._budget}")
+        max_wait = self._max_wait if max_wait_s is None else min(self._max_wait, max_wait_s)
+        waited = 0.0
+        for _ in range(_MAX_ITERATIONS):
+            now = self._clock()
+            if self._used(now) + weight <= self._budget:
+                self._seq += 1
+                self._entries.append((now, weight, self._seq))
+                return
+            wait = self._wait_needed(now, weight)
+            if waited + wait > max_wait:
+                raise RateLimited(f"local weight budget of {self._budget}/min is used up", retry_after_s=wait,
+                                  endpoint=endpoint)
+            self._sleep(wait)
+            waited += wait
+        raise RateLimited("local weight budget never freed up", retry_after_s=self._window, endpoint=endpoint)
+
+
+class Transport:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        allowed_hosts: frozenset[str],
+        endpoints: Mapping[str, WeightFn],
+        policy: HttpPolicy | None = None,
+        http_transport: httpx.BaseTransport | None = None,  # tests pass httpx.MockTransport
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        rng: Callable[[], float] = random.random,  # noqa: S311  (backoff jitter, not security)
+    ) -> None:
+        self.base_url = validate_base_url(base_url, allowed_hosts)
+        self._endpoints = dict(endpoints)
+        self.policy = policy or HttpPolicy()
+        self._clock, self._sleep, self._rng = clock, sleep, rng
+        self._budget = WeightBudget(self.policy.weight_budget_per_min, self.policy.window_s,
+                                    self.policy.max_budget_wait_s, clock, sleep)
+        self._banned_until = float("-inf")
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            transport=http_transport,
+            timeout=httpx.Timeout(connect=self.policy.connect_timeout_s, read=self.policy.read_timeout_s,
+                                  write=self.policy.connect_timeout_s, pool=self.policy.connect_timeout_s),
+            follow_redirects=False,
+            trust_env=False,  # never pick up proxy settings from the environment
+            verify=True,
+            headers={"Accept": "application/json", "User-Agent": "quant-os-market-data/1"},
+            limits=httpx.Limits(max_connections=2, max_keepalive_connections=2),
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> Transport:
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,
+                 tb: TracebackType | None) -> None:
+        self.close()
+
+    # --- the one public call ---
+
+    def get_json(self, path: str, params: Mapping[str, str | int] | None = None) -> JsonResponse:
+        query = {k: str(v) for k, v in (params or {}).items()}
+        weight = self._weight(path, query)
+        started = self._clock()
+        deadline_at = started + self.policy.deadline_s
+        attempt = 0
+        rate_limited, failure, delay = False, "no attempt made", 0.0
+        while True:
+            if self._clock() >= deadline_at:  # before anything is reserved or sent
+                self._give_up(rate_limited, f"{failure}, deadline of {self.policy.deadline_s:g}s reached", delay,
+                              path, attempt)
+            attempt += 1
+            self._refuse_while_banned(path)  # re-checked on every attempt, never only at the start
+            self._budget.acquire(weight, path, max_wait_s=max(0.0, deadline_at - self._clock()))
+            sent_at = self._clock()
+            rate_limited = False
+            retry_after: float | None = None
+            try:
+                status, headers, body = self._fetch(path, query, deadline_at)
+            except httpx.DecodingError as exc:
+                raise MalformedResponse("response body could not be decoded", endpoint=path) from exc
+            except httpx.TransportError as exc:
+                failure = type(exc).__name__
+            else:
+                used = _header_int(headers, _USED_WEIGHT_HEADER)
+                if used is not None:
+                    self._budget.observe(used)
+                if status == 200:
+                    return JsonResponse(self._decode(body, path), status, used, self._clock() - sent_at)
+                retry_after = _header_int(headers, "retry-after")
+                if status == 418:
+                    ban = float(retry_after) if retry_after is not None else self.policy.default_ban_s
+                    self._banned_until = self._clock() + ban
+                    raise ProviderBanned("HTTP 418: this IP is banned", retry_after_s=ban, endpoint=path)
+                if status == 451:
+                    raise GeoRestricted("HTTP 451: the exchange refuses requests from this location", endpoint=path)
+                if status == 429:
+                    if retry_after is not None and retry_after > self.policy.max_retry_after_s:
+                        raise RateLimited(f"HTTP 429, Retry-After {retry_after}s is too long to wait",
+                                          retry_after_s=float(retry_after), endpoint=path)
+                    rate_limited = True
+                    failure = "HTTP 429"
+                elif status in RETRY_STATUSES:
+                    failure = f"HTTP {status}"
+                else:
+                    raise self._client_error(status, body, path)
+            # A retryable failure: decide whether we may try again.
+            delay = float(retry_after) if (rate_limited and retry_after is not None) else self._backoff(attempt)
+            if (self._clock() - started) + delay >= self.policy.deadline_s:  # the deadline is reported first
+                self._give_up(rate_limited, f"{failure}, deadline of {self.policy.deadline_s:g}s reached", delay,
+                              path, attempt)
+            if attempt > self.policy.max_retries:
+                self._give_up(rate_limited, failure, delay, path, attempt)
+            log.warning("GET %s attempt %d failed (%s); retrying in %.1fs", path, attempt, failure, delay)
+            self._sleep(delay)
+
+    # --- internals ---
+
+    def _weight(self, path: str, query: Mapping[str, str]) -> int:
+        weigh = self._endpoints.get(path)
+        if weigh is None:
+            raise ValueError(f"path {path!r} is not an allowed public endpoint")
+        if forbidden := sorted(k for k in query if k.lower() in FORBIDDEN_PARAMS):
+            raise ValueError(f"parameters {forbidden} are never sent: this client is public-data only")
+        return weigh(query)
+
+    def _refuse_while_banned(self, path: str) -> None:
+        remaining = self._banned_until - self._clock()
+        if remaining > 0:
+            raise ProviderBanned("still inside an IP ban: no request was sent", retry_after_s=remaining, endpoint=path)
+
+    def _fetch(self, path: str, query: Mapping[str, str], deadline_at: float) -> tuple[int, httpx.Headers, bytes]:
+        limit = self.policy.max_body_bytes
+        left = deadline_at - self._clock()
+        if left <= 0:  # the deadline has been reached
+            raise ProviderUnavailable(f"deadline of {self.policy.deadline_s:g}s reached", endpoint=path)
+        p = self.policy  # no single step may outlast what is left of the call's total time
+        timeout = httpx.Timeout(connect=min(p.connect_timeout_s, left), read=min(p.read_timeout_s, left),
+                                write=min(p.connect_timeout_s, left), pool=min(p.connect_timeout_s, left))
+        with self._client.stream("GET", path, params=dict(query), timeout=timeout) as response:
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > limit:
+                raise MalformedResponse(f"response declares {declared} bytes (limit {limit})", endpoint=path)
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():  # decoded bytes: a compression bomb is stopped here too
+                total += len(chunk)
+                if total > limit:
+                    raise MalformedResponse(f"response is larger than {limit} bytes", endpoint=path)
+                chunks.append(chunk)
+                if self._clock() >= deadline_at:  # a slow trickle of bytes must not outlast the deadline either
+                    raise ProviderUnavailable(f"deadline of {self.policy.deadline_s:g}s reached", endpoint=path)
+            if self._clock() >= deadline_at:  # also catches an empty body that took too long
+                raise ProviderUnavailable(f"deadline of {self.policy.deadline_s:g}s reached", endpoint=path)
+            return response.status_code, response.headers, b"".join(chunks)
+
+    @staticmethod
+    def _decode(body: bytes, path: str) -> Any:
+        try:
+            return parse_json(body)
+        except (ValueError, RecursionError) as exc:  # includes JSON errors, bad UTF-8 and refused floats
+            raise MalformedResponse(f"not valid JSON of the documented kind ({type(exc).__name__}: {exc})"[:200],
+                                    endpoint=path) from exc
+
+    def _backoff(self, attempt: int) -> float:
+        delay = float(min(self.policy.backoff_cap_s, self.policy.backoff_base_s * 2.0 ** (attempt - 1)))
+        return delay * (1 + self.policy.jitter * (2 * self._rng() - 1))
+
+    @staticmethod
+    def _client_error(status: int, body: bytes, path: str) -> ProviderError:
+        code: object = None
+        message = ""
+        try:
+            payload = parse_json(body)
+            if isinstance(payload, dict):
+                code, message = payload.get("code"), str(payload.get("msg", ""))
+        except (ValueError, RecursionError):
+            pass
+        if code == INVALID_SYMBOL_CODE:
+            return UnsupportedSymbol("the exchange does not know this symbol", endpoint=path)
+        return ProviderError(f"HTTP {status}, exchange code {code}: {redact(message)[:120]}", endpoint=path)
+
+    @staticmethod
+    def _give_up(rate_limited: bool, failure: str, delay: float, path: str, attempt: int) -> NoReturn:
+        if rate_limited:
+            raise RateLimited(f"rate limited after {attempt} attempt(s)", retry_after_s=delay, endpoint=path)
+        raise ProviderUnavailable(f"gave up after {attempt} attempt(s): {failure}", endpoint=path)
