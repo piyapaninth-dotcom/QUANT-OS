@@ -41,4 +41,7 @@ class ExactDecimal(TypeDecorator[Decimal]):
         return canonical_text(number) if dialect.name == "sqlite" else number
 
     def process_result_value(self, value: Decimal | str | None, dialect: Dialect) -> Decimal | None:
-        return None if value is None else Decimal(value)
+        # PostgreSQL pads to the column scale ("105.000000000000000000"); SQLite returns the canonical text we wrote.
+        # Same number either way, but anything serialized from it (issue snapshots, audit entries) would differ.
+        # Canonicalize here so both databases hand back the same Decimal. Exact: text only, never a float.
+        return None if value is None else Decimal(canonical_text(Decimal(value)))

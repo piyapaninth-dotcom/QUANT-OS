@@ -237,3 +237,17 @@ def test_stored_gaps_report_missing_slots_and_invent_nothing(sessions):
         assert count(s, CandleRow) == 3  # looking for gaps stored nothing
         assert stored_gaps(s, Exchange.BINANCE, "BTCUSDT", TF.H1, T0 - 4 * H, T0 - 3 * H) == ()
         assert stored_gaps(s, Exchange.BINANCE, "ETHUSDT", TF.H1, T0, T0)[0].count == 1  # nothing stored at all
+
+
+# --- the same JSON on every database ---
+
+def test_issue_snapshots_use_the_same_number_text_on_every_database(sessions):
+    """PostgreSQL pads NUMERIC to 18 places; the stored values in an issue must still read "105", not "105.000…"."""
+    with sessions() as s, s.begin():
+        store_candles(s, [candle(close=D("105"), volume=D("12.5"), open=D("0.00000001"), low=D("0.00000001"),
+                                 high=D("110"))])
+        store_candles(s, [candle(close=D("106"), volume=D("12.5"), open=D("0.00000001"), low=D("0.00000001"),
+                                 high=D("110"), source="other")])
+    with sessions() as s:
+        stored = s.scalar(select(MarketDataIssue)).stored_values
+    assert (stored["close"], stored["volume"], stored["open"], stored["high"]) == ("105", "12.5", "0.00000001", "110")

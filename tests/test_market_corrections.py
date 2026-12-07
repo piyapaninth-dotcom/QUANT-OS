@@ -237,3 +237,28 @@ def test_reading_candles_never_changes_revisions(sessions):
     with sessions() as s:
         read_candles(s, Exchange.BINANCE, "BTCUSDT", TF.H1)
         assert s.get(CandleRow, KEY).revision == 1 and H > 0
+
+
+# --- the same audit text on every database (PostgreSQL pads NUMERIC to 18 places) ---
+
+def test_the_audit_entry_holds_canonical_number_text_on_every_database(sessions):
+    stored = candle(source="first", close=D("105"), volume=D("12.5"), low=D("0.00000001"))
+    proposed = candle(source="second", close=D("106"), volume=D("13"), low=D("0.00000001"), high=D("111"),
+                      fetched_at=FETCHED + timedelta(minutes=5))
+    with sessions() as s, s.begin():
+        store_candles(s, [stored])
+    with sessions() as s, s.begin():
+        store_candles(s, [proposed])
+    with sessions() as s:
+        issue_id = s.scalar(select(MarketDataIssue.id))
+    with sessions() as s, s.begin():
+        replace_with_proposed(s, issue_id, 0, GOOD_REASON)
+    with sessions() as s:
+        (entry,) = audit_rows(s)
+        original, new = entry.detail["original_values"], entry.detail["new_values"]
+        assert (original["close"], original["volume"], original["low"]) == ("105", "12.5", "0.00000001")
+        assert (new["close"], new["volume"], new["low"], new["high"]) == ("106", "13", "0.00000001", "111")
+        for values in (original, new, s.get(MarketDataIssue, issue_id).stored_values):
+            for field in ("open", "high", "low", "close", "volume"):
+                text = values[field]
+                assert "E" not in text and not (("." in text) and text.endswith("0")), (field, text)

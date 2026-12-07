@@ -82,3 +82,44 @@ def test_canonical_text_rules():
         ["0", "0", "0.00000001", "1.2", "100", "100", "-0.5"]
     with pytest.raises(ValueError):
         canonical_text(D("NaN"))
+
+
+# --- the same text on every database (found by the first PostgreSQL CI run) ---
+
+# What each database really hands back for the same stored number. PostgreSQL pads to the column scale.
+RETURNED = [
+    ("105", "105", "105.000000000000000000"),
+    ("12.5", "12.5", "12.500000000000000000"),
+    ("0.00000001", "0.00000001", "0.000000010000000000"),
+    ("0.000000000000000001", "0.000000000000000001", "0.000000000000000001"),
+    ("0", "0", "0.000000000000000000"),
+    ("65432.1", "65432.1", "65432.100000000000000000"),
+    (str(WIDEST), str(WIDEST), str(WIDEST)),
+]
+
+
+@pytest.mark.parametrize(("canonical", "from_sqlite", "from_postgres"), RETURNED)
+def test_every_database_hands_back_the_same_canonical_decimal(canonical, from_sqlite, from_postgres):
+    a = T.process_result_value(from_sqlite, SQLITE)  # SQLite returns the text we stored
+    b = T.process_result_value(D(from_postgres), PG)  # psycopg returns a padded Decimal
+    assert a == b == D(canonical)
+    assert format(a, "f") == format(b, "f") == canonical  # what issue snapshots and audit entries serialize
+
+
+def test_the_real_postgres_result_chain_gives_the_canonical_decimal():
+    """Through SQLAlchemy's own result processor for psycopg (not just our method), no server needed."""
+    from sqlalchemy.dialects.postgresql import psycopg
+    dialect = psycopg.dialect()
+    process = T.dialect_impl(dialect).result_processor(dialect, 1700)
+    for canonical, _, padded in RETURNED:
+        assert format(process(D(padded)), "f") == canonical
+
+
+@pytest.mark.parametrize("non_finite", [D("NaN"), D("sNaN"), D("Infinity"), D("-Infinity")])
+@pytest.mark.parametrize("dialect", [SQLITE, PG], ids=["sqlite", "postgres"])
+def test_reading_a_non_finite_value_raises_instead_of_returning_it(non_finite, dialect):
+    """PostgreSQL NUMERIC can hold NaN through raw SQL. We never write it, so reading one means corrupt data."""
+    with pytest.raises(ValueError, match="NaN and Infinity"):
+        T.process_result_value(non_finite if dialect is PG else str(non_finite), dialect)
+    with pytest.raises(ValueError, match="not a finite"):  # and writing stays refused, as before
+        T.process_bind_param(non_finite, dialect)
