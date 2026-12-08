@@ -52,7 +52,7 @@ Up to 20 digits before the decimal point and 18 after (trailing zeros ignored). 
 
 `market_data/repository.py` can only **insert** candles. A fetched candle that is already stored is skipped when identical, and recorded in `market_data_issues` (stored and proposed values in full) when different; the stored candle is never overwritten. The same conflict seen again only raises `occurrences` (the fingerprint includes the stored candle's `revision`, so the same proposal against a corrected candle is a new issue).
 
-Contract for callers (D-015 addendum): `store_candles` does **not** check that a candle is closed; the caller must pass only validated, closed candles. Two writers inserting the same slot at once: the first commit wins, the second gets `IntegrityError` and its whole batch rolls back (nothing is overwritten). The 2.3 worker must roll back, retry in a fresh transaction and record any difference as an issue. Corrections use conditional `UPDATE`s (`WHERE revision = …`, `WHERE status = 'OPEN'`) with row-count checks, so two operators cannot both resolve one issue.
+Contract for callers (D-015 addendum): `store_candles` does **not** check that a candle is closed; the caller must pass only validated, closed candles. Two writers inserting the same slot at once: the first commit wins, the second gets `IntegrityError` and its whole batch rolls back (nothing is overwritten). `lease.store_batch_fenced` rolls back, retries in a fresh transaction and records any difference as an issue (D-018). Corrections use conditional `UPDATE`s (`WHERE revision = …`, `WHERE status = 'OPEN'`) with row-count checks, so two operators cannot both resolve one issue.
 
 This is enforced by the code and its tests, **not by the database**: someone with direct SQL access can still change a row. (A database trigger or a restricted worker role is a possible later hardening.)
 
@@ -83,6 +83,10 @@ This is enforced by the code and its tests, **not by the database**: someone wit
 - **Using** the lease needs PostgreSQL. SQLite gets the same table so migrations and models can be tested, but the lease functions refuse it.
 - **Upgrade:** stop workers, then `alembic upgrade head`, then `alembic current` (expect `0003`). The API also refuses to start until this is done.
 - **Downgrade removes the lease state.** The token restarts at 0 after the next upgrade. Never downgrade while a worker is running.
+
+### Sync state (Milestone 2.3c, D-018)
+
+`sync_state` is written only by `market_data/lease.py`, in the same transaction as the candles. `newest_open_time_ms` is the newest usable stored candle, **not** a promise that everything before it is stored: use `stored_gaps()` for that. `consecutive_failures` counts both failed cycles and batches with only conflicts or rejections; `last_error` tells them apart.
 
 ## Migrations (Alembic)
 

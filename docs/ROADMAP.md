@@ -9,7 +9,7 @@ Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not sta
 |---|---|---|
 | 0 | Safety & hygiene | ✅ 2026-12-07 |
 | 1 | Foundation completion | ✅ 2026-12-07 (GitHub Actions CI green) |
-| 2 | Market data (spot) | 🟡 in progress: 2.0 ✅, 2.1 storage ✅ (pushed, CI green on PostgreSQL 16), 2.2 Binance public REST adapter ✅ implemented, awaiting review (D-016). **2.3a trusted clock ✅ (`7479463`; CI run #6 green as reported by the product owner).** **2.3b worker lease and fencing 🟡 implemented on branch `feat/milestone-2.3b-lease` (`lease.py`, migration 0003, D-017): local checks and GitHub Actions run #7, including PostgreSQL 16, passed (`f013a9f`); merge into `main` pending.** No worker exists yet; `provider_state` (persisting a Binance ban) is deferred and required before any real polling. **Required in 2.3:** `min(exchange_now, local_now)` closure (fail closed), and same-slot insert recovery: catch IntegrityError, roll back, retry in a fresh transaction, re-read, record differing values as an issue, never drop the loser's data (D-015 addendum) |
+| 2 | Market data (spot) | 🟡 in progress: 2.0 ✅, 2.1 storage ✅ (pushed, CI green on PostgreSQL 16), 2.2 Binance public REST adapter ✅ implemented, awaiting review (D-016). **2.3a trusted clock ✅ (`7479463`; CI run #6 green as reported by the product owner).** **2.3b worker lease and fencing ✅ merged into `main` (`0753a4f`) (`lease.py`, migration 0003, D-017): local checks and GitHub Actions run #7, including PostgreSQL 16, passed (`f013a9f`).** **2.3c safe repository writers 🟡 implemented locally (D-018): same-key retry and sync state; not committed, PostgreSQL tests not yet run.** No worker exists yet; `provider_state` (persisting a Binance ban) is deferred and required before any real polling. **Required in 2.3:** `min(exchange_now, local_now)` closure (fail closed), and same-slot insert recovery: catch IntegrityError, roll back, retry in a fresh transaction, re-read, record differing values as an issue, never drop the loser's data (D-015 addendum) |
 | 3 | Quantitative analytics | ⬜ |
 | 4 | Strategies & signals | ⬜ |
 | 5 | Paper exchange & ledger | ⬜ |
@@ -171,7 +171,7 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 | SQLite returns times without timezone; Postgres keeps it | Low | Market data stores times as UTC milliseconds and reads timestamps through `as_utc()` (2.1). Guard any new code that compares DB times |
 | No GitHub remote yet: CI never executed | Medium | ✅ Resolved 2026-12-07: pushed to GitHub, CI green |
 | 2.1 PostgreSQL behaviour (NUMERIC, correction race, rollback triggers, alembic check) has only run on SQLite so far | Medium | The tests exist (`tests/test_market_integrity.py`, `test_market_postgres.py`, parametrized `empty_db`/`migrated_db`) and run on the CI PostgreSQL 16 service; first CI run must be green before 2.2 relies on them |
-| `store_candles` does not check candle closure; same-slot insert race rolls back the loser's whole batch | Medium | 2.3 worker: closure rule and retry-in-fresh-transaction (D-015 addendum) |
+| `store_candles` does not check candle closure; same-slot insert race rolls back the loser's whole batch | Medium | Retry implemented in 2.3c (D-018), PostgreSQL run pending. Closure rule: 2.3d worker |
 | No user accounts / rate limiting / CORS: localhost only | Medium | M9 |
 | Duplicate-trade protection relies on the caller's `seen_trade_ids` | Medium | M5 (persisted idempotency keys) |
 | Correlation groups are static | Low | M3/M7 |

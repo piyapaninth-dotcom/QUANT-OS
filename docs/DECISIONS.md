@@ -261,7 +261,7 @@ Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
 
 ## D-017: worker lease and fenced writes (Milestone 2.3b) (2026-12-08)
 
-**Status.** Milestone 2.3b passed PostgreSQL 16 integration testing in GitHub Actions run #7 on the feature branch `feat/milestone-2.3b-lease` (commit `f013a9f`): 966 tests passed, none failed or skipped, including the transaction-identity, locking and concurrency tests in `tests/test_lease.py`. Merge into `main` is pending. The tests support the guarantee below for the cases they cover; they do not prove it for every timing. No worker exists.
+**Status.** Milestone 2.3b passed PostgreSQL 16 integration testing in GitHub Actions run #7 on the feature branch `feat/milestone-2.3b-lease` (commit `f013a9f`): 966 tests passed, none failed or skipped, including the transaction-identity, locking and concurrency tests in `tests/test_lease.py`. It was later fast-forward merged into `main` (`0753a4f`). The tests support the guarantee below for the cases they cover; they do not prove it for every timing. No worker exists.
 
 **Decision (product owner).** One row, `worker_lease.market_sync` (migration 0003), decides who may write. PostgreSQL's clock decides expiry (`clock_timestamp()`, read after the row lock). Lease 60 s, intended renewal every 15 s; lock, statement and idle-in-transaction timeouts 5 s, 10 s, 15 s. Every acquisition raises `fencing_token`; renewal and release do not. An expired lease cannot be renewed.
 
@@ -287,3 +287,35 @@ Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
 - The listener, check order and wiring are tested locally on SQLite with fake transaction-id SQL functions. Real ids, raw SQL, locks, expiry and concurrency are covered by the PostgreSQL tests, which passed in CI run #7.
 
 **Deferred.** The worker loop and its renewal timer, polling, sync-state updates (they belong inside the same fenced transaction), the same-slot `IntegrityError` retry (still required in 2.3, D-015 addendum), and `provider_state`.
+
+## D-018: safe repository writers (Milestone 2.3c) (2026-12-08)
+
+**Status.** Implemented and tested locally on SQLite. The PostgreSQL tests in `tests/test_sync_writers.py` and `tests/test_lease.py` have **not** run for this change, so no claim about real concurrency is verified yet. No worker exists. No migration was added.
+
+**Same-key retry.** `store_batch_fenced` retries when PostgreSQL reports a unique violation (SQLSTATE 23505) on `pk_candles` or `uq_market_data_issues_fingerprint`, using the constraint name from the driver, never the message. At most 3 attempts in all, no delay. The failed attempt is fully rolled back first; each attempt is a new fenced transaction with a new lease check. The stored candle is never overwritten. `LeaseLost` and `CommitOutcomeUnknown` are never retried. Two fenced writers cannot collide (the lease row serializes them), so this is a backstop against writers outside the fence.
+
+**Series.** `store_batch_fenced` now requires `series=(Exchange, symbol, Timeframe)` and refuses a batch holding any other series. Candles, issues and `sync_state` commit together. The sync row is read before the writes and changed after them, so no query flushes early past the transaction-id check.
+
+**Outcome of a committed batch.** Unhealthy when `inserted + already_stored == 0` and there is at least one conflict or rejection (`StoreResult.no_usable_candle`). No exception is raised, because that would roll the issues back.
+
+| | Healthy (including empty or forming-only) | Unhealthy |
+|---|---|---|
+| `newest_open_time_ms` | newest inserted or identical candle, never backwards | unchanged |
+| `last_attempt_at` | now | now |
+| `last_success_at` | now | unchanged |
+| `consecutive_failures` | 0 | +1 |
+| `last_error` | cleared | counts only |
+
+An empty batch being "healthy" does not show that a future worker is asking for the right candles.
+
+**Failures.** `record_sync_failure_fenced(engine, lease, series, error)` counts a rolled-back cycle in its own fenced transaction. It stores the exception class name, plus the endpoint path for provider errors, never the message. It refuses `CommitOutcomeUnknown`. A caller must not call it for an unhealthy committed batch (already counted).
+
+**Limitations.**
+- `newest_open_time_ms` is a high-water mark, not proof that earlier candles exist.
+- A repeated issue keeps the first copy's provenance and only counts the repeat.
+- After 3 failed attempts or an unknown outcome the batch is only in the caller's memory.
+- A resolved "keep stored" conflict that keeps arriving alone counts as a failure every time.
+
+**Required of 2.3d.** Find missing slots with `stored_gaps()`, not the high-water mark; scan older history too, not only a recent window; page through a fetch with the provider's `next_start_ms`; configure a history start (a hole before the first stored candle is otherwise invisible).
+
+**Deferred.** Worker loop, polling, gap recovery, ticker and symbol writers, `provider_state`.

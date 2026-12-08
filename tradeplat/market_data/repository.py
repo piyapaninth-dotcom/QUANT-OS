@@ -14,7 +14,10 @@ passed validation AND the closure rule (closure.py). Milestone 2.3's worker must
 `effective_time = min(exchange_now, local_now)`: a candle must satisfy the settlement rule against BOTH clocks, and if
 either clock is unavailable or untrustworthy it fails closed and stores nothing (D-015).
 
-CONCURRENCY CONTRACT (known behaviour, to be handled by the 2.3 worker, see D-015): two writers inserting the same slot
+SYNC STATE (D-018). `newest_open_time_ms` is a high-water mark: the newest usable candle (inserted, or identical to the
+stored one). It does NOT say that earlier candles are all present; only `stored_gaps` answers that.
+
+CONCURRENCY CONTRACT (see D-015; `lease.store_batch_fenced` does the retry, D-018): two writers inserting the same slot
 at the same moment is not resolved here. The first commit wins; the second's INSERT hits the primary key and raises
 `sqlalchemy.exc.IntegrityError`, which rolls back that writer's WHOLE batch (candles and issues). Nothing stored is ever
 overwritten. What the loser fetched is NOT recorded by this failed attempt: the caller must roll back, retry in a fresh
@@ -22,9 +25,10 @@ transaction (which re-reads the stored candle and records any difference as an i
 """
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -34,10 +38,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tradeplat.core.decimals import canonical_text
+from tradeplat.core.logging import redact
 from tradeplat.core.timeframes import Timeframe
-from tradeplat.db import CandleRow, MarketDataIssue, as_utc, utcnow
-from tradeplat.market_data.models import Candle, Exchange
+from tradeplat.db import CandleRow, MarketDataIssue, SyncStateRow, as_utc, utcnow
+from tradeplat.market_data.models import SYMBOL_PATTERN, Candle, Exchange
+from tradeplat.market_data.providers.base import ProviderError
 from tradeplat.market_data.validation import BatchResult, Gap, candle_problems, find_gaps
+
+type Series = tuple[Exchange, str, Timeframe]
 
 
 class IssueKind(StrEnum):
@@ -53,9 +61,19 @@ class StoreResult:
     conflicts_with_stored: int = 0
     rejected_recorded: int = 0
     duplicate_conflicts_recorded: int = 0
+    # newest open time among inserted and identical candles; meaningful for a single series only
+    newest_usable_ms: int | None = field(default=None, compare=False)
 
     def __add__(self, other: StoreResult) -> StoreResult:
-        return StoreResult(*(a + b for a, b in zip(self._tuple(), other._tuple(), strict=True)))
+        newest = max((t for t in (self.newest_usable_ms, other.newest_usable_ms) if t is not None), default=None)
+        total = StoreResult(*(a + b for a, b in zip(self._tuple(), other._tuple(), strict=True)))
+        return replace(total, newest_usable_ms=newest)
+
+    @property
+    def no_usable_candle(self) -> bool:
+        """Committed, but unhealthy: only conflicts and rejections arrived."""
+        bad = self.conflicts_with_stored + self.rejected_recorded + self.duplicate_conflicts_recorded
+        return self.inserted + self.already_stored == 0 and bad > 0
 
     def _tuple(self) -> tuple[int, ...]:
         return (self.inserted, self.already_stored, self.conflicts_with_stored, self.rejected_recorded,
@@ -147,6 +165,7 @@ def store_candles(s: Session, candles: Iterable[Candle], *, now: datetime | None
         series[_slot(c)[:3]].append(c)
 
     new_rows: list[CandleRow] = []
+    usable: list[int] = []
     already = conflicts = 0
     for (exchange, symbol, timeframe), group in series.items():
         low, high = min(c.open_time_ms for c in group), max(c.open_time_ms for c in group)
@@ -159,10 +178,12 @@ def store_candles(s: Session, candles: Iterable[Candle], *, now: datetime | None
             row = stored.get(c.open_time_ms)
             if row is None:
                 new_rows.append(candle_to_row(c))
+                usable.append(c.open_time_ms)
                 continue
             existing = row_to_candle(row)
             if existing.values == c.values:
                 already += 1
+                usable.append(c.open_time_ms)
                 continue
             conflicts += 1
             record_issue(
@@ -176,7 +197,8 @@ def store_candles(s: Session, candles: Iterable[Candle], *, now: datetime | None
             )
     s.add_all(new_rows)  # a primary-key clash here (a concurrent writer) fails loudly and rolls the batch back
     s.flush()
-    return StoreResult(inserted=len(new_rows), already_stored=already, conflicts_with_stored=conflicts)
+    return StoreResult(inserted=len(new_rows), already_stored=already, conflicts_with_stored=conflicts,
+                       newest_usable_ms=max(usable, default=None))
 
 
 def store_batch(s: Session, result: BatchResult, *, now: datetime | None = None) -> StoreResult:
@@ -207,6 +229,77 @@ def store_batch(s: Session, result: BatchResult, *, now: datetime | None = None)
         )
         duplicates += 1
     return total + StoreResult(rejected_recorded=rejected, duplicate_conflicts_recorded=duplicates)
+
+
+# --- sync state (written only through lease.py) ---
+
+def check_series(series: Series, batch: BatchResult | None = None) -> None:
+    """Refuse a malformed series, or a batch holding a candle of another one. Nothing is filtered out."""
+    exchange, symbol, timeframe = series
+    if not isinstance(exchange, Exchange) or not isinstance(timeframe, Timeframe):
+        raise TypeError("series must be (Exchange, symbol, Timeframe)")
+    if not re.fullmatch(SYMBOL_PATTERN, symbol):
+        raise ValueError(f"invalid symbol in series: {symbol!r}")
+    if batch is None:
+        return
+    duplicates = [c for conflict in batch.conflicts for c in conflict.candidates]
+    candles = [*batch.accepted, *(r.candle for r in batch.rejected), *duplicates]
+    for c in candles:
+        if (c.exchange, c.symbol, c.timeframe) != series:
+            raise ValueError(f"candle {_slot(c)} does not belong to the series being written")
+
+
+def read_sync_state(s: Session, series: Series) -> SyncStateRow | None:
+    exchange, symbol, timeframe = series
+    return s.scalar(select(SyncStateRow).where(
+        SyncStateRow.exchange == exchange.value, SyncStateRow.symbol == symbol,
+        SyncStateRow.timeframe == timeframe.value))
+
+
+def _attempted(series: Series, row: SyncStateRow | None, now: datetime) -> SyncStateRow:
+    exchange, symbol, timeframe = series
+    state = row or SyncStateRow(exchange=exchange.value, symbol=symbol, timeframe=timeframe.value,
+                                consecutive_failures=0)
+    state.last_attempt_at = now
+    return state
+
+
+def apply_batch_to_sync_state(
+    s: Session, series: Series, row: SyncStateRow | None, result: StoreResult, now: datetime
+) -> None:
+    """`row` must have been read BEFORE the batch was stored: this runs no query, so it triggers no early flush."""
+    state = _attempted(series, row, now)
+    if result.no_usable_candle:
+        state.consecutive_failures += 1
+        state.last_error = (f"no usable candle: {result.conflicts_with_stored} conflicting, "
+                            f"{result.rejected_recorded} rejected, "
+                            f"{result.duplicate_conflicts_recorded} disagreeing duplicates")
+    else:
+        if result.newest_usable_ms is not None:
+            old = state.newest_open_time_ms
+            state.newest_open_time_ms = result.newest_usable_ms if old is None else max(old, result.newest_usable_ms)
+        state.last_success_at = now
+        state.consecutive_failures = 0
+        state.last_error = None
+    s.add(state)
+
+
+def sync_error_text(error: BaseException) -> str:
+    """The class name, plus the endpoint path for provider errors. Never the message: it can carry SQL values,
+    URLs or parts of a response."""
+    text = type(error).__name__
+    if isinstance(error, ProviderError) and error.endpoint:
+        text = f"{text} at {error.endpoint.partition('?')[0]}"
+    return redact(text)[:500]
+
+
+def apply_failure_to_sync_state(
+    s: Session, series: Series, row: SyncStateRow | None, error: BaseException, now: datetime
+) -> None:
+    state = _attempted(series, row, now)
+    state.consecutive_failures += 1
+    state.last_error = sync_error_text(error)
+    s.add(state)
 
 
 # --- reading ---

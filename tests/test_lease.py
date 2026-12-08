@@ -15,11 +15,12 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event, func, select, text
-from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, InvalidRequestError, OperationalError
+from sqlalchemy.exc import DataError, DBAPIError, InvalidRequestError, OperationalError
 from sqlalchemy.orm import Session
 
 from tests.test_market_data_validation import NOW, T0, H, candle
 from tradeplat.core.config import ROOT
+from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import AuditLog, CandleRow, MarketDataIssue, WorkerLeaseRow, make_sessionmaker
 from tradeplat.market_data import lease as lease_mod
 from tradeplat.market_data.lease import (
@@ -32,15 +33,18 @@ from tradeplat.market_data.lease import (
     LeaseLost,
     LeaseRowMissing,
     acquire,
+    record_sync_failure_fenced,
     release,
     renew,
     store_batch_fenced,
 )
+from tradeplat.market_data.models import Exchange
 from tradeplat.market_data.repository import StoreResult, store_candles
 from tradeplat.market_data.validation import normalize_batch
 
 # one candle to store and one invalid candle to record as an issue: a write that touches two tables
 BATCH = normalize_batch([candle(), candle(open_time_ms=T0 - H, provider_close_time_ms=T0 - 1, high=D("1"))], NOW)
+SERIES = (Exchange.BINANCE, "BTCUSDT", Timeframe.H1)
 SOMEONE = Lease(MARKET_SYNC, "holder-a", 1, datetime(2026, 12, 8, tzinfo=UTC))
 
 
@@ -54,8 +58,9 @@ def test_the_batch_used_here_writes_to_two_tables():
     lambda e: acquire(e, MARKET_SYNC, "holder-a"),
     lambda e: renew(e, SOMEONE),
     lambda e: release(e, SOMEONE),
-    lambda e: store_batch_fenced(e, SOMEONE, BATCH),
-], ids=["acquire", "renew", "release", "store_batch_fenced"])
+    lambda e: store_batch_fenced(e, SOMEONE, BATCH, series=SERIES),
+    lambda e: record_sync_failure_fenced(e, SOMEONE, SERIES, RuntimeError()),
+], ids=["acquire", "renew", "release", "store_batch_fenced", "record_sync_failure_fenced"])
 def test_every_operation_refuses_sqlite_without_touching_it(call):
     engine, connected = create_engine("sqlite://"), []
     event.listen(engine, "connect", lambda *args: connected.append(True))
@@ -75,7 +80,7 @@ def test_invalid_names_are_refused(name, holder, label):
 
 def test_a_write_takes_only_a_batch_result():
     with pytest.raises(TypeError):
-        store_batch_fenced(create_engine("sqlite://"), SOMEONE, [candle()])
+        store_batch_fenced(create_engine("sqlite://"), SOMEONE, [candle()], series=SERIES)
 
 
 def test_ownership_check_rejects_wrong_holder_wrong_token_and_expiry():
@@ -100,7 +105,7 @@ def test_approved_timings():
 def test_no_public_function_hands_out_a_session_or_connection():
     public = {n: f for n, f in inspect.getmembers(lease_mod, inspect.isfunction)
               if not n.startswith("_") and f.__module__ == lease_mod.__name__}
-    assert set(public) == {"acquire", "renew", "release", "store_batch_fenced"}
+    assert set(public) == {"acquire", "renew", "release", "store_batch_fenced", "record_sync_failure_fenced"}
     for f in public.values():
         signature = inspect.signature(f)
         annotations = [str(p.annotation) for p in signature.parameters.values()] + [str(signature.return_annotation)]
@@ -274,7 +279,8 @@ def stand_in(sqlite_engine, monkeypatch):
 
 
 def test_wiring_normal_write_commits_once(stand_in):
-    assert store_batch_fenced(stand_in, take(stand_in), BATCH) == StoreResult(inserted=1, rejected_recorded=1)
+    result = store_batch_fenced(stand_in, take(stand_in), BATCH, series=SERIES)
+    assert result == StoreResult(inserted=1, rejected_recorded=1)
     assert counts(stand_in) == (1, 1)
 
 
@@ -292,7 +298,7 @@ def test_wiring_commit_inside_a_protected_write_stores_nothing(stand_in, monkeyp
 
     during_write(monkeypatch, try_to_commit)
     with pytest.raises(FenceViolation):
-        store_batch_fenced(stand_in, lease, BATCH)
+        store_batch_fenced(stand_in, lease, BATCH, series=SERIES)
     assert counts(stand_in) == (0, 0)
 
 
@@ -307,7 +313,7 @@ def test_wiring_a_connection_level_boundary_is_detected(stand_in, monkeypatch, e
 
     during_write(monkeypatch, escape_then_write)
     with pytest.raises(FenceViolation, match="has ended"):
-        store_batch_fenced(stand_in, lease, BATCH)
+        store_batch_fenced(stand_in, lease, BATCH, series=SERIES)
     assert counts(stand_in) == left
 
 
@@ -339,7 +345,7 @@ def test_wiring_pending_changes_are_not_sent_after_a_boundary(stand_in, monkeypa
     during_write(monkeypatch, escape_leaving_a_change)
     sent = statements(stand_in)
     with pytest.raises(FenceViolation, match="has ended"):
-        store_batch_fenced(stand_in, lease, BATCH)
+        store_batch_fenced(stand_in, lease, BATCH, series=SERIES)
     assert not [q for q in sent if AuditLog.__tablename__ in q]
     assert audit_actions(stand_in) == []
 
@@ -347,9 +353,9 @@ def test_wiring_pending_changes_are_not_sent_after_a_boundary(stand_in, monkeypa
 def test_wiring_a_repeated_issue_is_updated_between_the_two_checks(stand_in):
     """`record_issue` leaves a repeat unflushed, so the guard's own flush sends it."""
     lease = take(stand_in)
-    store_batch_fenced(stand_in, lease, BATCH)
+    store_batch_fenced(stand_in, lease, BATCH, series=SERIES)
     sent = statements(stand_in)
-    store_batch_fenced(stand_in, lease, BATCH)
+    store_batch_fenced(stand_in, lease, BATCH, series=SERIES)
     update = f"UPDATE {MarketDataIssue.__tablename__}"
     assert ["update" if q.startswith(update) else "check"
             for q in sent if q.startswith(update) or "if_assigned" in q] == ["check", "update", "check"]
@@ -361,7 +367,7 @@ def test_wiring_the_final_check_does_not_trust_the_cached_row(stand_in, monkeypa
     lease = take(stand_in)
     during_write(monkeypatch, lambda s: s.execute(text("UPDATE worker_lease SET fencing_token = 99")))
     with pytest.raises(LeaseLost):
-        store_batch_fenced(stand_in, lease, BATCH)
+        store_batch_fenced(stand_in, lease, BATCH, series=SERIES)
     assert counts(stand_in) == (0, 0)
 
 
@@ -503,7 +509,8 @@ def test_a_stale_holder_cannot_release_the_successor(engine):
 
 
 def test_the_holder_can_write(engine):
-    assert store_batch_fenced(engine, take(engine), BATCH) == StoreResult(inserted=1, rejected_recorded=1)
+    result = store_batch_fenced(engine, take(engine), BATCH, series=SERIES)
+    assert result == StoreResult(inserted=1, rejected_recorded=1)
     assert counts(engine) == (1, 1)
 
 
@@ -513,7 +520,7 @@ def test_a_stale_worker_cannot_write_after_a_takeover(engine):
     new = take(engine, "holder-b")
     for stale in (old, replace(new, fencing_token=old.fencing_token), replace(new, holder_id=old.holder_id)):
         with pytest.raises(LeaseLost):
-            store_batch_fenced(engine, stale, BATCH)
+            store_batch_fenced(engine, stale, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
 
 
@@ -525,7 +532,7 @@ def test_takeover_is_blocked_during_a_write(engine, quick, monkeypatch):
         seen.append((acquire(engine, MARKET_SYNC, "holder-b"), counts(engine)))
 
     during_write(monkeypatch, observe, before=observe)
-    store_batch_fenced(engine, lease, BATCH)
+    store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert seen == [(AcquireRefusal.LOCK_TIMEOUT, (0, 0))] * 2
     assert counts(engine) == (1, 1)
 
@@ -538,12 +545,12 @@ def test_a_failure_inside_the_write_rolls_everything_back(engine, monkeypatch):
 
     during_write(monkeypatch, fail)
     with pytest.raises(RuntimeError, match="boom"):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
     assert row(engine).holder_id == "holder-a"
 
 
-def test_a_duplicate_key_from_another_writer_rolls_the_whole_batch_back(engine, monkeypatch):
+def test_a_duplicate_key_from_another_writer_is_retried_in_a_new_transaction(engine, monkeypatch):
     lease = take(engine)
 
     def let_another_writer_in(s):
@@ -557,9 +564,12 @@ def test_a_duplicate_key_from_another_writer_rolls_the_whole_batch_back(engine, 
         s.add_all = add_all
 
     during_write(monkeypatch, lambda _s: None, before=let_another_writer_in)
-    with pytest.raises(IntegrityError):
-        store_batch_fenced(engine, lease, BATCH)
-    assert counts(engine) == (1, 0)  # only the other writer's candle; no issue from the failed batch
+    result = store_batch_fenced(engine, lease, BATCH, series=SERIES)
+    assert result == StoreResult(already_stored=1, rejected_recorded=1)
+    assert counts(engine) == (1, 1)
+    with Session(engine) as s:
+        assert s.scalars(select(CandleRow.source)).all() == ["other"]  # the winner's row was not touched
+        assert s.scalars(select(MarketDataIssue.occurrences)).all() == [1]  # the failed attempt counted nothing
 
 
 def test_expiry_during_a_write_rolls_it_back_and_still_blocks_takeover(engine, quick, monkeypatch):
@@ -573,7 +583,7 @@ def test_expiry_during_a_write_rolls_it_back_and_still_blocks_takeover(engine, q
 
     during_write(monkeypatch, outlive_the_lease)
     with pytest.raises(LeaseLost, match="expired"):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert seen == [AcquireRefusal.LOCK_TIMEOUT]  # expired, but the successor must wait for the row lock
     assert counts(engine) == (0, 0)
     assert take(engine, "holder-b").fencing_token == 2
@@ -584,7 +594,7 @@ def test_a_locked_lease_row_times_out_and_writes_nothing(engine, quick):
     with engine.connect() as blocker, blocker.begin():
         blocker.execute(text("SELECT 1 FROM worker_lease FOR UPDATE"))
         with pytest.raises(OperationalError, match="lock timeout"):
-            store_batch_fenced(engine, lease, BATCH)
+            store_batch_fenced(engine, lease, BATCH, series=SERIES)
         with pytest.raises(OperationalError, match="lock timeout"):  # not "lost": ownership is simply unknown
             renew(engine, lease)
         assert acquire(engine, MARKET_SYNC, "holder-b") is AcquireRefusal.LOCK_TIMEOUT
@@ -596,7 +606,7 @@ def test_a_statement_timeout_rolls_the_write_back(engine, monkeypatch):
     monkeypatch.setattr(lease_mod, "STATEMENT_TIMEOUT_MS", 300)
     during_write(monkeypatch, lambda s: s.execute(select(func.pg_sleep(2))))
     with pytest.raises(OperationalError, match="statement timeout"):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
 
 
@@ -605,7 +615,7 @@ def test_a_paused_worker_loses_its_transaction(engine, monkeypatch):
     monkeypatch.setattr(lease_mod, "IDLE_IN_TRANSACTION_TIMEOUT_MS", 300)
     during_write(monkeypatch, lambda _s: time.sleep(1.5))
     with pytest.raises(DBAPIError):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
     expire(engine)  # would hang or time out if the dead transaction still held the row
     assert take(engine, "holder-b").fencing_token == 2
@@ -620,7 +630,7 @@ def test_a_connection_lost_during_the_write_stores_nothing(engine, monkeypatch):
     lease = take(engine)
     during_write(monkeypatch, lambda s: terminate(engine, s.scalar(select(func.pg_backend_pid()))))
     with pytest.raises(DBAPIError):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
     assert renew(engine, lease).fencing_token == 1
 
@@ -639,7 +649,7 @@ def test_a_connection_lost_at_commit_is_reported_as_unknown(engine, monkeypatch)
 
     monkeypatch.setattr(lease_mod, "_check", check_then_cut_before_commit)
     with pytest.raises(CommitOutcomeUnknown):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)  # here it did not commit; in general the caller cannot know
 
 
@@ -657,7 +667,7 @@ def test_code_that_tries_to_end_the_transaction_stores_nothing(engine, monkeypat
 
     during_write(monkeypatch, end_it_then_write)
     with pytest.raises(error):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
 
 
@@ -672,7 +682,7 @@ def test_a_swallowed_commit_stores_nothing(engine, monkeypatch):
 
     during_write(monkeypatch, try_to_commit)
     with pytest.raises(FenceViolation, match="suppressed"):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
 
 
@@ -690,7 +700,7 @@ def test_unsupported_commit_escape_is_detected_but_cannot_be_undone(engine, monk
 
     during_write(monkeypatch, escape_then_lose_the_lease_and_write)
     with pytest.raises(FenceViolation, match="has ended"):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (1, 1)  # the damage already done; LATER was not stored
     assert row(engine).holder_id == "holder-b"
 
@@ -704,7 +714,7 @@ def test_the_transaction_id_is_stable_during_a_normal_write(engine, monkeypatch)
         return seen[-1]
 
     monkeypatch.setattr(lease_mod, "_transaction_id", record)
-    store_batch_fenced(engine, lease, BATCH)
+    store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert len(seen) == 3 and seen[0] is not None and len(set(seen)) == 1
     assert counts(engine) == (1, 1)
 
@@ -733,7 +743,7 @@ def test_pending_changes_are_not_sent_after_a_transaction_boundary(engine, monke
     during_write(monkeypatch, escape_leaving_a_change)
     sent = statements(engine)
     with pytest.raises(FenceViolation, match="has ended"):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert not [q for q in sent if AuditLog.__tablename__ in q]
     assert counts(engine) == left
     assert (row(engine).holder_id, row(engine).fencing_token) == ("holder-a", 1)  # ownership is untouched
@@ -741,8 +751,8 @@ def test_pending_changes_are_not_sent_after_a_transaction_boundary(engine, monke
 
 def test_a_repeated_batch_updates_the_recorded_issue(engine):
     lease = take(engine)
-    store_batch_fenced(engine, lease, BATCH)
-    store_batch_fenced(engine, lease, BATCH)
+    store_batch_fenced(engine, lease, BATCH, series=SERIES)
+    store_batch_fenced(engine, lease, BATCH, series=SERIES)
     with Session(engine) as s:
         assert s.scalars(select(MarketDataIssue.occurrences)).all() == [2]
 
@@ -752,7 +762,7 @@ def test_the_final_check_reads_the_row_from_the_database(engine, monkeypatch):
     lease = take(engine)
     during_write(monkeypatch, lambda s: s.execute(text("UPDATE worker_lease SET fencing_token = fencing_token + 1")))
     with pytest.raises(LeaseLost):
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
     assert counts(engine) == (0, 0)
     assert row(engine).fencing_token == 1  # that change was rolled back too
 
@@ -763,7 +773,7 @@ def test_an_autocommit_engine_is_still_fenced(postgres_db, quick, monkeypatch):
         lease = take(engine)
         seen = []
         during_write(monkeypatch, lambda _s: seen.append(acquire(engine, MARKET_SYNC, "holder-b")))
-        store_batch_fenced(engine, lease, BATCH)
+        store_batch_fenced(engine, lease, BATCH, series=SERIES)
         assert seen == [AcquireRefusal.LOCK_TIMEOUT]
     finally:
         engine.dispose()
@@ -774,7 +784,7 @@ def test_a_missing_row_fails_closed_and_is_not_recreated(engine):
     with engine.begin() as c:
         c.execute(text("DELETE FROM worker_lease"))
     for call in (lambda: acquire(engine, MARKET_SYNC, "holder-b"), lambda: renew(engine, lease),
-                 lambda: release(engine, lease), lambda: store_batch_fenced(engine, lease, BATCH)):
+                 lambda: release(engine, lease), lambda: store_batch_fenced(engine, lease, BATCH, series=SERIES)):
         with pytest.raises(LeaseRowMissing):
             call()
     assert row(engine) is None and counts(engine) == (0, 0)

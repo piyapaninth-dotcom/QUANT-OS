@@ -20,6 +20,9 @@ Failures: `LeaseLost` means stop writing and exit. A database error (for example
 ownership; this module has committed nothing, but if the write broke the rule above and committed by itself, that data
 is stored whatever error follows. `CommitOutcomeUnknown` means the write may or may not be stored: nothing here
 retries it.
+
+The one automatic retry (D-018): a duplicate candle or issue key from another writer rolls the attempt back, and the
+batch is stored again in a new fenced transaction, at most MAX_ATTEMPTS times in all.
 """
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,11 +31,19 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 
 from sqlalchemy import Engine, String, cast, event, func, select, text
-from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
-from tradeplat.db import WorkerLeaseRow
-from tradeplat.market_data.repository import StoreResult, store_batch
+from tradeplat.db import WorkerLeaseRow, utcnow
+from tradeplat.market_data.repository import (
+    Series,
+    StoreResult,
+    apply_batch_to_sync_state,
+    apply_failure_to_sync_state,
+    check_series,
+    read_sync_state,
+    store_batch,
+)
 from tradeplat.market_data.validation import BatchResult
 
 MARKET_SYNC = "market_sync"  # the one lease row, inserted by migration 0003
@@ -42,6 +53,9 @@ LOCK_TIMEOUT_MS = 5_000
 STATEMENT_TIMEOUT_MS = 10_000
 IDLE_IN_TRANSACTION_TIMEOUT_MS = 15_000
 _LOCK_NOT_AVAILABLE = "55P03"  # PostgreSQL SQLSTATE raised when lock_timeout expires
+_UNIQUE_VIOLATION = "23505"
+MAX_ATTEMPTS = 3  # including the first
+RETRYABLE_CONSTRAINTS = frozenset({"pk_candles", "uq_market_data_issues_fingerprint"})
 
 
 @dataclass(frozen=True)
@@ -224,16 +238,48 @@ def release(engine: Engine, lease: Lease) -> bool:
     return True
 
 
+def _is_retryable(error: IntegrityError) -> bool:
+    """A unique violation on one of the two keys another writer can take first, as named by the driver (psycopg)."""
+    constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+    return getattr(error.orig, "sqlstate", None) == _UNIQUE_VIOLATION and constraint in RETRYABLE_CONSTRAINTS
+
+
 def store_batch_fenced(
-    engine: Engine, lease: Lease, batch: BatchResult, *, now: datetime | None = None
+    engine: Engine, lease: Lease, batch: BatchResult, *, series: Series, now: datetime | None = None
 ) -> StoreResult:
-    """`repository.store_batch`, committed only while `lease` is held. All of the batch is stored, or none of it.
+    """`repository.store_batch` plus the series' sync state, committed together and only while `lease` is held.
+
+    A returned result is committed but not necessarily healthy: check `result.no_usable_candle`. In that case the
+    failure is already counted, so do not also call `record_sync_failure_fenced`.
 
     Closure is still the caller's job (D-014, D-015): pass only what `normalize_batch` produced with a trusted time.
-    A duplicate-key `IntegrityError` from another writer passes through; retrying it is a later milestone.
     """
     if not isinstance(batch, BatchResult):
         raise TypeError("batch must be a BatchResult from normalize_batch")
+    check_series(series, batch)
+    attempt = 1
+    while True:
+        at = now or utcnow()
+        try:
+            with _guard(engine, lease) as s:
+                state = read_sync_state(s, series)  # before the writes: a query after them would flush early
+                result = store_batch(s, batch, now=at)
+                apply_batch_to_sync_state(s, series, state, result, at)
+            return result
+        except IntegrityError as exc:  # the guard has already rolled back and closed its session
+            if attempt == MAX_ATTEMPTS or not _is_retryable(exc):
+                raise
+        attempt += 1
+
+
+def record_sync_failure_fenced(engine: Engine, lease: Lease, series: Series, error: BaseException) -> None:
+    """Count a failed cycle for `series`, in its own fenced transaction. Progress and last success are not touched.
+
+    Call it only after the failed operation has rolled back. `CommitOutcomeUnknown` is refused: that write may have
+    succeeded, and the next cycle will show what is stored.
+    """
+    if not isinstance(error, BaseException) or isinstance(error, CommitOutcomeUnknown):
+        raise TypeError("error must be an exception from an operation that is known to have failed")
+    check_series(series)
     with _guard(engine, lease) as s:
-        result = store_batch(s, batch, now=now)
-    return result
+        apply_failure_to_sync_state(s, series, read_sync_state(s, series), error, utcnow())
