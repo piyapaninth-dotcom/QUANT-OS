@@ -374,15 +374,30 @@ def test_a_suspicious_but_plausible_offset_proceeds_and_is_flagged(db):
     assert outcome.clock_suspicious and outcome.status is CycleStatus.STORED_WITH_MISSING
 
 
-@pytest.mark.parametrize(("exchange", "clock"), [
-    (Exchange(RECENT), Clock(shifts={2: 2_001})),
-    (Exchange(RECENT, server=S + 60_001), Clock()),
-    (Exchange(RECENT), Clock(shifts={2: -1})),
+# Plain numbers only: a Clock or Exchange built here would be shared by the SQLite and PostgreSQL runs, and the second
+# run would start with its readings already used up.
+@pytest.mark.parametrize(("server_ahead_ms", "after_shift_ms", "reason"), [
+    (0, 2_001, "took 2001 ms"),
+    (60_001, 0, "differs from ours"),
+    (0, -1, "went backwards"),
 ], ids=["slow", "implausible", "backwards during the request"])
-def test_a_rejected_measurement_requests_no_candles(db, exchange, clock):
+def test_a_rejected_measurement_requests_no_candles(db, monkeypatch, server_ahead_ms, after_shift_ms, reason):
+    exchange = Exchange(RECENT, server=S + server_ahead_ms)
+    clock = Clock(shifts={2: after_shift_ms})  # reading 2 is the one taken after the server-time request
+    recorded, record = [], cycle_mod.record_sync_failure_fenced
+
+    def spy(*args):
+        recorded.append(args[-1])
+        record(*args)
+
+    monkeypatch.setattr(cycle_mod, "record_sync_failure_fenced", spy)
+    assert clock.reads == 0 and exchange.requests == []
     outcome = run(db, exchange, clock=clock)
     assert_failed_once(db, outcome, CycleStatus.CLOCK_REFUSED, "ClockMeasurementRejected")
-    assert exchange.klines == [] and outcome.clock_history is None
+    (error,) = recorded
+    assert reason in str(error)  # refused for this scenario's reason, not another one
+    assert clock.reads == 2 and [r.url.path for r in exchange.requests] == [TIME]
+    assert outcome.clock_history is None
 
 
 @pytest.mark.parametrize(("shifts", "previous", "refusal"), [
