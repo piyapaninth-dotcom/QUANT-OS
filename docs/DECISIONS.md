@@ -290,7 +290,7 @@ Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
 
 ## D-018: safe repository writers (Milestone 2.3c) (2026-12-08)
 
-**Status.** Implemented and tested locally on SQLite. The PostgreSQL tests in `tests/test_sync_writers.py` and `tests/test_lease.py` have **not** run for this change, so no claim about real concurrency is verified yet. No worker exists. No migration was added.
+**Status.** Milestone 2.3c passed PostgreSQL 16 integration testing in GitHub Actions run #10 on the feature branch `feat/milestone-2.3c-sync-writers` (commit `f875f6e`): 1056 tests passed, none failed or skipped, including the PostgreSQL tests in `tests/test_sync_writers.py` and `tests/test_lease.py`. Merge into `main` is pending. The tests support the behaviour below for the cases they cover; they do not prove it for every timing. No worker exists. No migration was added.
 
 **Same-key retry.** `store_batch_fenced` retries when PostgreSQL reports a unique violation (SQLSTATE 23505) on `pk_candles` or `uq_market_data_issues_fingerprint`, using the constraint name from the driver, never the message. At most 3 attempts in all, no delay. The failed attempt is fully rolled back first; each attempt is a new fenced transaction with a new lease check. The stored candle is never overwritten. `LeaseLost` and `CommitOutcomeUnknown` are never retried. Two fenced writers cannot collide (the lease row serializes them), so this is a backstop against writers outside the fence.
 
