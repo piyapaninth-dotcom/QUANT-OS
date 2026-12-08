@@ -290,7 +290,7 @@ Observed facts (recorded fixtures: `tests/fixtures/binance/recorded/`):
 
 ## D-018: safe repository writers (Milestone 2.3c) (2026-12-08)
 
-**Status.** Milestone 2.3c passed PostgreSQL 16 integration testing in GitHub Actions run #10 on the feature branch `feat/milestone-2.3c-sync-writers` (commit `f875f6e`): 1056 tests passed, none failed or skipped, including the PostgreSQL tests in `tests/test_sync_writers.py` and `tests/test_lease.py`. Merge into `main` is pending. The tests support the behaviour below for the cases they cover; they do not prove it for every timing. No worker exists. No migration was added.
+**Status.** Milestone 2.3c passed PostgreSQL 16 integration testing in GitHub Actions run #10 on the feature branch `feat/milestone-2.3c-sync-writers` (commit `f875f6e`): 1056 tests passed, none failed or skipped, including the PostgreSQL tests in `tests/test_sync_writers.py` and `tests/test_lease.py`. It has since been merged into `main` (`10c3520`), where GitHub Actions run #12 passed. The tests support the behaviour below for the cases they cover; they do not prove it for every timing. No worker exists. No migration was added.
 
 **Same-key retry.** `store_batch_fenced` retries when PostgreSQL reports a unique violation (SQLSTATE 23505) on `pk_candles` or `uq_market_data_issues_fingerprint`, using the constraint name from the driver, never the message. At most 3 attempts in all, no delay. The failed attempt is fully rolled back first; each attempt is a new fenced transaction with a new lease check. The stored candle is never overwritten. `LeaseLost` and `CommitOutcomeUnknown` are never retried. Two fenced writers cannot collide (the lease row serializes them), so this is a backstop against writers outside the fence.
 
@@ -316,6 +316,27 @@ An empty batch being "healthy" does not show that a future worker is asking for 
 - After 3 failed attempts or an unknown outcome the batch is only in the caller's memory.
 - A resolved "keep stored" conflict that keeps arriving alone counts as a failure every time.
 
-**Required of 2.3d.** Find missing slots with `stored_gaps()`, not the high-water mark; scan older history too, not only a recent window; page through a fetch with the provider's `next_start_ms`; configure a history start (a hole before the first stored candle is otherwise invisible).
+**Required of the later gap-recovery and worker milestones** (not done by the 2.3d cycle, D-019). Find missing slots with `stored_gaps()`, not the high-water mark; scan older history too, not only a recent window; page through a fetch with the provider's `next_start_ms`; configure a history start (a hole before the first stored candle is otherwise invisible).
 
 **Deferred.** Worker loop, polling, gap recovery, ticker and symbol writers, `provider_state`.
+
+## D-019: one bounded, offline ingestion cycle (Milestone 2.3d) (2026-12-08)
+
+**Status.** Implemented in `tradeplat/market_data/ingestion_cycle.py`, checked locally only. **Not yet verified in CI:** its PostgreSQL tests (real takeover and expiry during a fetch, renewal, lock timeout, rollback, lost commit, full-window timing) have not run. No migration or dependency was added.
+
+**Offline use only.** `run_ingestion_cycle(engine, lease, replies, *, local_ms, previous=None)` accepts only a plain synchronous Python function (`def` or `lambda`) as `replies`, and builds its own transport over `httpx.MockTransport`. Bound methods (such as a client's `send`), callable objects, `functools.partial`, async functions, clients, transports and adapters are refused before any work. Nothing in the application or `scripts/` imports it. The reply function is trusted test code: the check is **not a sandbox**, and a function deliberately written to use the network will reach it. Live Binance ingestion is not authorized; `provider_state` is required before any future live operation.
+
+**Scope.** Fixed: BINANCE, BTCUSDT, 1m, the last 1,440 safely closed slots. At most two candle pages. Every cycle asks for the whole window; it does not resume from the stored high-water mark.
+
+**Clock.** One offset per cycle. Candles are judged against `min(first.effective_ms, ceiling - MAX_ROUND_TRIP_MS // 2)`, where `ceiling` is the exchange time at the moment of the measurement, so a local clock that jumps forward later cannot widen the window. The clock is checked again after the fetch; a refusal stores nothing. `CycleOutcome.clock_history` is the last accepted result, kept only to detect a later regression, never a current time. **Assumed, not proven:** Binance's server time is accurate and does not go backwards, and its candles are final within 2 seconds.
+
+**Storage and lease.** The caller acquires and releases. The cycle renews before the server-time request, before each page and before storing, and writes through `store_batch_fenced`. A failure on any page discards everything fetched. Missing slots in a completed fetch are reported, not repaired.
+
+**Failures.** Clock refusal, provider error, incomplete pagination, an empty reply and a database error are recorded once with `record_sync_failure_fenced`, without renewing first. If recording fails, `failure_recorded` is false and `record_error` names the class. `LeaseLost`, `CommitOutcomeUnknown` and programming errors are raised and not recorded. A conflict-only or rejection-only batch is already counted by the writer.
+
+**Limitations.**
+- No live ingestion, worker, scheduler or polling. No real data is collected.
+- `provider_state` (persisting bans and wait times) is required before any live use.
+- An outage longer than 24 hours leaves a hole; gap recovery is later work.
+- After a restart `previous` is empty, so a local clock moved back in between is not detected.
+- If `CommitOutcomeUnknown` is raised, that cycle's clock result is lost to the caller.
