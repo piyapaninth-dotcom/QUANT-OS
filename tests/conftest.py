@@ -7,6 +7,7 @@ from alembic import command
 
 os.environ["APP_ENV"] = "test"
 
+from tests.pg_guard import UnsafeTestDatabase, validate_test_postgres_url  # noqa: E402
 from tradeplat.core.config import ROOT, load_risk_config  # noqa: E402
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, SymbolRules  # noqa: E402
 from tradeplat.db import alembic_config  # noqa: E402
@@ -20,17 +21,27 @@ def migrate(url: str) -> str:
     return url
 
 
+def test_postgres_url() -> str:
+    """The validated disposable PostgreSQL URL; skips locally when unset, FAILS when unset in CI or when unsafe.
+    Runs before any downgrade (which drops every table), so a wrong target is refused, never wiped."""
+    url = os.environ.get("TEST_POSTGRES_URL")
+    if not url:
+        if os.environ.get("CI"):  # GitHub Actions sets CI=true: Postgres coverage must not silently vanish there
+            pytest.fail("TEST_POSTGRES_URL must be set in CI")
+        pytest.skip("TEST_POSTGRES_URL not set (CI runs these against PostgreSQL 16)")
+    try:
+        return validate_test_postgres_url(url, os.environ)
+    except UnsafeTestDatabase as e:
+        pytest.fail(f"refusing to use TEST_POSTGRES_URL: {e}")
+
+
 @pytest.fixture(params=["sqlite", "postgres"])
 def empty_db(request, tmp_path):
     """URL of an EMPTY database, on SQLite and (when TEST_POSTGRES_URL is set) PostgreSQL. Tests migrate it."""
     if request.param == "sqlite":
         yield f"sqlite:///{tmp_path / 'm.db'}"
         return
-    url = os.environ.get("TEST_POSTGRES_URL")
-    if not url:
-        if os.environ.get("CI"):  # GitHub Actions sets CI=true: Postgres coverage must not silently vanish there
-            pytest.fail("TEST_POSTGRES_URL must be set in CI")
-        pytest.skip("TEST_POSTGRES_URL not set (CI runs these against PostgreSQL 16)")
+    url = test_postgres_url()
     command.downgrade(alembic_config(url), "base")  # start empty; the CI database is throwaway
     yield url
     command.downgrade(alembic_config(url), "base")
@@ -46,11 +57,7 @@ def migrated_db(empty_db):
 def postgres_db():
     """A migrated, empty PostgreSQL 16 database for behaviour SQLite cannot show. Skipped locally without
     TEST_POSTGRES_URL; fails (never skips) in CI, where the service always exists."""
-    url = os.environ.get("TEST_POSTGRES_URL")
-    if not url:
-        if os.environ.get("CI"):
-            pytest.fail("TEST_POSTGRES_URL must be set in CI")
-        pytest.skip("TEST_POSTGRES_URL not set (CI runs these against PostgreSQL 16)")
+    url = test_postgres_url()
     command.downgrade(alembic_config(url), "base")
     yield migrate(url)
     command.downgrade(alembic_config(url), "base")
@@ -105,17 +112,13 @@ def market():
 
 
 def _local_hosts() -> set[str]:
-    from urllib.parse import urlsplit
-    hosts = {"localhost", "127.0.0.1", "::1"}
-    if host := urlsplit(os.environ.get("TEST_POSTGRES_URL", "")).hostname:
-        hosts.add(host)  # the CI / developer test database, if one is configured
-    return hosts
+    return {"localhost", "127.0.0.1", "::1"}  # a TEST_POSTGRES_URL host never widens this (tests/pg_guard.py)
 
 
 @pytest.fixture(autouse=True)
 def _no_external_network(monkeypatch):
-    """Tests never reach the internet: name lookups and connections to anything but loopback (or the configured test
-    database) raise. HTTP behaviour is tested with httpx.MockTransport, which needs no socket at all."""
+    """Tests never reach the internet: name lookups and connections to anything but loopback raise.
+    HTTP behaviour is tested with httpx.MockTransport, which needs no socket at all."""
     import socket
     allowed = _local_hosts()
     real_getaddrinfo, real_connect = socket.getaddrinfo, socket.socket.connect

@@ -30,6 +30,7 @@ jobs:
           --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
       TEST_POSTGRES_URL: postgresql+psycopg://ci:ci-throwaway@localhost:5432/ci
+      TEST_POSTGRES_DISPOSABLE: wipe-ci   # authorises the test fixtures to wipe THIS throwaway service database
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
