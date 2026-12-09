@@ -17,7 +17,7 @@ from tradeplat.db import Base, alembic_config
 
 BASELINE_TABLES = {"audit_log", "risk_decisions", "system_state"}  # revision 0001 (Milestone 1)
 MARKET_TABLES = {"candles", "market_symbols", "tickers", "sync_state", "market_data_issues"}  # revision 0002
-TABLES = BASELINE_TABLES | MARKET_TABLES | {"worker_lease"}  # revision 0003; `empty_db` is in conftest.py
+TABLES = BASELINE_TABLES | MARKET_TABLES | {"worker_lease", "provider_state"}  # 0003, 0004; `empty_db`: conftest.py
 
 
 def tables(url):
@@ -195,7 +195,7 @@ def test_lease_constraints_refuse_impossible_rows(migrated_db, change):
 def test_a_database_still_at_0002_is_refused(empty_db):
     command.upgrade(alembic_config(empty_db), "0002")
     s = Settings(_env_file=None, app_env="test", database_url=empty_db)
-    with pytest.raises(RuntimeError, match=r"revision 0002.*0003"), TestClient(create_app(s)):
+    with pytest.raises(RuntimeError, match=rf"revision 0002.*{head()}"), TestClient(create_app(s)):
         pass
     assert tables(empty_db) == BASELINE_TABLES | MARKET_TABLES
 

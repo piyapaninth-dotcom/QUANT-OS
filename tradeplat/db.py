@@ -19,6 +19,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     create_engine,
+    false,
     select,
     text,
 )
@@ -190,6 +191,43 @@ class WorkerLeaseRow(Base):
             "(holder_id IS NULL AND acquired_at IS NULL AND heartbeat_at IS NULL AND expires_at IS NULL) OR "
             "(holder_id IS NOT NULL AND acquired_at IS NOT NULL AND heartbeat_at IS NOT NULL "
             "AND expires_at IS NOT NULL)", name="held_or_free"),
+    )
+
+
+class ProviderStateRow(Base):
+    """Persistent provider restrictions. One row per provider, inserted by migration 0004; never auto-created.
+
+    Storage only (D-020 S5): nothing reads or writes it yet. The effective restriction is derived from these columns
+    by market_data/provider_state.py at the database clock, never stored.
+    """
+    __tablename__ = "provider_state"
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    manual_block: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    ban_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    strikes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_restriction_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)  # history only
+    last_http_status: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)  # history only
+    last_restriction_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    requested_wait_s: Mapped[int | None] = mapped_column(Integer, nullable=True)  # diagnostic only
+    in_flight_holder: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    in_flight_epoch: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")  # +1 per acquisition
+    in_flight_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("strikes >= 0", name="strikes_nonneg"),
+        CheckConstraint("in_flight_epoch >= 0", name="epoch_nonneg"),
+        CheckConstraint(
+            "(in_flight_holder IS NULL AND in_flight_until IS NULL) OR "
+            "(in_flight_holder IS NOT NULL AND in_flight_until IS NOT NULL)", name="marker_complete"),
+        CheckConstraint(
+            "(last_restriction_kind IS NULL AND last_http_status IS NULL AND last_restriction_at IS NULL) OR "
+            "(last_restriction_kind IS NOT NULL AND last_http_status IS NOT NULL AND last_restriction_at IS NOT NULL "
+            "AND ((last_restriction_kind = 'RATE_LIMIT' AND last_http_status = 429) OR "
+            "(last_restriction_kind = 'BAN' AND last_http_status = 418) OR "
+            "(last_restriction_kind = 'GEO' AND last_http_status = 451)))",
+            name="last_restriction_valid"),
+        CheckConstraint("requested_wait_s IS NULL OR requested_wait_s > 0", name="requested_wait_positive"),
     )
 
 
