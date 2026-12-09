@@ -412,7 +412,19 @@ def row(engine):
 
 def sql(engine, statement, **params):
     with engine.begin() as c:
-        return c.execute(text(statement), params).all()
+        result = c.execute(text(statement), params)
+        return result.all() if result.returns_rows else []  # UPDATE/DELETE without RETURNING has no rows
+
+
+def test_sql_helper_returns_rows_only_for_row_returning_statements():  # offline (SQLite): guards the CI helper bug
+    e = create_engine("sqlite://")
+    assert sql(e, "CREATE TABLE t (a INTEGER)") == []
+    assert sql(e, "INSERT INTO t VALUES (1)") == []
+    assert sql(e, "UPDATE t SET a = 2") == []
+    assert sql(e, "SELECT a FROM t")[0][0] == 2
+    assert sql(e, "UPDATE t SET a = 3 RETURNING a")[0][0] == 3
+    with pytest.raises(OperationalError):
+        sql(e, "SELECT * FROM missing")
 
 
 def test_pg_check_commits_a_marker_with_epoch_one(engine):
