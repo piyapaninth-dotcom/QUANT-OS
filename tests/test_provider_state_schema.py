@@ -210,12 +210,12 @@ def test_the_migration_row_is_the_allowed_provider_and_the_table_does_not_enforc
     accepted(engine, "INSERT INTO provider_state (provider, updated_at) VALUES ('other', CURRENT_TIMESTAMP)")
 
 
-def test_the_revision_history_is_intact_and_0004_follows_0003():
+def test_the_revision_history_is_intact_and_0004_follows_0003():  # 0005 (S7) is checked in test_provider_clearance
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(alembic_config())
     chain = [r.revision for r in scripts.walk_revisions()]
-    assert chain == ["0004", "0003", "0002", "0001"]
+    assert chain == ["0005", "0004", "0003", "0002", "0001"]
     assert scripts.get_revision("0004").down_revision == "0003"
 
 

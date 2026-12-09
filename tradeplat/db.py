@@ -231,6 +231,26 @@ class ProviderStateRow(Base):
     )
 
 
+class ProviderStateAuditRow(Base):
+    """One audited operator action on provider_state (D-020 S7, migration 0005). Written only by the clearance command,
+    in the same transaction as the change it records."""
+    __tablename__ = "provider_state_audit"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    action: Mapped[str] = mapped_column(String(32))
+    operator: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))  # the DATABASE clock
+    previous_manual_block: Mapped[bool] = mapped_column(Boolean)
+    new_manual_block: Mapped[bool] = mapped_column(Boolean)
+    __table_args__ = (
+        CheckConstraint("action = 'CLEAR_MANUAL_BLOCK'", name="action_known"),
+        CheckConstraint("length(trim(operator)) > 0", name="operator_set"),
+        CheckConstraint("length(trim(reason)) > 0", name="reason_set"),
+        CheckConstraint("previous_manual_block AND NOT new_manual_block", name="clears_a_block"),
+    )
+
+
 def alembic_config(url: str | None = None) -> Config:
     cfg = Config(str(ROOT / "alembic.ini"))
     if url:

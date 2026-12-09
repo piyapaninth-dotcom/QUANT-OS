@@ -17,7 +17,7 @@ from tradeplat.db import Base, alembic_config
 
 BASELINE_TABLES = {"audit_log", "risk_decisions", "system_state"}  # revision 0001 (Milestone 1)
 MARKET_TABLES = {"candles", "market_symbols", "tickers", "sync_state", "market_data_issues"}  # revision 0002
-TABLES = BASELINE_TABLES | MARKET_TABLES | {"worker_lease", "provider_state"}  # 0003, 0004; `empty_db`: conftest.py
+TABLES = BASELINE_TABLES | MARKET_TABLES | {"worker_lease", "provider_state", "provider_state_audit"}  # 0003-0005
 
 
 def tables(url):

@@ -96,8 +96,11 @@ def test_this_gate_does_not_unlock_real_network_transports():
 
 
 def test_nothing_in_the_application_uses_the_gate_yet():
+    # provider_clearance.py (D-020 S7) reuses the gate's short-transaction helpers and is the ONLY reviewed exception;
+    # no transport, worker or probe may use the gate yet.
+    allowed = {"provider_gate.py", "provider_clearance.py"}
     users = [p.name for p in (ROOT / "tradeplat").rglob("*.py")
-             if p.name != "provider_gate.py" and "provider_gate" in p.read_text(encoding="utf-8")]
+             if p.name not in allowed and "provider_gate" in p.read_text(encoding="utf-8")]
     scripts = [p.name for p in (ROOT / "scripts").rglob("*.py") if "provider_gate" in p.read_text(encoding="utf-8")]
     assert users == [] and scripts == []
 
