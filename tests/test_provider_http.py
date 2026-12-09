@@ -140,24 +140,14 @@ def test_the_total_deadline_stops_retrying_early():
 
 # --- 429, 418, 451 and other statuses ---
 
-def test_429_waits_for_a_small_retry_after_and_then_retries():
-    transport, server, fake = build([status(429, headers={"Retry-After": "3"}), ok({"serverTime": 1})])
-    assert get(transport).data == {"serverTime": 1}
-    assert fake.sleeps == [3.0] and len(server.requests) == 2
-
-
-def test_429_with_a_huge_retry_after_raises_without_sleeping():
-    transport, server, fake = build([status(429, headers={"Retry-After": "600"})])
+@pytest.mark.parametrize("headers,expected", [({"Retry-After": "3"}, 3), ({"Retry-After": "600"}, 600), ({}, 60.0)],
+                         ids=["small", "huge", "absent"])
+def test_429_is_never_retried_in_the_same_call(headers, expected):
+    transport, server, fake = build([status(429, headers=headers), ok({"serverTime": 1})])
     with pytest.raises(RateLimited) as caught:
         get(transport)
-    assert caught.value.retry_after_s == 600 and fake.sleeps == [] and len(server.requests) == 1
-
-
-def test_429_without_retry_after_uses_backoff_and_ends_as_rate_limited():
-    transport, server, fake = build([status(429)] * 10)
-    with pytest.raises(RateLimited):
-        get(transport)
-    assert fake.sleeps == [0.5, 1.0, 2.0] and len(server.requests) == 4
+    assert caught.value.retry_after_s == expected and fake.sleeps == [] and len(server.requests) == 1
+    assert caught.value.request_sent is True  # a reply was read
 
 
 def test_418_is_never_retried_and_blocks_later_calls_without_any_request():
@@ -178,6 +168,66 @@ def test_418_without_retry_after_uses_the_default_ban_length():
     with pytest.raises(ProviderBanned) as caught:
         get(transport)
     assert caught.value.retry_after_s == HttpPolicy().default_ban_s
+
+
+def test_418_with_retry_after_zero_is_still_a_real_ban():
+    # "Retry-After: 0" must never mean "no ban": a zero-second ban would let the very next call hit the exchange.
+    transport, server, fake = build([status(418, headers={"Retry-After": "0"}), ok({"serverTime": 1})])
+    with pytest.raises(ProviderBanned) as first:
+        get(transport)
+    assert first.value.retry_after_s > 0 and len(server.requests) == 1 and fake.sleeps == []
+    with pytest.raises(ProviderBanned):
+        get(transport)  # refused at once, without touching the network
+    assert len(server.requests) == 1
+
+
+def test_429_with_retry_after_zero_is_never_retried_in_the_same_call():
+    # "Retry-After: 0" must never mean "retry now": that would send up to four requests back to back.
+    transport, server, fake = build([status(429, headers={"Retry-After": "0"}), ok({"serverTime": 1})])
+    with pytest.raises(RateLimited) as caught:
+        get(transport)
+    assert caught.value.retry_after_s > 0 and len(server.requests) == 1 and fake.sleeps == []
+
+
+UNREADABLE = ["0", "00", "Wed, 21 Oct 2026 07:28:00 GMT", "soon", "-5", "1.5", "1234567890", "5, 10", ""]
+
+
+@pytest.mark.parametrize("value", UNREADABLE)
+def test_418_with_an_unreadable_retry_after_uses_the_long_interim_ban(value):
+    transport, server, fake = build([status(418, headers={"Retry-After": value}), ok({})])
+    with pytest.raises(ProviderBanned) as caught:
+        get(transport)
+    assert caught.value.retry_after_s == HttpPolicy().unreadable_ban_s == 3600.0
+    fake.now += 3599
+    with pytest.raises(ProviderBanned):
+        get(transport)
+    assert len(server.requests) == 1 and fake.sleeps == []  # the long ban held, nothing was sent or slept
+
+
+@pytest.mark.parametrize("value", UNREADABLE)
+def test_429_with_an_unreadable_retry_after_is_raised_at_once_not_retried(value):
+    transport, server, fake = build([status(429, headers={"Retry-After": value}), ok({})])
+    with pytest.raises(RateLimited) as caught:
+        get(transport)
+    assert caught.value.retry_after_s == HttpPolicy().unreadable_cooldown_s == 900.0
+    assert len(server.requests) == 1 and fake.sleeps == []
+
+
+def test_a_positive_whole_number_retry_after_keeps_its_old_meaning():
+    transport, server, fake = build([status(418, headers={"Retry-After": "5"})])
+    with pytest.raises(ProviderBanned) as caught:
+        get(transport)
+    assert caught.value.retry_after_s == 5  # honoured as sent, even below the default ban
+    transport, server, fake = build([status(429, headers={"Retry-After": "1"}), ok({"serverTime": 1})])
+    with pytest.raises(RateLimited) as limited:
+        get(transport)
+    assert limited.value.retry_after_s == 1 and fake.sleeps == [] and len(server.requests) == 1
+
+
+def test_the_interim_unreadable_waits_must_be_positive():
+    for field in ("unreadable_ban_s", "unreadable_cooldown_s"):
+        with pytest.raises(ValueError):
+            HttpPolicy(**{field: 0})
 
 
 def test_451_is_raised_once_and_never_retried_or_bypassed():
@@ -341,21 +391,6 @@ def test_the_client_is_locked_down():
 def test_policy_rejects_nonsense(bad):
     with pytest.raises(ValueError):
         HttpPolicy(**bad)
-
-
-def test_the_retry_after_cap_applies_on_its_own_not_only_through_the_deadline():
-    policy = HttpPolicy(deadline_s=1000.0, max_retry_after_s=60.0)  # a deadline long enough not to hide the cap
-    transport, server, fake = build([status(429, headers={"Retry-After": "120"}), ok({})], policy=policy)
-    with pytest.raises(RateLimited) as caught:
-        get(transport)
-    assert caught.value.retry_after_s == 120 and fake.sleeps == [] and len(server.requests) == 1
-
-
-def test_a_retry_after_at_the_cap_is_still_honoured():
-    policy = HttpPolicy(deadline_s=1000.0, max_retry_after_s=60.0)
-    transport, _, fake = build([status(429, headers={"Retry-After": "60"}), ok({})], policy=policy)
-    get(transport)
-    assert fake.sleeps == [60.0]
 
 
 def test_open_ended_or_fetch_everything_requests_are_refused_before_any_traffic():

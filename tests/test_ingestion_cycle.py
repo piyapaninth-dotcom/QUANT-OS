@@ -148,7 +148,8 @@ async def async_reply(request):
     None, 42, "https://data-api.binance.vision", Sender().send, Sender.class_send, Sender(),
     functools.partial(forbidden), async_reply, Sender, httpx.Client(), httpx.Client().send,
     httpx.HTTPTransport(), httpx.HTTPTransport().handle_request, httpx.HTTPTransport,
-    httpx.MockTransport(forbidden), make_transport(), BinanceSpotAdapter(FakeHttp()),
+    httpx.MockTransport(forbidden), make_transport(http_transport=httpx.MockTransport(forbidden)),
+    BinanceSpotAdapter(FakeHttp()),
     BinanceSpotAdapter(FakeHttp()).server_time, BinanceSpotAdapter,
 ], ids=[
     "none", "number", "url", "bound method", "bound class method", "callable object",

@@ -83,16 +83,19 @@ def load_probe():
     return module
 
 
-def test_the_probe_refuses_to_run_without_the_explicit_flag(capsys):
-    assert load_probe().main([]) == 2
-    assert "without --run" in capsys.readouterr().err
+def test_the_retired_probe_returns_before_building_anything_with_or_without_the_flag(capsys):
+    probe = load_probe()
+    assert probe.main([]) == 2 and probe.main(["--run"]) == 2
+    assert "retired" in capsys.readouterr().err
+    assert not hasattr(probe, "make_transport") and not hasattr(probe, "BinanceSpotAdapter")
 
 
-def test_the_probe_uses_the_locked_down_transport_and_nothing_else():
+def test_the_retired_probe_contains_no_network_capable_code():
     text = (ROOT / "scripts" / "binance_probe.py").read_text()
-    assert "make_transport" in text
-    assert not re.search(r"^\s*(import|from)\s+(httpx|requests|urllib|socket|http)", text, flags=re.M)
+    imported = set(re.findall(r"^\s*(?:import|from)\s+([\w.]+)", text, flags=re.M))
+    assert imported == {"sys"}  # nothing from tradeplat, httpx or the standard network modules
     assert not [w for w in FORBIDDEN_EVERYWHERE + FORBIDDEN_OUTSIDE_TRANSPORT if w in text.lower()]
+    assert "get_json" not in text and "Transport(" not in text
 
 
 # --- the test suite's own network guard ---

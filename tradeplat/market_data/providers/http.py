@@ -36,9 +36,15 @@ from tradeplat.market_data.providers.base import (
     MalformedResponse,
     ProviderBanned,
     ProviderError,
+    ProviderGateUnavailable,
     ProviderUnavailable,
     RateLimited,
+    RequestGate,
+    RestrictionKind,
+    RetryAfter,
+    RetryAfterKind,
     UnsupportedSymbol,
+    classify_retry_after,
 )
 
 log = logging.getLogger(__name__)
@@ -63,8 +69,13 @@ class HttpPolicy:
     backoff_cap_s: float = 8.0
     jitter: float = 0.2  # +/- fraction of the delay
     deadline_s: float = 30.0  # total time for one call, waits included
-    max_retry_after_s: float = 60.0  # a longer Retry-After is raised, not slept
-    default_ban_s: float = 120.0  # used when a 418 carries no usable Retry-After
+    default_cooldown_s: float = 60.0  # reported with a 429 that carries no Retry-After (a 429 is never retried in-call)
+    default_ban_s: float = 120.0  # used when a 418 carries no Retry-After at all
+    # Interim values (D-020 names the same numbers): a Retry-After that IS present but is not a positive whole number
+    # ("0", a date, text, several values) is an explicit restriction we cannot read, so it must not be shortened to the
+    # plain default. shortcut: in memory only and no HTTP-date parsing, replaced by provider_state (D-020, S2-S8).
+    unreadable_ban_s: float = 3600.0  # a 418 whose Retry-After is present but unreadable
+    unreadable_cooldown_s: float = 900.0  # a 429 whose Retry-After is present but unreadable
     max_body_bytes: int = 2_000_000
     weight_budget_per_min: int = 1_200
     window_s: float = 60.0
@@ -72,8 +83,9 @@ class HttpPolicy:
 
     def __post_init__(self) -> None:
         positive = (self.connect_timeout_s, self.read_timeout_s, self.backoff_base_s, self.backoff_cap_s,
-                    self.deadline_s, self.max_retry_after_s, self.default_ban_s, self.max_body_bytes,
-                    self.weight_budget_per_min, self.window_s, self.max_budget_wait_s)
+                    self.deadline_s, self.default_cooldown_s, self.default_ban_s, self.unreadable_ban_s,
+                    self.unreadable_cooldown_s, self.max_body_bytes, self.weight_budget_per_min, self.window_s,
+                    self.max_budget_wait_s)
         if min(positive) <= 0 or self.max_retries < 0 or not 0 <= self.jitter < 1:
             raise ValueError("HttpPolicy values must be positive (retries >= 0, 0 <= jitter < 1)")
 
@@ -185,11 +197,22 @@ class Transport:
         endpoints: Mapping[str, WeightFn],
         policy: HttpPolicy | None = None,
         http_transport: httpx.BaseTransport | None = None,  # tests pass httpx.MockTransport
+        gate: RequestGate | None = None,  # optional for the offline MockTransport; see the real-network rule below
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,  # noqa: S311  (backoff jitter, not security)
     ) -> None:
-        self.base_url = validate_base_url(base_url, allowed_hosts)
+        self.base_url = validate_base_url(base_url, allowed_hosts)  # a bad URL is reported first
+        if not isinstance(http_transport, httpx.MockTransport):
+            # D-020: no gate that exists today can be proven to be the real one (a test double has the same three
+            # methods), so a transport that can reach the network is refused, gate or not, until the PostgreSQL gate
+            # and its trust rule exist (S6). shortcut: a MockTransport subclass is trusted test code, not a sandbox.
+            raise ProviderGateUnavailable("real-network transports are disabled until the PostgreSQL gate exists",
+                                          request_sent=False)
+        if gate is not None and not isinstance(gate, RequestGate):
+            raise TypeError("gate must provide check, record and finish")
+        self._gate = gate
+        self._gate_broken = False  # set when the gate could not save a restriction: no more requests
         self._endpoints = dict(endpoints)
         self.policy = policy or HttpPolicy()
         self._clock, self._sleep, self._rng = clock, sleep, rng
@@ -226,17 +249,17 @@ class Transport:
         started = self._clock()
         deadline_at = started + self.policy.deadline_s
         attempt = 0
-        rate_limited, failure, delay = False, "no attempt made", 0.0
+        failure, delay = "no attempt made", 0.0
+        sent: bool | None = False  # False: nothing sent yet; None: a request may be out; True: a reply was read
         while True:
             if self._clock() >= deadline_at:  # before anything is reserved or sent
-                self._give_up(rate_limited, f"{failure}, deadline of {self.policy.deadline_s:g}s reached", delay,
-                              path, attempt)
+                self._give_up(f"{failure}, deadline of {self.policy.deadline_s:g}s reached", path, attempt, sent)
             attempt += 1
             self._refuse_while_banned(path)  # re-checked on every attempt, never only at the start
+            self._check_gate(path)  # on every attempt too: a retry is a new request
             self._budget.acquire(weight, path, max_wait_s=max(0.0, deadline_at - self._clock()))
             sent_at = self._clock()
-            rate_limited = False
-            retry_after: float | None = None
+            sent = None  # from here a request may be out, even if we never read an answer
             try:
                 status, headers, body = self._fetch(path, query, deadline_at)
             except httpx.DecodingError as exc:
@@ -244,35 +267,45 @@ class Transport:
             except httpx.TransportError as exc:
                 failure = type(exc).__name__
             else:
+                sent = True
                 used = _header_int(headers, _USED_WEIGHT_HEADER)
                 if used is not None:
                     self._budget.observe(used)
                 if status == 200:
                     return JsonResponse(self._decode(body, path), status, used, self._clock() - sent_at)
-                retry_after = _header_int(headers, "retry-after")
+                retry_after = classify_retry_after(headers.get("retry-after"))  # the same rule the policy uses
                 if status == 418:
-                    ban = float(retry_after) if retry_after is not None else self.policy.default_ban_s
-                    self._banned_until = self._clock() + ban
-                    raise ProviderBanned("HTTP 418: this IP is banned", retry_after_s=ban, endpoint=path)
+                    if retry_after.kind is RetryAfterKind.VALID:
+                        ban = float(retry_after.seconds or 0)
+                    else:
+                        ban = (self.policy.default_ban_s if retry_after.kind is RetryAfterKind.ABSENT
+                               else self.policy.unreadable_ban_s)
+                    self._banned_until = self._clock() + ban  # local protection, kept next to the gate's
+                    self._record(RestrictionKind.BAN, 418, retry_after, path)
+                    raise ProviderBanned("HTTP 418: this IP is banned", retry_after_s=ban, endpoint=path,
+                                         request_sent=True)
                 if status == 451:
-                    raise GeoRestricted("HTTP 451: the exchange refuses requests from this location", endpoint=path)
-                if status == 429:
-                    if retry_after is not None and retry_after > self.policy.max_retry_after_s:
-                        raise RateLimited(f"HTTP 429, Retry-After {retry_after}s is too long to wait",
-                                          retry_after_s=float(retry_after), endpoint=path)
-                    rate_limited = True
-                    failure = "HTTP 429"
-                elif status in RETRY_STATUSES:
+                    self._record(RestrictionKind.GEO, 451, retry_after, path)
+                    raise GeoRestricted("HTTP 451: the exchange refuses requests from this location", endpoint=path,
+                                        request_sent=True)
+                if status == 429:  # never retried in this call: the caller decides after the cooldown
+                    if retry_after.kind is RetryAfterKind.VALID:
+                        wait = float(retry_after.seconds or 0)
+                    else:
+                        wait = (self.policy.default_cooldown_s if retry_after.kind is RetryAfterKind.ABSENT
+                                else self.policy.unreadable_cooldown_s)
+                    self._record(RestrictionKind.RATE_LIMIT, 429, retry_after, path)
+                    raise RateLimited("HTTP 429: rate limited", retry_after_s=wait, endpoint=path, request_sent=True)
+                if status in RETRY_STATUSES:
                     failure = f"HTTP {status}"
                 else:
                     raise self._client_error(status, body, path)
             # A retryable failure: decide whether we may try again.
-            delay = float(retry_after) if (rate_limited and retry_after is not None) else self._backoff(attempt)
+            delay = self._backoff(attempt)
             if (self._clock() - started) + delay >= self.policy.deadline_s:  # the deadline is reported first
-                self._give_up(rate_limited, f"{failure}, deadline of {self.policy.deadline_s:g}s reached", delay,
-                              path, attempt)
+                self._give_up(f"{failure}, deadline of {self.policy.deadline_s:g}s reached", path, attempt, sent)
             if attempt > self.policy.max_retries:
-                self._give_up(rate_limited, failure, delay, path, attempt)
+                self._give_up(failure, path, attempt, sent)
             log.warning("GET %s attempt %d failed (%s); retrying in %.1fs", path, attempt, failure, delay)
             self._sleep(delay)
 
@@ -289,13 +322,45 @@ class Transport:
     def _refuse_while_banned(self, path: str) -> None:
         remaining = self._banned_until - self._clock()
         if remaining > 0:
-            raise ProviderBanned("still inside an IP ban: no request was sent", retry_after_s=remaining, endpoint=path)
+            raise ProviderBanned("still inside an IP ban: no request was sent", retry_after_s=remaining, endpoint=path,
+                                 request_sent=False)
+
+    def _check_gate(self, path: str) -> None:
+        """Ask the gate before every attempt. Any refusal or failure means no request, and is classed as not sent."""
+        if self._gate is None:
+            return
+        if self._gate_broken:
+            raise ProviderGateUnavailable("an earlier restriction could not be saved: no more requests",
+                                          request_sent=False, endpoint=path)
+        try:
+            self._gate.check(path)
+        except ProviderError as exc:
+            exc.request_sent = False  # raised before any send, whatever the gate said
+            raise
+        except Exception as exc:  # noqa: BLE001  (an unexpected gate failure must also fail closed)
+            raise ProviderGateUnavailable(f"the request gate failed ({type(exc).__name__})", request_sent=False,
+                                          endpoint=path) from exc
+
+    def _record(self, kind: RestrictionKind, http_status: int, retry_after: RetryAfter, path: str) -> None:
+        """Tell the gate about a restriction BEFORE the error is raised. If it cannot be saved, stop all requests."""
+        if self._gate is None:
+            return
+        try:
+            self._gate.record(kind, http_status, retry_after)
+        except Exception as exc:  # noqa: BLE001
+            self._gate_broken = True
+            raise ProviderGateUnavailable(f"a restriction could not be saved ({type(exc).__name__})",
+                                          request_sent=True, endpoint=path) from exc
 
     def _fetch(self, path: str, query: Mapping[str, str], deadline_at: float) -> tuple[int, httpx.Headers, bytes]:
         limit = self.policy.max_body_bytes
         left = deadline_at - self._clock()
-        if left <= 0:  # the deadline has been reached
-            raise ProviderUnavailable(f"deadline of {self.policy.deadline_s:g}s reached", endpoint=path)
+        if left <= 0:  # the deadline has been reached BEFORE this send. This is also the best-effort send-by guard
+            # (D-020): the gate's marker lives deadline_s + 30 s, so a permission whose call deadline has passed on this
+            # object's monotonic clock is never used. Not perfect fencing: a suspended process, a clock that stops
+            # while suspended, or a gate built with a different deadline_s defeats it.
+            raise ProviderUnavailable(f"deadline of {self.policy.deadline_s:g}s reached", endpoint=path,
+                                      request_sent=False)
         p = self.policy  # no single step may outlast what is left of the call's total time
         timeout = httpx.Timeout(connect=min(p.connect_timeout_s, left), read=min(p.read_timeout_s, left),
                                 write=min(p.connect_timeout_s, left), pool=min(p.connect_timeout_s, left))
@@ -339,11 +404,10 @@ class Transport:
         except (ValueError, RecursionError):
             pass
         if code == INVALID_SYMBOL_CODE:
-            return UnsupportedSymbol("the exchange does not know this symbol", endpoint=path)
-        return ProviderError(f"HTTP {status}, exchange code {code}: {redact(message)[:120]}", endpoint=path)
+            return UnsupportedSymbol("the exchange does not know this symbol", endpoint=path, request_sent=True)
+        return ProviderError(f"HTTP {status}, exchange code {code}: {redact(message)[:120]}", endpoint=path,
+                             request_sent=True)
 
     @staticmethod
-    def _give_up(rate_limited: bool, failure: str, delay: float, path: str, attempt: int) -> NoReturn:
-        if rate_limited:
-            raise RateLimited(f"rate limited after {attempt} attempt(s)", retry_after_s=delay, endpoint=path)
-        raise ProviderUnavailable(f"gave up after {attempt} attempt(s): {failure}", endpoint=path)
+    def _give_up(failure: str, path: str, attempt: int, sent: bool | None) -> NoReturn:
+        raise ProviderUnavailable(f"gave up after {attempt} attempt(s): {failure}", endpoint=path, request_sent=sent)

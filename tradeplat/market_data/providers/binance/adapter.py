@@ -27,6 +27,7 @@ from tradeplat.market_data.models import SYMBOL_PATTERN, Candle, Ticker
 from tradeplat.market_data.providers.base import (
     CandlesResult,
     MalformedResponse,
+    RequestGate,
     SymbolsResult,
     UnsupportedSymbol,
 )
@@ -50,6 +51,7 @@ def make_transport(
     *,
     policy: HttpPolicy | None = None,
     http_transport: httpx.BaseTransport | None = None,
+    gate: RequestGate | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     rng: Callable[[], float] | None = None,
@@ -57,7 +59,7 @@ def make_transport(
     """A transport locked to Binance's public endpoints on one allowlisted host (no automatic failover)."""
     extra: dict[str, Any] = {} if rng is None else {"rng": rng}
     return Transport(base_url, allowed_hosts=endpoints.ALLOWED_HOSTS, endpoints=endpoints.ENDPOINTS, policy=policy,
-                     http_transport=http_transport, clock=clock, sleep=sleep, **extra)
+                     http_transport=http_transport, gate=gate, clock=clock, sleep=sleep, **extra)
 
 
 def validate_symbols(symbols: Sequence[str]) -> list[str]:

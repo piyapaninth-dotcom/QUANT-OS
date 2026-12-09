@@ -72,12 +72,12 @@ class Server:
 
 def build(
     replies: Iterable[Any], *, policy: HttpPolicy | None = None, base_url: str = "https://data-api.binance.vision",
-    rng_value: float = 0.5, fake: FakeTime | None = None,
+    rng_value: float = 0.5, fake: FakeTime | None = None, gate: Any = None,
 ) -> tuple[Transport, Server, FakeTime]:
     fake = fake or FakeTime()
     server = Server(replies)
     transport = make_transport(base_url, policy=policy, http_transport=httpx.MockTransport(server), clock=fake.clock,
-                               sleep=fake.sleep, rng=lambda: rng_value)
+                               sleep=fake.sleep, rng=lambda: rng_value, gate=gate)
     return transport, server, fake
 
 
