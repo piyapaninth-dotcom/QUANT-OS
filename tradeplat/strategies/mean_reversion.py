@@ -31,8 +31,8 @@ from tradeplat.strategies.context import MarketContext, Observation, TimeframeIn
 from tradeplat.strategies.contract import Evidence, EvidenceCategory, NoSignal, NoSignalReason, Signal, Stance
 from tradeplat.strategies.errors import InvalidConfig, InvalidContext, InvalidSignal
 from tradeplat.strategies.explanations import Explanation, build_explanation
+from tradeplat.strategies.numeric import dec, need
 from tradeplat.strategies.scoring import DEFAULT_WEIGHTS, ScoringConfig, map_regime, score_evidence
-from tradeplat.strategies.trend import _dec, _need
 
 STRATEGY_ID = "mean_reversion"
 _REASON_ORDER = tuple(NoSignalReason)
@@ -92,14 +92,14 @@ def build_inputs(series: Series, config: MeanReversionConfig) -> TimeframeInputs
 def _levels(close: float, atr_value: float, middle: float, config: MeanReversionConfig) -> PositionParameters | None:
     with localcontext() as ctx:
         ctx.prec = 50
-        c, a, target = _dec(close), _dec(atr_value), _dec(middle)
-        half = a * _dec(config.entry_width_atr) / 2
-        stop = c - a * _dec(config.atr_stop_multiple)
+        c, a, target = dec(close), dec(atr_value), dec(middle)
+        half = a * dec(config.entry_width_atr) / 2
+        stop = c - a * dec(config.atr_stop_multiple)
         low, high = c - half, c + half
         if not (a > 0 and 0 < stop < low <= high < target):
             return None
         rr = (target - c) / (c - stop)
-        if rr < _dec(config.min_risk_reward):
+        if rr < dec(config.min_risk_reward):
             return None
         return PositionParameters(low, high, stop, (target,), rr)
 
@@ -175,8 +175,8 @@ class MeanReversion:
 
     def _evidence(self, context: MarketContext, config: MeanReversionConfig, o: _Obs) -> tuple[Evidence, ...]:
         tf, op, at = context.timeframe, context.decision_candle_open_ms, context.decision_time_ms
-        lower_band, rsi_v, atr_v, trend_v = _need(o.lower.value), _need(o.rsi.value), _need(o.atr.value), \
-            _need(o.trend.value)
+        lower_band, rsi_v, atr_v, trend_v = need(o.lower.value), need(o.rsi.value), need(o.atr.value), \
+            need(o.trend.value)
         close = context.lower.close[-1]
 
         def ev(cat: EvidenceCategory, name: str, value: float | str, ok: bool, text: str) -> Evidence:
@@ -243,7 +243,7 @@ class MeanReversion:
             return self._no(context, {NoSignalReason.UNKNOWN_CONTEXT}, evidence)
         if result.score < config.min_score:
             return self._no(context, {NoSignalReason.BELOW_THRESHOLD}, evidence)
-        levels = _levels(context.lower.close[-1], _need(o.atr.value), _need(o.middle.value), config)
+        levels = _levels(context.lower.close[-1], need(o.atr.value), need(o.middle.value), config)
         if levels is None:
             return self._no(context, {NoSignalReason.INVALID_LEVELS}, evidence)
         regime = map_regime(o.trend.value, o.regime.value if o.regime is not None else None)
@@ -278,7 +278,7 @@ class MeanReversion:
             return None
         evidence = self._evidence(context, config, o)
         result = score_evidence(config.scoring(), evidence, context.decision_time_ms)
-        levels = _levels(context.lower.close[-1], _need(o.atr.value), _need(o.middle.value), config)
+        levels = _levels(context.lower.close[-1], need(o.atr.value), need(o.middle.value), config)
         conditions = self.invalidation_conditions(levels, config) if levels is not None else (
             "the levels could not be computed for this context",)
         return build_explanation(result, evidence, context.decision_time_ms, conditions)

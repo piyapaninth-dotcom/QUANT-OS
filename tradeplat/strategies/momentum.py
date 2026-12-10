@@ -33,8 +33,9 @@ from tradeplat.strategies.context import MarketContext, Observation, TimeframeIn
 from tradeplat.strategies.contract import Evidence, EvidenceCategory, NoSignal, NoSignalReason, Signal, Stance
 from tradeplat.strategies.errors import InvalidConfig, InvalidContext, InvalidSignal
 from tradeplat.strategies.explanations import Explanation, build_explanation
+from tradeplat.strategies.numeric import need
 from tradeplat.strategies.scoring import DEFAULT_WEIGHTS, ScoringConfig, map_regime, score_evidence
-from tradeplat.strategies.trend import _need, risk_levels
+from tradeplat.strategies.trend import risk_levels
 
 STRATEGY_ID = "momentum"
 _REASON_ORDER = tuple(NoSignalReason)
@@ -181,8 +182,8 @@ class Momentum:
 
     def _evidence(self, context: MarketContext, config: MomentumConfig, o: _Obs) -> tuple[Evidence, ...]:
         tf, op, at = context.timeframe, context.decision_candle_open_ms, context.decision_time_ms
-        hist, prev = _need(o.hist), _need(o.prev_hist)
-        rsi_v, rvol, atr_v, trend_v = _need(o.rsi.value), _need(o.rvol.value), _need(o.atr.value), _need(o.trend.value)
+        hist, prev = need(o.hist), need(o.prev_hist)
+        rsi_v, rvol, atr_v, trend_v = need(o.rsi.value), need(o.rvol.value), need(o.atr.value), need(o.trend.value)
 
         def ev(cat: EvidenceCategory, name: str, value: float | str, ok: bool, text: str) -> Evidence:
             return Evidence(cat, name, value, tf, op, at, Stance.SUPPORTS if ok else Stance.CONTRADICTS, text)
@@ -252,7 +253,7 @@ class Momentum:
             return self._no(context, {NoSignalReason.UNKNOWN_CONTEXT}, evidence)
         if result.score < config.min_score:
             return self._no(context, {NoSignalReason.BELOW_THRESHOLD}, evidence)
-        levels = self._levels(context, _need(o.atr.value), config)
+        levels = self._levels(context, need(o.atr.value), config)
         if levels is None:
             return self._no(context, {NoSignalReason.INVALID_LEVELS}, evidence)
         supporting = [e for e in evidence if e.stance is Stance.SUPPORTS]
@@ -290,7 +291,7 @@ class Momentum:
             return None
         evidence = self._evidence(context, config, o)
         result = score_evidence(config.scoring(), evidence, context.decision_time_ms)
-        levels = self._levels(context, _need(o.atr.value), config)
+        levels = self._levels(context, need(o.atr.value), config)
         conditions = self.invalidation_conditions(levels, config) if levels is not None else (
             "the levels could not be computed for this context",)
         return build_explanation(result, evidence, context.decision_time_ms, conditions)

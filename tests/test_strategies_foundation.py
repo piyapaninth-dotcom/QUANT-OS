@@ -41,7 +41,7 @@ def make(**over):
         strategy_id="trend", strategy_version="1.0", config_hash=HASH, exchange="binance", symbol="BTCUSDT",
         timeframe=H1, decision_candle_open_ms=OPEN, decision_time_ms=DECISION,
         entry_zone_low=Decimal("100"), entry_zone_high=Decimal("101"), stop_loss=Decimal("95"),
-        take_profit_levels=(Decimal("110"), Decimal("120")), risk_reward=Decimal("2.5"), confidence_score=0.6,
+        take_profit_levels=(Decimal("110"), Decimal("120")), risk_reward=Decimal("1.75"), confidence_score=0.6,
         market_regime=Regime.WEAK_UPTREND, indicator_evidence=(ev(),), structure_evidence=(),
         contradicting_evidence=(ev("rsi_high", Stance.CONTRADICTS),), invalidation_conditions=("close below 95",),
         expires_at_ms=DECISION + 4 * HOUR, source_fingerprints=((H1.value, "f" * 64),),
@@ -152,7 +152,8 @@ def test_signal_id_is_the_logical_decision_and_stable():
     a, b = make(), make()
     assert a == b and a.signal_id == b.signal_id and a.content_fingerprint == b.content_fingerprint
     # evidence, levels and confidence do not change the logical id ...
-    c = make(stop_loss=Decimal("94"), confidence_score=0.9, indicator_evidence=(ev(value=9.9),))
+    c = make(stop_loss=Decimal("94"), risk_reward=Decimal("1.5"), confidence_score=0.9,
+             indicator_evidence=(ev(value=9.9),))
     assert c.signal_id == a.signal_id and c.content_fingerprint != a.content_fingerprint
     # ... but every identity field does
     for over in (dict(strategy_id="other"), dict(strategy_version="2.0"), dict(config_hash="b" * 64),
@@ -174,7 +175,7 @@ def test_identity_golden_value_is_stable():
 
 @pytest.mark.parametrize("over", [
     dict(entry_zone_high=Decimal("101.5")), dict(take_profit_levels=(Decimal("110"), Decimal("121"))),
-    dict(risk_reward=Decimal("3")), dict(confidence_score=0.61), dict(market_regime=Regime.STRONG_UPTREND),
+    dict(risk_reward=Decimal("1.8")), dict(confidence_score=0.61), dict(market_regime=Regime.STRONG_UPTREND),
     dict(invalidation_conditions=("close below 94",)), dict(expires_at_ms=DECISION + 5 * HOUR),
     dict(source_fingerprints=((H1.value, "e" * 64),)), dict(data_timestamps=(("decision_candle_open_ms", OPEN + 1),)),
     dict(structure_evidence=(ev("bos"),)), dict(contradicting_evidence=()),
@@ -192,8 +193,9 @@ def test_forged_ids_are_refused_and_revisions_keep_the_logical_id():
     with pytest.raises(InvalidSignal):
         dataclasses.replace(s, signal_id="b" * 64)
     with pytest.raises(InvalidSignal):
-        dataclasses.replace(s, stop_loss=Decimal("94"))  # content changed without recomputing the fingerprint
-    r = s.revised(stop_loss=Decimal("94"))
+        # content changed without recomputing the fingerprint
+        dataclasses.replace(s, stop_loss=Decimal("94"), risk_reward=Decimal("1.5"))
+    r = s.revised(stop_loss=Decimal("94"), risk_reward=Decimal("1.5"))
     assert r.signal_id == s.signal_id and r.content_fingerprint != s.content_fingerprint and r != s
     assert s.stop_loss == Decimal("95")  # the original is untouched
 
@@ -384,3 +386,23 @@ def test_logical_key_identifies_the_setup_not_the_candle():
         dataclasses.replace(a, logical_key="breakout:up:2")  # a forged key does not match the id
     keyed = signal_identity("trend", "1.0", HASH, "binance", "BTCUSDT", H1, OPEN, Direction.LONG, "k")
     assert keyed == signal_identity("trend", "1.0", HASH, "binance", "BTCUSDT", H1, OPEN + 1, Direction.LONG, "k")
+
+
+# ---------- risk/reward must be reachable from the entry zone: (T-H)/(H-S) <= R <= (T-L)/(L-S) ----------
+# make(): zone 100..101, stop 95, first target 110, so the bounds are 9/6 = 1.5 and 10/5 = 2.
+
+@pytest.mark.parametrize("rr", ["99", "0.0001", "1.4999999999999999", "2.0000000000000001"])
+def test_a_false_risk_reward_is_refused(rr):
+    with pytest.raises(InvalidSignal):
+        make(risk_reward=Decimal(rr))
+
+
+@pytest.mark.parametrize("rr", ["1.5", "1.75", "2", "2.00"])
+def test_risk_reward_bounds_are_inclusive_and_exact(rr):
+    assert make(risk_reward=Decimal(rr)).risk_reward == Decimal(rr)
+
+
+def test_an_unusable_risk_reward_is_refused_not_rounded():
+    for rr in ("NaN", "Infinity", "1E+999999"):
+        with pytest.raises(InvalidSignal):
+            make(risk_reward=Decimal(rr))

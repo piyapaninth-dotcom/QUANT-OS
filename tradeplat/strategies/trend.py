@@ -20,7 +20,7 @@ The signal expires `expiry_bars` lower-timeframe candles after the decision time
 `max_context_age_bars` candles after the decision time is STALE. No clock, database, network or portfolio access.
 """
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import localcontext
 
 from tradeplat.analytics.indicators.atr import atr
 from tradeplat.analytics.indicators.moving_average import ema
@@ -36,6 +36,7 @@ from tradeplat.strategies.context import MarketContext, Observation, TimeframeIn
 from tradeplat.strategies.contract import Evidence, EvidenceCategory, NoSignal, NoSignalReason, Signal, Stance
 from tradeplat.strategies.errors import InvalidConfig, InvalidContext, InvalidSignal
 from tradeplat.strategies.explanations import Explanation, build_explanation
+from tradeplat.strategies.numeric import dec, need
 from tradeplat.strategies.scoring import DEFAULT_WEIGHTS, ScoringConfig, map_regime, score_evidence
 
 STRATEGY_ID = "trend_following"
@@ -100,26 +101,16 @@ def build_inputs(series: Series, config: TrendFollowingConfig) -> TimeframeInput
         regime=volatility_regime(series, config.atr_period))
 
 
-def _need[T](value: T | None) -> T:
-    if value is None:
-        raise InvalidContext("an observation that should have a value has none")
-    return value
-
-
-def _dec(x: float) -> Decimal:
-    return Decimal(repr(x))
-
-
 def risk_levels(close: float, atr_value: float, entry_width_atr: float, atr_stop_multiple: float,
                 reward_risk: float) -> PositionParameters | None:
     """The fixed-R:R Decimal levels shared by the ATR-stop strategies; None when they are not valid."""
     with localcontext() as ctx:
         ctx.prec = 50
-        c, a = _dec(close), _dec(atr_value)
-        half = a * _dec(entry_width_atr) / 2
-        stop = c - a * _dec(atr_stop_multiple)
-        target = c + _dec(reward_risk) * (c - stop)
-        low, high, rr = c - half, c + half, _dec(reward_risk)
+        c, a = dec(close), dec(atr_value)
+        half = a * dec(entry_width_atr) / 2
+        stop = c - a * dec(atr_stop_multiple)
+        target = c + dec(reward_risk) * (c - stop)
+        low, high, rr = c - half, c + half, dec(reward_risk)
         if not (a > 0 and 0 < stop < low <= high < target) or target - c != rr * (c - stop):
             return None
         return PositionParameters(low, high, stop, (target,), rr)
@@ -200,8 +191,8 @@ class TrendFollowing:
 
     def _evidence(self, context: MarketContext, config: TrendFollowingConfig, o: _Obs) -> tuple[Evidence, ...]:
         tf, op, at = context.timeframe, context.decision_candle_open_ms, context.decision_time_ms
-        ema_f, ema_s, rsi_v = _need(o.ema_fast.value), _need(o.ema_slow.value), _need(o.rsi.value)
-        atr_v, trend_v = _need(o.atr.value), _need(o.trend.value)
+        ema_f, ema_s, rsi_v = need(o.ema_fast.value), need(o.ema_slow.value), need(o.rsi.value)
+        atr_v, trend_v = need(o.atr.value), need(o.trend.value)
 
         def ev(cat: EvidenceCategory, name: str, value: float | str, ok: bool, text: str) -> Evidence:
             return Evidence(cat, name, value, tf, op, at, Stance.SUPPORTS if ok else Stance.CONTRADICTS, text)
@@ -268,7 +259,7 @@ class TrendFollowing:
             return self._no(context, {NoSignalReason.UNKNOWN_CONTEXT}, evidence)
         if result.score < config.min_score:
             return self._no(context, {NoSignalReason.BELOW_THRESHOLD}, evidence)
-        levels = _levels(context.lower.close[-1], _need(o.atr.value), config)
+        levels = _levels(context.lower.close[-1], need(o.atr.value), config)
         if levels is None:
             return self._no(context, {NoSignalReason.INVALID_LEVELS}, evidence)
         regime = map_regime(o.trend.value, o.regime.value if o.regime is not None else None)

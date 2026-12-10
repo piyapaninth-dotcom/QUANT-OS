@@ -12,7 +12,7 @@ Build signals with `Signal.create`, which computes both; the constructor re-veri
 import math
 import re
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from enum import StrEnum
 from typing import Any
 
@@ -72,6 +72,26 @@ def _price(value: object, name: str) -> Decimal:
     if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
         raise InvalidSignal(f"{name} must be a finite positive Decimal")
     return value
+
+
+def _check_risk_reward(stop: Decimal, low: Decimal, high: Decimal, target: Decimal, declared: Decimal) -> None:
+    """The declared risk/reward must be reachable from SOME entry inside the zone:
+    (T - H) / (H - S) <= R <= (T - L) / (L - S), both bounds inclusive.
+
+    This is ZONE CONSISTENCY, not the risk/reward of an actual fill: where an order fills belongs to the paper
+    execution layer. The reference entry (the last closed price) always lies inside the zone, so a strategy that
+    declares its reference ratio passes. The caller has already established S < L <= H < T, so both denominators
+    are positive and the comparison is done by multiplying them out: exact Decimal arithmetic, no division, no
+    rounding, no float. A value that cannot be compared exactly is refused, never rounded or clamped."""
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 200
+            ctx.traps[Inexact] = True
+            consistent = (target - high) <= declared * (high - stop) and declared * (low - stop) <= (target - low)
+    except ArithmeticError as exc:  # Inexact, Overflow, InvalidOperation: the numbers are not usable
+        raise InvalidSignal("risk_reward cannot be checked exactly against the price levels") from exc
+    if not consistent:
+        raise InvalidSignal("risk_reward does not match the entry zone, stop and first target")
 
 
 @dataclass(frozen=True)
@@ -206,7 +226,7 @@ class Signal:
         targets = [_price(t, "take_profit level") for t in self.take_profit_levels]
         if not (stop < low <= high < targets[0]) or any(a >= b for a, b in zip(targets, targets[1:], strict=False)):
             raise InvalidSignal("a long needs stop < entry zone <= first target, with strictly rising targets")
-        _price(self.risk_reward, "risk_reward")
+        _check_risk_reward(stop, low, high, targets[0], _price(self.risk_reward, "risk_reward"))
         if isinstance(self.confidence_score, bool) or not isinstance(self.confidence_score, float | int) \
                 or not math.isfinite(self.confidence_score) or not 0.0 <= self.confidence_score <= 1.0:
             raise InvalidSignal("confidence_score must be a finite number in [0, 1]")

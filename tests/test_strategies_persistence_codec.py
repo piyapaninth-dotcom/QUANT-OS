@@ -49,7 +49,7 @@ def hand(**over) -> Signal:
         strategy_id="hand", strategy_version="1", config_hash=HEX, exchange="binance", symbol="BTCUSDT", timeframe=H1,
         decision_candle_open_ms=OPEN, decision_time_ms=OPEN + H + 2000, entry_zone_low=Decimal("99.9999999999999999"),
         entry_zone_high=Decimal("100.5"), stop_loss=Decimal("95.123456789012345678"),
-        take_profit_levels=(Decimal("110"), Decimal("120.000000000000000001")), risk_reward=Decimal("2.5"),
+        take_profit_levels=(Decimal("110"), Decimal("120.000000000000000001")), risk_reward=Decimal("1.9"),
         confidence_score=0.1 + 0.2, market_regime=Regime.SIDEWAYS, indicator_evidence=(ev, flag, whole),
         structure_evidence=(), contradicting_evidence=(text,), invalidation_conditions=("close below the stop",),
         expires_at_ms=OPEN + 5 * H, source_fingerprints=(("1h", HEX),), data_timestamps=(("a", 1), ("b", 2)))
@@ -103,7 +103,7 @@ def test_golden_payload_hash_and_ids_are_stable():
     assert GOOD.startswith('{"schema":"signal-payload-v1","signal":{"confidence_score":{"f":"0.30000000000000004"},'
                            '"config_hash":"' + HEX + '"')
     assert payload_sha256(GOOD) == payload_sha256(signal_to_canonical(hand()))
-    assert payload_sha256(GOOD) == "10d2a1feea163fa6316ff609418e891d77909dd4998daa2408c4e81db4946d16"
+    assert payload_sha256(GOOD) == "c8dd07196a6ddf6b802d9420df0bd127072d5858833c3795c3b884094897f121"
 
 
 def test_encoder_refuses_a_non_signal_or_a_tampered_signal():
@@ -417,3 +417,9 @@ def test_scalar_readers_are_strict_on_their_own():
             codec._float(bad, "x")
     assert codec._float({"f": "1e-05"}, "x") == 0.00001
     assert codec._float({"f": "0.1"}, "x") == 0.1
+
+
+def test_decoder_refuses_a_payload_whose_risk_reward_contradicts_its_levels():
+    for rr in ("99", "0.0001"):
+        with pytest.raises(PayloadError):
+            signal_from_canonical(reload(GOOD, lambda d, rr=rr: d["signal"].__setitem__("risk_reward", {"d": rr})))

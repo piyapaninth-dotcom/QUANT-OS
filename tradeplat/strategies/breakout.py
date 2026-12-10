@@ -49,8 +49,9 @@ from tradeplat.strategies.context import EventStream, MarketContext, Observation
 from tradeplat.strategies.contract import Evidence, EvidenceCategory, NoSignal, NoSignalReason, Signal, Stance
 from tradeplat.strategies.errors import InvalidConfig, InvalidContext, InvalidSignal
 from tradeplat.strategies.explanations import Explanation, build_explanation
+from tradeplat.strategies.numeric import need
 from tradeplat.strategies.scoring import DEFAULT_WEIGHTS, ScoringConfig, map_regime, score_evidence
-from tradeplat.strategies.trend import _need, risk_levels
+from tradeplat.strategies.trend import risk_levels
 
 STRATEGY_ID = "breakout"
 STREAM = "breakout_events"
@@ -201,7 +202,7 @@ class Breakout:
     def _evidence(self, context: MarketContext, config: BreakoutConfig, o: _Obs,
                   breakout: BreakoutEvent) -> tuple[Evidence, ...]:
         tf, op, at = context.timeframe, context.decision_candle_open_ms, context.decision_time_ms
-        rvol, atr_v, trend_v = _need(o.rvol.value), _need(o.atr.value), _need(o.trend.value)
+        rvol, atr_v, trend_v = need(o.rvol.value), need(o.atr.value), need(o.trend.value)
         up = breakout.direction is Direction.UP
 
         def ev(cat: EvidenceCategory, name: str, value: float | str, stance: Stance, text: str) -> Evidence:
@@ -316,7 +317,7 @@ class Breakout:
             return self._no(context, {NoSignalReason.UNKNOWN_CONTEXT}, evidence)
         if result.score < config.min_score:
             return self._no(context, {NoSignalReason.BELOW_THRESHOLD}, evidence)
-        levels = self._levels(context, _need(o.atr.value), config)
+        levels = self._levels(context, need(o.atr.value), config)
         if levels is None:
             return self._no(context, {NoSignalReason.INVALID_LEVELS}, evidence)
         key = self._logical_key(o, breakout)
@@ -361,7 +362,7 @@ class Breakout:
             return None
         evidence = self._evidence(context, config, o, breakout)
         result = score_evidence(config.scoring(), evidence, context.decision_time_ms)
-        levels = self._levels(context, _need(o.atr.value), config)
+        levels = self._levels(context, need(o.atr.value), config)
         conditions = self.invalidation_conditions(levels, breakout, config) if levels is not None else (
             "the levels could not be computed for this context",)
         return build_explanation(result, evidence, context.decision_time_ms, conditions)
