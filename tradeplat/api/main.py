@@ -7,12 +7,14 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
 from tradeplat.db import audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
+from tradeplat.market_data.health import TrustedTimeProvider, market_data_health, no_trusted_time, unchecked
 
 log = logging.getLogger("api")
 
@@ -29,7 +31,8 @@ def _token_matches(secret: str, authorization: str) -> bool:
     return bool(secret) and scheme.lower() == "bearer" and hmac.compare_digest(given.strip().encode(), secret.encode())
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvider = no_trusted_time) -> FastAPI:
+    """`trusted_time` is the ONLY source of exchange time for /health freshness; the default supplies none (UNKNOWN)."""
     settings = settings or Settings()
 
     @asynccontextmanager
@@ -60,6 +63,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def health(request: Request, s: Session = Depends(session)) -> dict[str, Any]:
         ok = db_ok(s)
         st = get_state(s) if ok else None
+        engine = s.get_bind()
+        market_data = (market_data_health(engine, trusted_time) if ok and isinstance(engine, Engine)
+                       else unchecked("DATABASE_UNAVAILABLE"))
         return {
             "status": "ok" if ok else "degraded",
             "db": ok,
@@ -68,6 +74,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "kill_switch": st.kill_switch if st else None,
             "risk_config_sha256": request.app.state.risk.sha256,
             "time": utcnow().isoformat(),
+            "market_data": market_data,  # additive and read-only: it never changes "status" or the HTTP code
         }
 
     @app.get("/risk/config")
