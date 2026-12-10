@@ -270,3 +270,115 @@ def test_corrected_higher_candle_changes_fingerprint_and_only_later_values():
         if x.available_at_ms < cut:
             assert x == y  # nothing known before the corrected candle closed is affected
     assert any(x.value != y.value for x, y in zip(a.rows, b.rows, strict=True))
+
+
+# ---------- M4.2: trend, regime and event alignment ----------
+
+import dataclasses  # noqa: E402
+
+from tradeplat.analytics.mtf import align_regime, align_trend, event_time, events_known_at  # noqa: E402
+from tradeplat.analytics.structure import Trend, find_pivots, structure_events, trend, zone_events  # noqa: E402
+from tradeplat.analytics.volatility import Regime, volatility_regime  # noqa: E402
+
+
+def rand_closes(seed: int, n: int) -> list[float]:
+    r = random.Random(seed)  # noqa: S311
+    v, out = 100.0, []
+    for _ in range(n):
+        v = max(10.0, v + r.uniform(-4, 4))
+        out.append(round(v, 3))
+    return out
+
+
+@pytest.mark.parametrize("pair", [(M5, H1, HOUR0), (H1, D1, DAY0), (D1, W1, WEEK0)])
+def test_trend_and_regime_follow_the_same_reference_as_indicators(pair):
+    low_tf, high_tf, start = pair
+    per = high_tf.duration_ms // low_tf.duration_ms
+    lower = make(low_tf, start, rand_closes(1, per * 9))
+    higher = make(high_tf, start, rand_closes(2, 9))
+    tr, rg = trend(higher, 1, 1), volatility_regime(higher, 2, 3)
+    for aligned, states, undefined in ((align_trend(lower, higher, tr), tr.trends, Trend.UNDEFINED),
+                                       (align_regime(lower, higher, rg), rg.regimes, Regime.UNDEFINED)):
+        want = reference(lower, higher, tuple(0.0 if s != undefined else None for s in states))
+        assert len(aligned) == len(lower)
+        for row, (slot, reason, _) in zip(aligned.rows, want, strict=True):
+            assert row.htf_open_ms == slot and row.reason is reason
+            if reason is AlignReason.OK:
+                assert row.value == states[higher.open_time_ms.index(slot)]
+                assert row.htf_available_at_ms is not None and row.htf_available_at_ms <= row.available_at_ms
+            else:
+                assert row.value is None
+    assert any(r.reason is AlignReason.WARMUP for r in align_trend(lower, higher, tr).rows)  # UNDEFINED is WARMUP
+
+
+def test_state_alignment_never_substitutes_an_older_state_and_validates_inputs():
+    lower = make(M5, HOUR0, rand_closes(3, 12 * 6))
+    late = make(H1, HOUR0 + 7 * H1.duration_ms, rand_closes(4, 5))
+    rows = align_trend(lower, late, trend(late, 1, 1)).rows
+    assert all(r.reason is AlignReason.MISSING_HTF and r.value is None and r.htf_open_ms is None for r in rows)
+    higher = make(H1, HOUR0, rand_closes(5, 8))
+    other = make(H1, HOUR0, rand_closes(6, 8))
+    with pytest.raises(InvalidSeries, match="not computed"):
+        align_trend(lower, higher, trend(other, 1, 1))
+    with pytest.raises(InvalidSeries, match="not computed"):
+        align_regime(lower, higher, volatility_regime(other, 2, 3))
+    with pytest.raises(InvalidSeries, match="exchange and symbol"):
+        align_trend(make(M5, HOUR0, rand_closes(3, 20), symbol="ETHUSDT"), higher, trend(higher, 1, 1))
+    with pytest.raises(InvalidSeries, match="settle"):
+        align_trend(make(M5, HOUR0, rand_closes(3, 20), settle=0), higher, trend(higher, 1, 1))
+    with pytest.raises(InvalidParameter):
+        align_regime(higher, lower, volatility_regime(lower, 2, 3))
+    with pytest.raises(AttributeError):
+        align_trend(lower, higher, trend(higher, 1, 1)).rows[0].value = None  # type: ignore[misc]
+
+
+def test_state_alignment_future_poisoning_and_prefix_invariance():
+    lower = make(M5, HOUR0, rand_closes(7, 12 * 7))
+    hc = rand_closes(8, 10)
+    full = make(H1, HOUR0, hc)
+    base = align_trend(lower, full, trend(full, 1, 1)).rows
+    poisoned = make(H1, HOUR0, hc[:6] + [1e9 if i % 2 else 0.5 for i in range(4)])
+    got = align_trend(lower, poisoned, trend(poisoned, 1, 1)).rows
+    cutoff = HOUR0 + 6 * 3_600_000
+    last_visible = max(i for i, r in enumerate(base) if r.htf_open_ms is not None and r.htf_open_ms < cutoff)
+    assert base[:last_visible + 1] == got[:last_visible + 1]
+    for k in (20, 40, 60, 84):
+        part = align_regime(make(M5, HOUR0, rand_closes(7, 12 * 7)[:k]), full, volatility_regime(full, 2, 3)).rows
+        whole = align_regime(lower, full, volatility_regime(full, 2, 3)).rows
+        assert part == whole[:k]
+
+
+def test_events_known_at_boundaries_order_and_validation():
+    s = make(H1, HOUR0, rand_closes(9, 80))
+    pivots = find_pivots(s, 1, 1)
+    assert len(pivots) > 10
+    times = [event_time(p) for p in pivots]
+    assert times == sorted(times)
+    mid = times[len(times) // 2]
+    got = events_known_at(pivots, mid)
+    assert got == tuple(p for p in pivots if p.confirmed_at_ms <= mid) and any(p.confirmed_at_ms == mid for p in got)
+    assert events_known_at(pivots, mid - 1) == tuple(p for p in pivots if p.confirmed_at_ms < mid)  # equality only
+    assert events_known_at(pivots, times[0] - 1) == () and events_known_at(pivots, FAR) == pivots
+    assert events_known_at((), 5) == ()
+    for events in (tuple(reversed(pivots)), pivots + pivots[:1]):
+        with pytest.raises(InvalidSeries):
+            events_known_at(events, FAR)
+    for bad in (-1, True, 1.5, None):
+        with pytest.raises(InvalidParameter):
+            events_known_at(pivots, bad)  # type: ignore[arg-type]
+    with pytest.raises(InvalidSeries, match="no availability"):
+        events_known_at((object(),), 1)
+
+
+def test_every_event_type_exposes_its_own_availability_time_and_is_never_early():
+    s = make(H1, HOUR0, rand_closes(10, 150))
+    streams = {"zones": zone_events(s, 1, 1, 3), "structure": structure_events(s, 1, 1), "pivots": find_pivots(s, 1, 1)}
+    for name, events in streams.items():
+        assert len(events) > 0, name
+        for e in events:
+            assert event_time(e) == getattr(e, "available_at_ms", getattr(e, "confirmed_at_ms", None))
+    for k in (30, 70, 110, 150):
+        cut = events_known_at(streams["pivots"], s.available_at_ms[k - 1])
+        assert all(p.confirmed_index <= k - 1 for p in cut)  # nothing is exposed before its confirming bar
+    frozen = dataclasses.is_dataclass(streams["pivots"][0]) and streams["pivots"][0].__dataclass_params__.frozen
+    assert frozen
