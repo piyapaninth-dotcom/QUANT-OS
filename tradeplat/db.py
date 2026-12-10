@@ -13,13 +13,18 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     Engine,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
     Integer,
     MetaData,
     SmallInteger,
     String,
+    Text,
     UniqueConstraint,
     create_engine,
     false,
+    func,
     select,
     text,
 )
@@ -248,6 +253,210 @@ class ProviderStateAuditRow(Base):
         CheckConstraint("length(trim(operator)) > 0", name="operator_set"),
         CheckConstraint("length(trim(reason)) > 0", name="reason_set"),
         CheckConstraint("previous_manual_block AND NOT new_manual_block", name="clears_a_block"),
+    )
+
+
+# ---------- signal persistence (M4.9c, migration 0006) ----------
+# Research signals only: nothing here can place an order or touch a balance. The migration holds the same CHECK
+# expressions (a test compares them) plus the append-only triggers, which cannot be expressed in the models.
+SIGNAL_EVENT_KINDS = ("accepted", "revised", "invalidated", "expired", "suppressed_duplicate", "suppressed_cooldown")
+SIGNAL_TIMEFRAMES = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+
+
+def _sql_list(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{v}'" for v in values)
+
+
+def _hash64(column: str) -> str:
+    """Length and lower case only: a hex-only check has no portable spelling, so hex shape is verified by the codec."""
+    return f"length({column}) = 64 AND {column} = lower({column})"
+
+
+# Every CHECK below tests IS NOT NULL / IS NULL explicitly: a comparison with NULL is NULL, and a CHECK that
+# evaluates to NULL PASSES, so "kind = 'x' AND col = 0" alone would accept a missing col.
+_TERMINAL = "('invalidated', 'expired')"
+_KINDS = _sql_list(SIGNAL_EVENT_KINDS)
+
+
+class LifecyclePolicyRow(Base):
+    """An immutable lifecycle policy snapshot. Replay never re-reads it: recorded events already hold the decisions."""
+    __tablename__ = "lifecycle_policies"
+    policy_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    version: Mapped[int] = mapped_column(Integer)
+    cooldown_bars: Mapped[int] = mapped_column(Integer)
+    max_active: Mapped[int] = mapped_column(Integer)
+    canonical_text: Mapped[str] = mapped_column(String(500))
+    policy_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())  # audit only
+    __table_args__ = (
+        UniqueConstraint("version"),
+        UniqueConstraint("policy_hash"),
+        CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint("cooldown_bars >= 0", name="cooldown_nonneg"),
+        CheckConstraint("max_active >= 1", name="max_active_positive"),
+        CheckConstraint("length(canonical_text) > 0", name="text_set"),
+        CheckConstraint(_hash64("policy_hash"), name="hash_shape"),
+    )
+
+
+class SignalStreamRow(Base):
+    """One row per strategy/exchange/symbol/timeframe group: the lock target and sequence counter of that group's
+    lifecycle log. The only mutable signal table; a trigger limits what may change (see migration 0006)."""
+    __tablename__ = "signal_streams"
+    stream_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    strategy_id: Mapped[str] = mapped_column(String(64))
+    exchange: Mapped[str] = mapped_column(String(32))
+    symbol: Mapped[str] = mapped_column(String(32))
+    timeframe: Mapped[str] = mapped_column(String(8))
+    next_sequence: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    policy_id: Mapped[int] = mapped_column(ForeignKey("lifecycle_policies.policy_id"))
+    policy_change_count: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        UniqueConstraint("strategy_id", "exchange", "symbol", "timeframe", name="uq_signal_streams_group"),
+        CheckConstraint("length(trim(strategy_id)) > 0", name="strategy_set"),
+        CheckConstraint("length(trim(exchange)) > 0", name="exchange_set"),
+        CheckConstraint("length(trim(symbol)) > 0", name="symbol_set"),
+        CheckConstraint(f"timeframe IN ({_sql_list(SIGNAL_TIMEFRAMES)})", name="timeframe_known"),
+        CheckConstraint("next_sequence >= 0", name="sequence_nonneg"),
+        CheckConstraint("policy_change_count >= 0", name="policy_changes_nonneg"),
+    )
+
+
+class SignalRow(Base):
+    """The immutable logical identity of one accepted signal (its content lives in signal_revisions)."""
+    __tablename__ = "signals"
+    signal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    stream_id: Mapped[int] = mapped_column(ForeignKey("signal_streams.stream_id"))
+    strategy_version: Mapped[str] = mapped_column(String(32))
+    config_hash: Mapped[str] = mapped_column(String(64))
+    logical_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    direction: Mapped[str] = mapped_column(String(8))
+    decision_time_ms: Mapped[int] = mapped_column(BigInteger)  # of revision 0
+    accepted_sequence: Mapped[int] = mapped_column(BigInteger)
+    accepted_at_ms: Mapped[int] = mapped_column(BigInteger)
+    original_expires_at_ms: Mapped[int] = mapped_column(BigInteger)
+    policy_id: Mapped[int] = mapped_column(ForeignKey("lifecycle_policies.policy_id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        UniqueConstraint("stream_id", "accepted_sequence", name="uq_signals_acceptance"),
+        Index("ix_signals_stream_accepted", "stream_id", "accepted_at_ms"),
+        CheckConstraint(_hash64("signal_id"), name="id_shape"),
+        CheckConstraint(_hash64("config_hash"), name="config_shape"),
+        CheckConstraint("length(trim(strategy_version)) > 0", name="version_set"),
+        CheckConstraint("logical_key IS NULL OR length(trim(logical_key)) > 0", name="logical_key_set"),
+        CheckConstraint("direction = 'LONG'", name="direction_long"),
+        CheckConstraint("accepted_sequence >= 0", name="sequence_nonneg"),
+        CheckConstraint("decision_time_ms >= 0 AND accepted_at_ms >= decision_time_ms "
+                        "AND original_expires_at_ms > accepted_at_ms", name="times_ordered"),
+    )
+
+
+class SignalRevisionRow(Base):
+    """One immutable version of a signal: its complete canonical payload. Revision 0 is the accepted content."""
+    __tablename__ = "signal_revisions"
+    signal_id: Mapped[str] = mapped_column(ForeignKey("signals.signal_id"), primary_key=True)
+    revision_no: Mapped[int] = mapped_column(Integer, primary_key=True)
+    content_fingerprint: Mapped[str] = mapped_column(String(64))
+    payload_schema: Mapped[str] = mapped_column(String(32))
+    payload_text: Mapped[str] = mapped_column(Text)  # the exact canonical text, never JSONB (which reorders)
+    payload_sha256: Mapped[str] = mapped_column(String(64))
+    decision_time_ms: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        CheckConstraint("revision_no >= 0", name="revision_nonneg"),
+        CheckConstraint(_hash64("content_fingerprint"), name="fingerprint_shape"),
+        CheckConstraint(_hash64("payload_sha256"), name="sha_shape"),
+        CheckConstraint("payload_schema = 'signal-payload-v1'", name="schema_known"),
+        CheckConstraint("length(payload_text) > 0 AND length(payload_text) <= 1048576", name="payload_size"),
+        CheckConstraint("decision_time_ms >= 0", name="decision_nonneg"),
+    )
+
+
+class SignalLifecycleEventRow(Base):
+    """One immutable lifecycle event. `known_signal_id` is the FK to an existing signal; it is NULL only for a
+    SUPPRESSED_COOLDOWN of a signal that was never accepted (no signals row exists for it), and `signal_id` is then
+    the id that was suppressed. Event times are explicit and trusted; `recorded_at` is the database clock, audit only.
+    """
+    __tablename__ = "signal_lifecycle_events"
+    stream_id: Mapped[int] = mapped_column(ForeignKey("signal_streams.stream_id"), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    operation_key: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(24))
+    signal_id: Mapped[str] = mapped_column(String(64))
+    known_signal_id: Mapped[str | None] = mapped_column(ForeignKey("signals.signal_id"), nullable=True)
+    revision_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    event_time_ms: Mapped[int] = mapped_column(BigInteger)
+    content_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # the ORIGINAL expiry
+    evidence_available_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    detail: Mapped[str] = mapped_column(String(500), server_default="")
+    policy_id: Mapped[int | None] = mapped_column(ForeignKey("lifecycle_policies.policy_id"), nullable=True)
+    terminal: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)  # 1 on INVALIDATED / EXPIRED, else NULL
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        ForeignKeyConstraint(["signal_id", "revision_no"],
+                             ["signal_revisions.signal_id", "signal_revisions.revision_no"]),
+        UniqueConstraint("operation_key"),
+        UniqueConstraint("signal_id", "revision_no", name="uq_signal_lifecycle_events_signal_revision"),
+        UniqueConstraint("signal_id", "terminal", name="uq_signal_lifecycle_events_signal_terminal"),
+        Index("ix_signal_lifecycle_events_stream_time", "stream_id", "event_time_ms"),
+        Index("ix_signal_lifecycle_events_signal", "signal_id", "sequence"),
+        CheckConstraint("sequence >= 0", name="sequence_nonneg"),
+        CheckConstraint("event_time_ms >= 0", name="time_nonneg"),
+        CheckConstraint(_hash64("operation_key"), name="operation_key_shape"),
+        CheckConstraint(f"kind IN ({_KINDS})", name="kind_known"),
+        CheckConstraint(_hash64("signal_id"), name="signal_id_shape"),
+        CheckConstraint(
+            "(kind = 'accepted' AND revision_no IS NOT NULL AND revision_no = 0) OR "
+            "(kind = 'revised' AND revision_no IS NOT NULL AND revision_no >= 1) OR "
+            "(kind NOT IN ('accepted', 'revised') AND revision_no IS NULL)", name="revision_matches_kind"),
+        CheckConstraint(
+            "(kind = 'suppressed_cooldown' AND known_signal_id IS NULL) OR "
+            "(kind <> 'suppressed_cooldown' AND known_signal_id IS NOT NULL AND known_signal_id = signal_id)",
+            name="known_signal_matches_kind"),
+        CheckConstraint(
+            f"(kind IN {_TERMINAL} AND terminal IS NOT NULL AND terminal = 1) OR "
+            f"(kind NOT IN {_TERMINAL} AND terminal IS NULL)", name="terminal_matches_kind"),
+        CheckConstraint(
+            "(kind = 'invalidated' AND evidence_available_at_ms IS NOT NULL AND evidence_available_at_ms >= 0 "
+            "AND evidence_available_at_ms <= event_time_ms) OR "
+            "(kind <> 'invalidated' AND evidence_available_at_ms IS NULL)", name="evidence_matches_kind"),
+        CheckConstraint(
+            "(kind IN ('accepted', 'revised') AND content_fingerprint IS NOT NULL "
+            "AND length(content_fingerprint) = 64) OR (kind NOT IN ('accepted', 'revised') AND "
+            "(content_fingerprint IS NULL OR length(content_fingerprint) = 64))", name="fingerprint_shape"),
+        CheckConstraint(
+            "(kind IN ('accepted', 'revised') AND expires_at_ms IS NOT NULL AND expires_at_ms > event_time_ms) OR "
+            "(kind NOT IN ('accepted', 'revised') AND (expires_at_ms IS NULL OR expires_at_ms > 0))",
+            name="expiry_matches_kind"),
+        CheckConstraint(
+            "(kind IN ('accepted', 'suppressed_cooldown') AND policy_id IS NOT NULL) OR "
+            "(kind NOT IN ('accepted', 'suppressed_cooldown') AND policy_id IS NULL)", name="policy_matches_kind"),
+        CheckConstraint("length(detail) <= 500", name="detail_length"),
+    )
+
+
+class SignalPolicyChangeRow(Base):
+    """Durable record of one stream policy change. `change_id` is caller-supplied and unique, so a retry of the same
+    change is recognised. The migration's triggers tie the stream update to exactly one of these rows."""
+    __tablename__ = "signal_policy_changes"
+    change_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    stream_id: Mapped[int] = mapped_column(ForeignKey("signal_streams.stream_id"))
+    change_no: Mapped[int] = mapped_column(BigInteger)
+    previous_policy_id: Mapped[int] = mapped_column(ForeignKey("lifecycle_policies.policy_id"))
+    new_policy_id: Mapped[int] = mapped_column(ForeignKey("lifecycle_policies.policy_id"))
+    actor: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(String(500))
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())  # DB clock
+    __table_args__ = (
+        UniqueConstraint("stream_id", "change_no", name="uq_signal_policy_changes_number"),
+        CheckConstraint("length(trim(change_id)) > 0", name="change_id_set"),
+        CheckConstraint("change_no >= 1", name="change_no_positive"),
+        CheckConstraint("previous_policy_id <> new_policy_id", name="policies_differ"),
+        CheckConstraint("length(trim(actor)) > 0", name="actor_set"),
+        CheckConstraint("length(trim(reason)) > 0", name="reason_set"),
     )
 
 

@@ -122,7 +122,8 @@ def test_validation_runs_before_any_downgrade(fixture, monkeypatch):
     import inspect
     src = inspect.getsource(getattr(conftest, fixture).__wrapped__ if hasattr(getattr(conftest, fixture), "__wrapped__")
                             else getattr(conftest, fixture))
-    assert src.index("test_postgres_url()") < src.index("command.downgrade")
+    assert src.index("test_postgres_url()") < src.index("wipe(url)")  # wipe() is the only downgrade the fixtures use
+    assert "command.downgrade" not in src and "command.downgrade" in inspect.getsource(conftest.wipe)
     assert "os.environ.get" not in src  # no second, unchecked read of the variable
 
 

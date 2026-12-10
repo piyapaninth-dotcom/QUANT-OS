@@ -215,7 +215,7 @@ def test_the_revision_history_is_intact_and_0004_follows_0003():  # 0005 (S7) is
 
     scripts = ScriptDirectory.from_config(alembic_config())
     chain = [r.revision for r in scripts.walk_revisions()]
-    assert chain == ["0005", "0004", "0003", "0002", "0001"]
+    assert chain == ["0006", "0005", "0004", "0003", "0002", "0001"]
     assert scripts.get_revision("0004").down_revision == "0003"
 
 

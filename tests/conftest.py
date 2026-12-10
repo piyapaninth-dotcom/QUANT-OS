@@ -1,3 +1,4 @@
+import argparse
 import os
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
@@ -21,6 +22,14 @@ def migrate(url: str) -> str:
     return url
 
 
+def wipe(url: str) -> None:
+    """Downgrade a validated THROWAWAY database to empty. Migration 0006 refuses to erase signal history unless told
+    to; the confirmation is given here only, after `test_postgres_url`/`validate_test_postgres_url` accepted the URL."""
+    cfg = alembic_config(url)
+    cfg.cmd_opts = argparse.Namespace(x=["confirm_erase_signal_history=yes"])
+    command.downgrade(cfg, "base")
+
+
 def test_postgres_url() -> str:
     """The validated disposable PostgreSQL URL; skips locally when unset, FAILS when unset in CI or when unsafe.
     Runs before any downgrade (which drops every table), so a wrong target is refused, never wiped."""
@@ -42,9 +51,9 @@ def empty_db(request, tmp_path):
         yield f"sqlite:///{tmp_path / 'm.db'}"
         return
     url = test_postgres_url()
-    command.downgrade(alembic_config(url), "base")  # start empty; the CI database is throwaway
+    wipe(url)  # start empty; the CI database is throwaway
     yield url
-    command.downgrade(alembic_config(url), "base")
+    wipe(url)
 
 
 @pytest.fixture
@@ -58,9 +67,9 @@ def postgres_db():
     """A migrated, empty PostgreSQL 16 database for behaviour SQLite cannot show. Skipped locally without
     TEST_POSTGRES_URL; fails (never skips) in CI, where the service always exists."""
     url = test_postgres_url()
-    command.downgrade(alembic_config(url), "base")
+    wipe(url)
     yield migrate(url)
-    command.downgrade(alembic_config(url), "base")
+    wipe(url)
 
 
 @pytest.fixture
