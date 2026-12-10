@@ -23,6 +23,7 @@ are made. A seek that does not advance stops the read with READ_INVARIANT_VIOLAT
 """
 import re
 from dataclasses import dataclass
+from typing import Any
 from weakref import WeakSet
 
 from pydantic import Field
@@ -92,7 +93,10 @@ def _after(columns: Columns, key: Key | None) -> list[ColumnElement[bool]]:
     return [] if key is None else [tuple_(*columns) > tuple_(*key)]
 
 
-_PROBE = ("9Z", "A", "A1", "AA", "AB1", "ABC", "Z9", "1A", "binance", "bybit")
+# Exchanges and symbols are each ordered only against their own kind (never against each other), so each kind gets
+# its own probe: the database must order it exactly like Python's byte order.
+_PROBE_SYMBOLS = ("9Z", "A", "A1", "AA", "AB1", "ABC", "Z9", "1A", "XYZUSDT", "XYZ1USDT", "XY2USDT")
+_PROBE_EXCHANGES = ("b", "bb", "binance", "bybit", "c", "a")
 _VERIFIED: WeakSet[Engine] = WeakSet()
 
 
@@ -100,22 +104,24 @@ def _invariant(detail: str) -> CandleApiError:
     return CandleApiError(CandleApiCode.READ_INVARIANT_VIOLATED, detail)
 
 
-def _require_byte_order(db_order: list[str]) -> None:
-    if db_order != sorted(_PROBE):
+def _require_byte_order(symbols: list[str], exchanges: list[str]) -> None:
+    if symbols != sorted(_PROBE_SYMBOLS) or exchanges != sorted(_PROBE_EXCHANGES):
         raise _invariant("the database orders text differently from byte order; markets cannot be paged safely")
 
 
-def _probe_query() -> Select[tuple[str]]:
-    probe = union_all(*(select(literal(v, String).label("v")) for v in _PROBE)).subquery()
-    return select(probe.c.v).order_by(probe.c.v)
+def _probe_query() -> Select[Any]:
+    parts = [select(literal(kind, String).label("k"), literal(v, String).label("v"))
+             for kind, probe in (("s", _PROBE_SYMBOLS), ("x", _PROBE_EXCHANGES)) for v in probe]
+    probe_rows = union_all(*parts).subquery()
+    return select(probe_rows.c.k, probe_rows.c.v).order_by(probe_rows.c.k, probe_rows.c.v)
 
 
 def _verify_ordering(conn: Connection, engine: Engine) -> None:
-    """PostgreSQL only (SQLite is bytewise): ask the database to order the probe values once per engine."""
+    """PostgreSQL only (SQLite is bytewise): ask the database to order the probes once per engine."""
     if engine.dialect.name != "postgresql" or engine in _VERIFIED:
         return
-    rows = conn.execute(_probe_query())
-    _require_byte_order([str(r[0]) for r in rows])
+    rows = [(str(r[0]), str(r[1])) for r in conn.execute(_probe_query())]
+    _require_byte_order([v for k, v in rows if k == "s"], [v for k, v in rows if k == "x"])
     _VERIFIED.add(engine)
 
 

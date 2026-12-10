@@ -336,18 +336,23 @@ def test_no_partial_page_is_returned_when_the_invariant_fails(db, monkeypatch):
 
 
 def test_the_byte_order_probe_accepts_python_order_and_rejects_any_other():
-    api._require_byte_order(sorted(api._PROBE))
-    for wrong in (list(reversed(sorted(api._PROBE))), sorted(api._PROBE, key=str.lower)):
+    s, x = sorted(api._PROBE_SYMBOLS), sorted(api._PROBE_EXCHANGES)
+    api._require_byte_order(s, x)
+    for bad_s, bad_x in ((s[::-1], x), (s, x[::-1]), (s[1:] + s[:1], x), (s, x[1:] + x[:1])):
         with pytest.raises(CandleApiError) as e:
-            api._require_byte_order(wrong)
+            api._require_byte_order(bad_s, bad_x)
         assert e.value.code is CandleApiCode.READ_INVARIANT_VIOLATED
 
 
-def test_the_probe_discriminates_case_aware_ordering_from_byte_order():
-    assert sorted(api._PROBE, key=str.lower) != sorted(api._PROBE)  # a locale-style order would be caught
+def test_symbols_and_exchanges_are_probed_separately_never_against_each_other():
+    # a locale that interleaves lowercase exchange names with uppercase symbols is harmless: they are never compared
+    mixed = sorted(api._PROBE_SYMBOLS + api._PROBE_EXCHANGES, key=str.lower)
+    assert mixed != sorted(api._PROBE_SYMBOLS + api._PROBE_EXCHANGES)
+    api._require_byte_order(sorted(api._PROBE_SYMBOLS), sorted(api._PROBE_EXCHANGES))
 
 
-def test_the_database_orders_the_probe_in_byte_order(db):
+def test_the_database_orders_the_probes_in_byte_order(db):
     with db.connect() as conn:
-        got = [r[0] for r in conn.execute(api._probe_query())]
-    api._require_byte_order(got)  # on PostgreSQL (CI) this is the real collation check
+        rows = [(str(r[0]), str(r[1])) for r in conn.execute(api._probe_query())]
+    api._require_byte_order([v for k, v in rows if k == "s"], [v for k, v in rows if k == "x"])
+    # on PostgreSQL (CI) this is the real collation check
