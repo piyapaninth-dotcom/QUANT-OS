@@ -33,7 +33,7 @@ Constraint names follow a fixed convention (`pk_<table>`, `ix_<table>_<column>`,
 | `sync_state` | `(exchange, symbol, timeframe)` | Newest candle stored, last success and attempt, failure count, last error |
 | `market_data_issues` | `id` (unique `fingerprint`) | Rejected candles, conflicts and gaps, with the full stored and proposed values |
 
-`worker_lease` (the single-worker lock) arrives with migration `0003`, described below.
+`worker_lease` (the single-worker lock) arrives with migration `0003`, `provider_state` with `0004`, `provider_state_audit` with `0005` and the signal tables with `0006`, described below.
 
 - Times are integer **milliseconds since 1970 (UTC)** (`open_time_ms`), which avoids SQLite's missing-timezone problem. `fetched_at` and similar columns are timezone-aware; `tradeplat.db.as_utc()` makes SQLite and PostgreSQL values agree when reading.
 - Exchange, symbol and timeframe are plain strings checked in code. Adding a timeframe needs no migration.
@@ -92,7 +92,7 @@ This is enforced by the code and its tests, **not by the database**: someone wit
 
 A **migration** is a numbered script that changes the database structure. The database records which scripts it has run, in the `alembic_version` table, so every copy of the database can be brought to exactly the same structure without losing data.
 
-- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables; `0003_worker_lease.py` creates `worker_lease`).
+- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables; `0003_worker_lease.py` creates `worker_lease`; `0004_provider_state.py` creates `provider_state` (persistent restrictions, D-020); `0005_provider_state_audit.py` creates `provider_state_audit` (the manual-clearance audit, application-enforced, not tamper-proof); `0006_signal_persistence.py` creates the six signal tables below). No production migration has been executed by this project; 0006 is verified only on throwaway PostgreSQL databases in CI (run #24).
 - Config: `alembic.ini` (contains **no** database URL), `migrations/env.py` (reads `DATABASE_URL`, like the app).
 
 ### Migrations are explicit (D-010)
@@ -146,6 +146,22 @@ docker compose up -d api
 ### Existing databases
 
 When migrations were introduced (2026-12-07), no database with data existed: the dev SQLite file had never been created, and tests use temporary files. A local database created by an older version with `create_all` can simply be deleted (dev data is disposable), or marked as migrated with `alembic stamp 0001` if its tables are identical.
+
+## Signal persistence (migration 0006, D-022)
+
+| Table | Purpose |
+|---|---|
+| `lifecycle_policies` | Versioned lifecycle policy, stored by canonical text and hash |
+| `signal_streams` | One row per stream (the lock target): policy hash, `next_sequence`, change count |
+| `signals` | One row per logical signal id |
+| `signal_revisions` | Immutable revisions (`signal_id`, `revision_no`); content may repeat (A to B to A) |
+| `signal_lifecycle_events` | Append-only events with a unique deterministic `operation_key` |
+| `signal_policy_changes` | Audited policy changes, one numbered row per change |
+
+- Written only by `tradeplat/signals/repository.py`, which is **PostgreSQL-only**; SQLite is used for offline schema tests only.
+- **Append-only triggers** reject UPDATE, DELETE and TRUNCATE on the history tables (SQLite: `RAISE(ABORT)`; PostgreSQL: plpgsql functions). A guard trigger on `signal_streams` allows `next_sequence` to move forward only and a policy change only with a matching audit row. A database owner or superuser can drop the triggers: this is tamper evidence, not a security boundary.
+- **Downgrade erasure guard:** downgrading 0006 is refused while any signal table holds rows, unless `alembic -x confirm_erase_signal_history=yes` is passed.
+- **Test-database guard:** the PostgreSQL test fixtures validate that the URL is a throwaway database before they wipe it (`tests/conftest.py`).
 
 ## Backups
 
