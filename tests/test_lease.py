@@ -105,7 +105,8 @@ def test_approved_timings():
 def test_no_public_function_hands_out_a_session_or_connection():
     public = {n: f for n, f in inspect.getmembers(lease_mod, inspect.isfunction)
               if not n.startswith("_") and f.__module__ == lease_mod.__name__}
-    assert set(public) == {"acquire", "renew", "release", "store_batch_fenced", "record_sync_failure_fenced"}
+    assert set(public) == {"acquire", "renew", "release", "store_batch_fenced", "record_sync_failure_fenced",
+                           "store_symbols_fenced", "store_tickers_fenced"}
     for f in public.values():
         signature = inspect.signature(f)
         annotations = [str(p.annotation) for p in signature.parameters.values()] + [str(signature.return_annotation)]

@@ -24,17 +24,27 @@ retries it.
 The one automatic retry (D-018): a duplicate candle or issue key from another writer rolls the attempt back, and the
 batch is stored again in a new fenced transaction, at most MAX_ATTEMPTS times in all.
 """
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from typing import Any
 
 from sqlalchemy import Engine, String, cast, event, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
-from tradeplat.db import WorkerLeaseRow, utcnow
+from tradeplat.db import MarketSymbolRow, TickerRow, WorkerLeaseRow, audit, utcnow
+from tradeplat.market_data.metadata_policy import (
+    Decision,
+    Outcome,
+    classify_symbol,
+    classify_ticker,
+    symbol_audit_payload,
+)
+from tradeplat.market_data.models import Exchange, SymbolInfo, Ticker
 from tradeplat.market_data.repository import (
     Series,
     StoreResult,
@@ -283,3 +293,124 @@ def record_sync_failure_fenced(engine: Engine, lease: Lease, series: Series, err
     check_series(series)
     with _guard(engine, lease) as s:
         apply_failure_to_sync_state(s, series, read_sync_state(s, series), error, utcnow())
+
+
+# --- symbol rules and tickers (M2-C5b) ---
+
+MAX_METADATA_BATCH = 20  # the Binance adapter's own per-request cap (endpoints.MAX_SYMBOLS_PER_REQUEST)
+AUDIT_ACTOR = "market_data"
+SYMBOL_CHANGE_ACTION = "market_symbol_rules_changed"
+
+
+class MetadataRefused(ValueError):
+    """The whole batch was refused and nothing was written: an INVALID or AMBIGUOUS row, or a malformed batch."""
+
+
+@dataclass(frozen=True)
+class MetadataResult:
+    inserted: int
+    updated: int
+    unchanged: int
+    stale: int  # skipped, not stored
+
+
+def _check_batch(items: Sequence[SymbolInfo] | Sequence[Ticker]) -> None:
+    if not 1 <= len(items) <= MAX_METADATA_BATCH:
+        raise MetadataRefused(f"a batch holds 1 to {MAX_METADATA_BATCH} records")
+    if len({i.exchange for i in items}) != 1:
+        raise MetadataRefused("a batch must come from one exchange")
+    if len({i.symbol for i in items}) != len(items):
+        raise MetadataRefused("the same symbol appears twice in one batch")
+
+
+def _tally(decisions: list[Decision]) -> MetadataResult:
+    bad = [d for d in decisions if d.outcome in (Outcome.INVALID, Outcome.AMBIGUOUS)]
+    if bad:  # decided for the WHOLE batch before anything is written
+        raise MetadataRefused("; ".join(f"{d.outcome.value}: {d.reason}" for d in bad))
+    count = Counter(d.outcome for d in decisions)
+    return MetadataResult(count[Outcome.NEW], count[Outcome.CHANGED], count[Outcome.UNCHANGED], count[Outcome.STALE])
+
+
+def _stored_symbol(row: MarketSymbolRow | None) -> SymbolInfo | None:
+    if row is None:
+        return None
+    return SymbolInfo(
+        exchange=Exchange(row.exchange), symbol=row.symbol, base_asset=row.base_asset, quote_asset=row.quote_asset,
+        is_trading=row.is_trading, tick_size=row.tick_size, step_size=row.step_size, min_qty=row.min_qty,
+        max_qty=row.max_qty, min_notional=row.min_notional, source=row.source, fetched_at=_aware(row.fetched_at))
+
+
+def _stored_ticker(row: TickerRow | None) -> Ticker | None:
+    if row is None:
+        return None
+    return Ticker(
+        exchange=Exchange(row.exchange), symbol=row.symbol, last_price=row.last_price, bid=row.bid, ask=row.ask,
+        volume_24h=row.volume_24h, quote_volume_24h=row.quote_volume_24h,
+        price_change_pct_24h=row.price_change_pct_24h, exchange_time_ms=row.exchange_time_ms,
+        source=row.source, fetched_at=_aware(row.fetched_at))
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)  # SQLite hands times back without the UTC label
+
+
+def _apply_symbols(s: Session, symbols: Sequence[SymbolInfo]) -> MetadataResult:
+    """The write rules on any Session (so SQLite can test them). Fencing is store_symbols_fenced's job, not this one's.
+
+    All decisions are made first; INVALID or AMBIGUOUS anywhere refuses the whole batch. A CHANGED row is updated and
+    audited in the same transaction. Nothing is ever deleted: a delisted pair shows up as is_trading False.
+    """
+    _check_batch(symbols)
+    rows = [s.get(MarketSymbolRow, (i.exchange.value, i.symbol)) for i in symbols]
+    stored = [_stored_symbol(r) for r in rows]
+    plan = [(i, r, o, classify_symbol(i, o)) for i, r, o in zip(symbols, rows, stored, strict=True)]
+    result = _tally([d for *_, d in plan])
+    for info, row, old, d in plan:
+        if d.outcome is Outcome.NEW:
+            s.add(MarketSymbolRow(**_symbol_values(info)))
+        elif d.outcome is Outcome.CHANGED and row is not None and old is not None:
+            audit(s, AUDIT_ACTOR, SYMBOL_CHANGE_ACTION, **symbol_audit_payload(info, old, d))
+            for k, v in _symbol_values(info).items():
+                setattr(row, k, v)
+    return result
+
+
+def _apply_tickers(s: Session, tickers: Sequence[Ticker]) -> MetadataResult:
+    """Latest-snapshot upsert; same all-or-nothing rule. No history is kept and bid/ask are not executable quotes."""
+    _check_batch(tickers)
+    rows = [s.get(TickerRow, (t.exchange.value, t.symbol)) for t in tickers]
+    plan = [(t, r, classify_ticker(t, _stored_ticker(r))) for t, r in zip(tickers, rows, strict=True)]
+    result = _tally([d for _, _, d in plan])
+    for t, row, d in plan:
+        if d.outcome is Outcome.NEW:
+            s.add(TickerRow(**_ticker_values(t)))
+        elif d.outcome is Outcome.CHANGED and row is not None:
+            for k, v in _ticker_values(t).items():
+                setattr(row, k, v)
+    return result
+
+
+def _symbol_values(i: SymbolInfo) -> dict[str, Any]:
+    return {"exchange": i.exchange.value, "symbol": i.symbol, "base_asset": i.base_asset, "quote_asset": i.quote_asset,
+            "is_trading": i.is_trading, "tick_size": i.tick_size, "step_size": i.step_size, "min_qty": i.min_qty,
+            "max_qty": i.max_qty, "min_notional": i.min_notional, "source": i.source, "fetched_at": i.fetched_at}
+
+
+def _ticker_values(t: Ticker) -> dict[str, Any]:
+    return {"exchange": t.exchange.value, "symbol": t.symbol, "last_price": t.last_price, "bid": t.bid, "ask": t.ask,
+            "volume_24h": t.volume_24h, "quote_volume_24h": t.quote_volume_24h,
+            "price_change_pct_24h": t.price_change_pct_24h, "exchange_time_ms": t.exchange_time_ms,
+            "source": t.source, "fetched_at": t.fetched_at}
+
+
+def store_symbols_fenced(engine: Engine, lease: Lease, symbols: Sequence[SymbolInfo]) -> MetadataResult:
+    """One fenced transaction for already-parsed symbol rules (see `_apply_symbols`). Not retried: an unknown commit
+    outcome raises CommitOutcomeUnknown and a later read-only look must settle it."""
+    with _guard(engine, lease) as s:
+        return _apply_symbols(s, symbols)
+
+
+def store_tickers_fenced(engine: Engine, lease: Lease, tickers: Sequence[Ticker]) -> MetadataResult:
+    """One fenced transaction for already-parsed 24h tickers (see `_apply_tickers`). Not retried."""
+    with _guard(engine, lease) as s:
+        return _apply_tickers(s, tickers)
