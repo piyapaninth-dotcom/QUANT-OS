@@ -216,7 +216,9 @@ def test_discovery_uses_seeks_not_a_scan_of_the_candle_history(db):
         event.remove(db, "before_cursor_execute", listener)
     assert all(s.lstrip().upper().startswith("SELECT") for s in seen)
     assert not [s for s in seen if "DISTINCT" in s.upper() and "FROM candles" in s]
-    assert len(seen) <= 1 + (5 + 1) + 1 + 5  # sync keys + candle seeks + sync facts + one probe per market
+    # the once-per-engine PostgreSQL ordering probe touches neither market table, so it is not counted here
+    reads = [s for s in seen if "FROM candles" in s or "FROM sync_state" in s or "candles" in s]
+    assert len(reads) <= 1 + (5 + 1) + 1 + 5  # sync keys + candle seeks + sync facts + one probe per market
 
 
 def test_a_database_failure_is_sanitized(db):
