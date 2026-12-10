@@ -1,11 +1,13 @@
 """HTTP API. Run: uvicorn tradeplat.api.main:app --host 127.0.0.1 --no-proxy-headers (after `alembic upgrade head`)."""
 import hmac
 import logging
+import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
@@ -14,7 +16,16 @@ from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
 from tradeplat.db import audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
+from tradeplat.market_data.candle_api import (
+    DEFAULT_LIMIT,
+    CandleApiCode,
+    CandleApiError,
+    CandlePage,
+    parse_query,
+    read_candle_page,
+)
 from tradeplat.market_data.health import TrustedTimeProvider, market_data_health, no_trusted_time, unchecked
+from tradeplat.market_data.markets_api import MarketsPage, parse_markets_query, read_markets_page
 
 log = logging.getLogger("api")
 
@@ -29,6 +40,17 @@ def _operator_secret(request: Request) -> str:
 def _token_matches(secret: str, authorization: str) -> bool:
     scheme, _, given = authorization.partition(" ")
     return bool(secret) and scheme.lower() == "bearer" and hmac.compare_digest(given.strip().encode(), secret.encode())
+
+
+def _number(raw: str | None) -> int | str | None:
+    """Query values arrive as text. Plain digits become int; anything else stays text so parse_query refuses it."""
+    return int(raw) if raw is not None and re.fullmatch(r"[0-9]{1,20}", raw) else raw
+
+
+def _api_error(e: CandleApiError) -> JSONResponse:
+    """Stable body for the read-only market-data routes: 503 if the database is unreadable or untrusted, else 400."""
+    status = 503 if e.code in (CandleApiCode.DATABASE_UNAVAILABLE, CandleApiCode.READ_INVARIANT_VIOLATED) else 400
+    return JSONResponse({"error": e.code.value, "detail": e.detail}, status_code=status)
 
 
 def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvider = no_trusted_time) -> FastAPI:
@@ -76,6 +98,34 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
             "time": utcnow().isoformat(),
             "market_data": market_data,  # additive and read-only: it never changes "status" or the HTTP code
         }
+
+    @app.get("/api/v1/candles", response_model=CandlePage)
+    def candles(exchange: str | None = None, symbol: str | None = None, timeframe: str | None = None,
+                start_ms: str | None = None, end_ms: str | None = None, limit: str | None = None,
+                after: str | None = None, s: Session = Depends(session)) -> Any:
+        """Stored candles only, read-only; no provider is ever called. All validation is parse_query's."""
+        try:
+            query = parse_query(exchange=exchange, symbol=symbol, timeframe=timeframe, start_ms=_number(start_ms),
+                                end_ms=_number(end_ms), limit=DEFAULT_LIMIT if limit is None else _number(limit),
+                                after=_number(after))
+            engine = s.get_bind()
+            if not isinstance(engine, Engine):
+                raise CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read")
+            return read_candle_page(engine, query)
+        except CandleApiError as e:
+            return _api_error(e)
+
+    @app.get("/api/v1/markets", response_model=MarketsPage)
+    def markets(limit: str | None = None, after: str | None = None, s: Session = Depends(session)) -> Any:
+        """Markets with stored candles or sync state, read-only; rules and tickers are null until they are stored."""
+        try:
+            query = parse_markets_query(limit=_number(limit), after=after)
+            engine = s.get_bind()
+            if not isinstance(engine, Engine):
+                raise CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read")
+            return read_markets_page(engine, query)
+        except CandleApiError as e:
+            return _api_error(e)
 
     @app.get("/risk/config")
     def risk_config(request: Request) -> dict[str, Any]:
