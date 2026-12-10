@@ -572,3 +572,50 @@ def test_recorded_candles_flow_through_validation_into_the_repository_and_a_repe
             assert (row.open, row.close, row.revision) == (D(raw[0][1]), D(raw[0][4]), 1)
     finally:
         sessions.kw["bind"].dispose()
+
+
+# --- non-ASCII digits are refused everywhere a price or quantity is read (M2 numeric-grammar fix) ---
+
+UNICODE_NUMBERS = {
+    "arabic-indic": "١٢", "extended arabic-indic": "۱۲", "fullwidth": "１２",
+    "devanagari": "१२", "mixed ascii and unicode": "1٢", "unicode fraction": "1.٥",
+    "unicode after the sign": "-١", "superscript two": "²",
+}
+
+
+@pytest.mark.parametrize("value", UNICODE_NUMBERS.values(), ids=UNICODE_NUMBERS.keys())
+def test_the_decimal_helper_rejects_non_ascii_digits(value):
+    with pytest.raises(MalformedResponse):
+        parsing.decimal(value, "price", endpoints.KLINES)
+
+
+@pytest.mark.parametrize("field", ["f1", "f2", "f3", "f4", "f5", "f7", "f9", "f10"])
+@pytest.mark.parametrize("value", UNICODE_NUMBERS.values(), ids=UNICODE_NUMBERS.keys())
+def test_unicode_digits_in_any_candle_field_reject_the_whole_page(field, value):
+    good = [kline_row(BASE + i * 3_600_000) for i in range(3)]
+    a, _ = adapter(good + [kline_row(BASE + 3 * 3_600_000, **{field: value})])
+    with pytest.raises(MalformedResponse):
+        a.candles("BTCUSDT", TF.H1, start_ms=BASE, end_ms=BASE + 10 * 3_600_000)
+
+
+@pytest.mark.parametrize("field", ["lastPrice", "bidPrice", "askPrice", "volume", "quoteVolume", "priceChangePercent"])
+@pytest.mark.parametrize("value", UNICODE_NUMBERS.values(), ids=UNICODE_NUMBERS.keys())
+def test_unicode_digits_in_any_ticker_field_are_refused(field, value):
+    with pytest.raises(MalformedResponse):
+        adapter([ticker_item(**{field: value})])[0].tickers(["BTCUSDT"])
+
+
+@pytest.mark.parametrize("flt", [
+    dict(tick="٠.٠١"), dict(step="٠.٠٠٠٠١"), dict(lot_min="０.１"),
+    dict(lot_max="٩٠٠٠"), dict(notional="٥")], ids=lambda f: next(iter(f)))
+def test_unicode_digits_in_any_exchange_rule_field_are_refused(flt):
+    with pytest.raises(MalformedResponse):
+        adapter({"symbols": [symbol_entry(flt=filters(**flt))]})[0].symbols(["BTCUSDT"])
+
+
+def test_ascii_numbers_that_were_valid_are_still_valid_and_exact():
+    for ok_text in ("0", "5", "-5", "0.5", "-0.5", "0.00000001", "99999999999999999999.999999999999999999", "1" * 40):
+        assert parsing.decimal(ok_text, "x", endpoints.KLINES) == D(ok_text)
+    for still_bad in ("+1", "1e3", "1E-8", ".5", "5.", " 1", "1 ", "1_0", "", "NaN", "Infinity", "0x10"):
+        with pytest.raises(MalformedResponse):
+            parsing.decimal(still_bad, "x", endpoints.KLINES)

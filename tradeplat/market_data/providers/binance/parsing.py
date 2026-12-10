@@ -26,7 +26,7 @@ from tradeplat.market_data.providers.base import (
 from tradeplat.market_data.providers.binance import endpoints
 
 KLINE_FIELDS = 12
-_PLAIN_DECIMAL = re.compile(r"-?\d{1,40}(\.\d{1,40})?")
+_PLAIN_DECIMAL = re.compile(r"-?[0-9]{1,40}(\.[0-9]{1,40})?")  # not \d: that matches non-ASCII digits too
 
 
 def _bad(endpoint: str, message: str) -> MalformedResponse:
