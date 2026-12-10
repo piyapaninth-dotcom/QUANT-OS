@@ -165,3 +165,16 @@ def test_a_non_advancing_seek_is_a_503_with_a_sanitized_body(env, monkeypatch):
     assert r.status_code == 503 and parse(r)["error"] == "READ_INVARIANT_VIOLATED"
     for leak in ("SELECT", "candles", "sqlite", "m.db", "AAAUSDT", "Traceback"):
         assert leak not in r.text
+
+
+def test_stored_metadata_is_served_as_plain_strings_with_freshness_not_evaluated(env):
+    from decimal import Decimal
+
+    from tests.test_markets_api import store
+    from tests.test_metadata_policy import sym, tick
+    add(env.engine, [0])
+    store(env.engine, [sym(tick_size=Decimal("0.00000001"))], [tick(bid=None, ask=None)])
+    m = parse(env.get())["markets"][0]
+    assert m["rules"]["tick_size"] == "0.00000001" and m["rules"]["source"] == "binance:spot:rest"
+    assert m["ticker"]["freshness"] == "NOT_EVALUATED" and m["ticker"]["bid"] is None
+    assert m["ticker"]["last_price"] == "100" and isinstance(m["ticker"]["exchange_time_ms"], int)

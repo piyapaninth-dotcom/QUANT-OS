@@ -2,6 +2,7 @@
 import ast
 import json
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -12,11 +13,14 @@ from sqlalchemy.orm import Session
 from tests import test_lease, test_sync_writers
 from tests.test_candle_api import MON, H, add
 from tests.test_freshness_repository import ETH, put
+from tests.test_metadata_policy import sym as rules_info
+from tests.test_metadata_policy import tick
 from tradeplat.core.config import ROOT
 from tradeplat.core.timeframes import Timeframe
-from tradeplat.db import CandleRow, SyncStateRow
+from tradeplat.db import CandleRow, MarketSymbolRow, SyncStateRow, TickerRow
 from tradeplat.market_data import markets_api as api
 from tradeplat.market_data.candle_api import CandleApiCode, CandleApiError
+from tradeplat.market_data.lease import MetadataRefused, _apply_symbols, _apply_tickers
 from tradeplat.market_data.markets_api import parse_markets_query, read_markets_page
 from tradeplat.market_data.models import Exchange
 
@@ -358,3 +362,109 @@ def test_the_database_orders_the_probes_in_byte_order(db):
         rows = [(str(r[0]), str(r[1])) for r in conn.execute(api._probe_query())]
     api._require_byte_order([v for k, v in rows if k == "s"], [v for k, v in rows if k == "x"])
     # on PostgreSQL (CI) this is the real collation check
+
+
+# --- stored rules and tickers (M2-C5c) ---
+
+def store(engine_, symbols=(), tickers=()):
+    with Session(engine_) as s, s.begin():
+        if symbols:
+            _apply_symbols(s, list(symbols))
+        if tickers:
+            _apply_tickers(s, list(tickers))
+
+
+def test_stored_rules_and_ticker_are_presented_exactly_with_provenance(db):
+    add(db, [0])
+    tiny = Decimal("0.000000000000000001")
+    store(db, [rules_info(tick_size=tiny)], [tick(last_price=Decimal("99999999999999999999.999999999999999999"))])
+    body = json.loads(read(db).model_dump_json())["markets"][0]
+    r, t = body["rules"], body["ticker"]
+    assert r["tick_size"] == "0.000000000000000001" and r["max_qty"] == "9000"  # plain strings, never 1E-18
+    assert (r["base_asset"], r["quote_asset"], r["is_trading"]) == ("BTC", "USDT", True)
+    assert r["source"] == "binance:spot:rest" and r["fetched_at"] == "2026-12-01T00:00:00Z"
+    assert t["last_price"] == "99999999999999999999.999999999999999999" and t["bid"] == "99.5"
+    assert (t["exchange_time_ms"], t["source"], t["fetched_at"]) == (1000, "binance:spot:rest", "2026-12-01T00:00:00Z")
+    assert t["freshness"] == "NOT_EVALUATED"
+
+
+def test_missing_optional_ticker_values_stay_null_not_zero(db):
+    add(db, [0])
+    store(db, tickers=[tick(bid=None, ask=None, price_change_pct_24h=None)])
+    t = json.loads(read(db).model_dump_json())["markets"][0]["ticker"]
+    assert (t["bid"], t["ask"], t["price_change_pct_24h"]) == (None, None, None)
+
+
+def test_rules_without_ticker_and_ticker_without_rules(db):
+    add(db, [0])
+    store(db, [rules_info()])
+    m = read(db).markets[0]
+    assert m.rules is not None and m.ticker is None
+
+
+def test_metadata_rows_alone_never_create_a_market(db):
+    store(db, [rules_info()], [tick()])
+    assert read(db).markets == ()
+
+
+def test_each_market_gets_its_own_metadata_not_a_neighbours(db):
+    many(db, ["AAAUSDT", "BBBUSDT", "CCCUSDT"])
+    store(db, [rules_info(symbol="AAAUSDT", base_asset="AAA"), rules_info(symbol="CCCUSDT", base_asset="CCC")],
+          [tick(symbol="BBBUSDT", last_price=Decimal("2"), bid=None, ask=None)])
+    a, b, c = read(db).markets
+    assert (a.rules.base_asset, a.ticker) == ("AAA", None)
+    assert (b.rules, b.ticker.last_price) == (None, Decimal("2"))
+    assert (c.rules.base_asset, c.ticker) == ("CCC", None)
+
+
+def test_a_refused_update_leaves_the_previous_value_visible(db):
+    add(db, [0])
+    store(db, [rules_info()], [tick()])
+    with pytest.raises(MetadataRefused), Session(db) as s, s.begin():  # same instant, different rules: AMBIGUOUS
+        _apply_symbols(s, [rules_info(tick_size=Decimal("0.1"))])
+    m = read(db).markets[0]
+    assert m.rules.tick_size == Decimal("0.01")
+
+
+def test_metadata_costs_two_statements_per_page_not_per_market(db):
+    many(db, [f"S{n:03d}USDT" for n in range(20)])
+    store(db, [rules_info(symbol=f"S{n:03d}USDT", base_asset="S") for n in range(20)])
+    seen = []
+    listener = lambda c, cur, stmt, params, ctx, many_: seen.append(stmt)  # noqa: E731
+    event.listen(db, "before_cursor_execute", listener)
+    try:
+        read(db, limit=20)
+    finally:
+        event.remove(db, "before_cursor_execute", listener)
+    assert len([x for x in seen if "market_symbols" in x]) == 1 and len([x for x in seen if "FROM tickers" in x]) == 1
+
+
+def test_metadata_reads_write_nothing(db):
+    add(db, [0])
+    store(db, [rules_info()], [tick()])
+    before = []
+    for model in (MarketSymbolRow, TickerRow):
+        with Session(db) as s:
+            before.append(s.execute(select(*model.__table__.c)).all())
+    read(db)
+    for model, old in zip((MarketSymbolRow, TickerRow), before, strict=True):
+        with Session(db) as s:
+            assert s.execute(select(*model.__table__.c)).all() == old
+
+
+def test_pg_one_snapshot_for_discovery_rules_and_tickers(engine, monkeypatch):
+    """Another connection commits a ticker change BETWEEN the rules read and the ticker read of one page."""
+    add(engine, [0])
+    store(engine, [rules_info()], [tick(last_price=Decimal("100"))])
+    real = api._rules
+
+    def rules_then_concurrent_update(conn, keys_):
+        out = real(conn, keys_)
+        with engine.begin() as other:  # a second, independent connection; its commit is visible to new snapshots
+            other.execute(TickerRow.__table__.update().values(last_price=Decimal("555")))
+        return out
+
+    monkeypatch.setattr(api, "_rules", rules_then_concurrent_update)
+    assert read(engine).markets[0].ticker.last_price == Decimal("100")  # the page's own snapshot
+    monkeypatch.undo()
+    assert read(engine).markets[0].ticker.last_price == Decimal("555")  # a later page sees the commit
