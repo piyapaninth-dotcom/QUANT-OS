@@ -693,3 +693,48 @@ def test_a_high_server_count_with_little_local_use_waits_for_the_snapshot_window
     fake.now = t0 + 5
     budget.acquire(3, "x")  # local use is only 1, but the exchange's 9 + 3 > 10
     assert fake.sleeps == [55.0] and fake.now == t0 + 60
+
+
+# --- the used-weight header is read as ASCII digits only (not Unicode digits) ---
+
+USED = "X-MBX-USED-WEIGHT-1M"
+
+
+def raw_weight(value):
+    """A reply whose header value is sent as UTF-8 bytes, as a real server could (a dict would need ASCII)."""
+    return httpx.Response(200, content=b"{}", headers=[(USED.encode(), value.encode("utf-8"))])
+UNICODE_WEIGHTS = ["\u0661\u0662", "\u06f1\u06f2", "\uff11\uff12", "1\u0662", "\u06623", "\u0660"]
+
+
+@pytest.mark.parametrize("value", UNICODE_WEIGHTS)
+def test_unicode_digits_in_the_used_weight_header_are_ignored(value):
+    transport, _, _ = build([raw_weight(value)])
+    assert get(transport).used_weight_1m is None
+
+
+def test_a_unicode_used_weight_cannot_move_the_local_budget():
+    # Arabic-Indic 1200 would read as 1200 and make the NEXT request wait for the exchange window
+    transport, _, fake = build([raw_weight("\u0661\u0662\u0660\u0660"), ok({})],
+                               policy=HttpPolicy(weight_budget_per_min=1200))
+    get(transport)
+    get(transport)
+    assert fake.sleeps == []
+
+
+@pytest.mark.parametrize("value,expected", [("7", 7), ("0", 0), ("0007", 7), ("123456789", 123456789), (" 7 ", 7)])
+def test_ascii_used_weight_values_still_parse(value, expected):
+    transport, _, _ = build([ok({}, {USED: value})])
+    assert get(transport).used_weight_1m == expected
+
+
+@pytest.mark.parametrize("value", ["", "-1", "+1", "1.5", "1e3", "1 2", "1234567890", "x", "0x10"])
+def test_other_used_weight_values_are_still_ignored(value):
+    transport, _, _ = build([ok({}, {USED: value})])
+    assert get(transport).used_weight_1m is None
+
+
+def test_retry_after_classification_was_already_ascii_only():
+    from tradeplat.market_data.providers.base import RetryAfterKind, classify_retry_after
+    for value in UNICODE_WEIGHTS:
+        assert classify_retry_after(value).kind is RetryAfterKind.UNREADABLE
+    assert classify_retry_after("30").seconds == 30

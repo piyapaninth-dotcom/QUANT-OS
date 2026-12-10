@@ -121,7 +121,7 @@ def parse_json(body: bytes) -> Any:
 
 def _header_int(headers: httpx.Headers, name: str) -> int | None:
     value = headers.get(name)
-    return int(value) if value is not None and re.fullmatch(r"\d{1,9}", value.strip()) else None
+    return int(value) if value is not None and re.fullmatch(r"[0-9]{1,9}", value.strip()) else None
 
 
 class WeightBudget:
