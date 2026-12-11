@@ -517,3 +517,27 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 **G. Digit parsing.** Python's `\d` and `Decimal()` accept non-ASCII digits, so numeric patterns use `[0-9]`. Fixed in the Binance numeric parser (`d381372`) and the used-weight header (`3b73cc0`); the Retry-After classifier was already ASCII-only.
 
 **H. Accepted limitations.** No PostgreSQL test for a lease lost during a metadata write or an unknown commit outcome (inherited from the guard). Nothing calls the writers. Query cost on a very large candles table is unverified. No real uvicorn run. CoinGecko, WebSocket recovery, the real-network trust rule, controlled live validation and final acceptance are open. No real-network access is enabled; no trading capability exists.
+
+## D-024: offline CoinGecko asset metadata and transport isolation (2026-12-11)
+
+**Status.** Implemented and CI-tested on `feature/m2-market-data-completion` (not merged), against synthetic fixtures and `httpx.MockTransport` only. NOT verified against the real CoinGecko API and not approved for production use. Evidence: C6a `5ca0326`, run #38; C6b-1 `8d5bcea`, run #39; C6b-2 `20301fc` and `16c8b18`, run #40; C6b-3 `ea1323f`, run #41 (3651 passed, 1 skipped, 8 warnings; ruff, mypy and pip-audit clean; the Docker job's result was taken from the run-level success, its log was not read).
+
+**A. Purpose and authority.** Market-capitalisation and supply figures as informational research context. They are never authoritative for Binance prices, symbol rules, trading, sizing or risk.
+
+**B. Mapping.** A reviewed table, BTC to `bitcoin` and ETH to `ethereum`, both PROVISIONAL. Unknown assets are refused: no ticker search, fuzzy matching or discovery.
+
+**C. Parsing.** Frozen models. Raw bytes are parsed with `Decimal`; no binary float is created. Duplicate keys, NaN and Infinity, a wrong id or symbol echo, a missing requested asset and a provider time more than 5 minutes ahead of the observation time are refused.
+
+**D. Fixtures.** Synthetic and labelled so. They prove the parser's rules, not compatibility with the provider.
+
+**E. Adapter.** Its own interface, not the exchange `MarketDataProvider`: `asset_metadata` returns the items, `asset_metadata_with_warnings` returns items and supply warnings. Each call validates first and sends at most one request (plus the transport's bounded retries). The caller supplies the observation time.
+
+**F. Shared transport.** One keyword-only `body_decoder` (default: the strict Binance parser) applies to HTTP 200 bodies only, after the size limit; error bodies keep the strict parser. Two CoinGecko key parameter names are now refused. In the same slice the declared Content-Length is read as ASCII digits only (non-ASCII digits are ignored; the streamed count is the limit). `make_transport` is unchanged.
+
+**G. Isolation.** The factory accepts only `https` on a reserved `.test` or `.invalid` host, only paths under `/synthetic/`, and only `MockTransport`. It has no gate argument.
+
+**H. Supply warnings** are returned as data and logged. Values are never repaired.
+
+**I. Rate limits.** PROVISIONAL offline values (5 requests per minute, 2 retries, 20 s deadline, 1,000,000 byte cap). They are not CoinGecko's limits.
+
+**J. Accepted limitations and deferred work.** The response shape, endpoint paths, parameter names (`synthetic_*`), terms, rate limits and credential needs are unverified. There is no production host or endpoint, provider-state row or gate, real-network trust rule, persistence or automatic fetching. A 429, 418 or 451 is remembered by one transport object in memory only. The shared transport classifies errors the Binance way, so a reply `{"code": -1121}` becomes `UnsupportedSymbol`; classification must become provider-aware before any real access. Separate Binance debt, unchanged: duplicate JSON keys resolve to the last value; a malformed 200 reports `request_sent` as unknown; one decimal number in an error body hides its code.

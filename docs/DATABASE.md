@@ -172,6 +172,10 @@ When migrations were introduced (2026-12-07), no database with data existed: the
 - `/api/v1/markets` discovers markets only from `candles` and `sync_state`, reads rules and tickers read-only, and writes nothing.
 - These slices added **no migration**; the schema is unchanged since revision 0006.
 
+## CoinGecko metadata is not stored (D-024)
+
+There is no CoinGecko table, migration or `provider_state` row, and `market_symbols` and `tickers` are unaffected. Storing metadata, or a CoinGecko request gate, each needs its own reviewed schema change and migration.
+
 ## Backups
 
 Not configured yet (Milestone 10): `pg_dump` for Postgres. The SQLite dev database is disposable.

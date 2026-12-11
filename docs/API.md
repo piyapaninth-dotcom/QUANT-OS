@@ -56,3 +56,7 @@ Response (`MarketsPage`): `markets`, `count`, `has_more`, `next_cursor`, `note`.
 - Errors: as for candles (INVALID_CURSOR, LIMIT_OUT_OF_RANGE, 503 codes).
 
 Nothing in the application writes rules or tickers yet (the fenced writers exist but no caller does), so in a normal deployment `rules` and `ticker` are null.
+
+## CoinGecko metadata is not part of the HTTP API (D-024)
+
+The CoinGecko-style adapter in `tradeplat/market_data/providers/coingecko/` is an internal offline library. There is no CoinGecko route, `/api/v1/markets` serves no CoinGecko data, and no market capitalisation is mixed into Binance ticker fields. Nothing fetches metadata automatically and the code cannot reach the real CoinGecko. Its `synthetic_*` request parameters are test inventions, not CoinGecko's API.
