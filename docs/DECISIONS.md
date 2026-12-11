@@ -496,3 +496,24 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 **H. Accepted limitations.** Front truncation of the candle history changes a breakout logical key (tested limit). Config hashes depend on class names. `operation_id` is not stored, so operation keys cannot be fully recomputed from storage. A privileged database role can disable the triggers: the triggers are tamper evidence, not a security boundary. Confidence is uncalibrated; thresholds and weights are provisional; no real-market performance validation exists. CI tested thread concurrency and a simulated commit loss (an engine commit hook); a real connection loss during COMMIT and multi-process races were not tested.
 
 **I. Boundaries.** Strategies and the signal repository create no orders, touch no balances, bypass no risk check, read no secrets and use no network. A signal is research output, not a risk approval. Real-network provider transports stay disabled (D-020). Nothing here authorises live trading.
+
+
+## D-023: M2 market-data completion, offline components (2026-12-10)
+
+**Status.** Implemented on `feature/m2-market-data-completion` (not merged). Run #35 (d8e2ead): 3244 passed, 1 skipped. Run #36 (3b73cc0): 3266 passed, 1 skipped, 8 warnings; ruff, mypy, pip-audit green; the Docker job finished green. The one skip is the known concurrent-transaction test in `tests/test_freshness_repository.py`, which is not evidence that it ran. Runs #32 to #34 were also green; their exact totals are not recorded here. Runs #28 to #31 were not re-read for this record.
+
+**A. Offline ingestion and backfill.** Ingestion, backfill and gap planning run only against scripted offline transports. Nothing fetches automatically and no worker or scheduler exists.
+
+**B. Freshness is not completeness.** `/health` evaluates freshness per series and never scans history; `completeness.checked` is always false. Freshness needs a trusted exchange time; the default application supplies none, so every series is UNKNOWN (never read as healthy). A storage inconsistency forces UNKNOWN.
+
+**C. Read-only API.** `/api/v1/candles` and `/api/v1/markets` read stored rows only, return exact decimal strings, and use exclusive keyset cursors. Pages carry no cross-request snapshot guarantee; only the markets page is read in one REPEATABLE READ transaction on PostgreSQL. A candle page reports gaps only inside itself. See docs/API.md.
+
+**D. Metadata policy and fenced writers.** Symbol rules compare exactly (Decimal equality). Older `fetched_at` is STALE, equal with different content is AMBIGUOUS, newer is CHANGED; `fetched_at` is our own clock, so this ordering is best effort. Tickers are ordered only by `exchange_time_ms`. Writers take 1 to 20 records of one exchange without duplicates, run inside the lease guard (token checked before and after, commit refused inside, no retry), and refuse the whole batch on any INVALID or AMBIGUOUS row; STALE rows are skipped and counted. A CHANGED symbol rule is updated together with an `audit_log` row (actor `market_data`, action `market_symbol_rules_changed`) in the same transaction. Tickers keep only the latest snapshot; nothing is deleted. The Session-taking functions stay private because a test forbids public functions that hand out a Session.
+
+**E. Ticker provenance.** A stored ticker's `bid`/`ask` are informational, not executable quotes, and its API freshness is always `NOT_EVALUATED`. Known consequence: a real exchange zero bid or ask would make that ticker INVALID under the current policy.
+
+**F. Order-book parser is parser-only.** It accepts a recorded REST depth payload: strict shape, plain unsigned ASCII decimals, strictly sorted sides, no crossed or locked book, default depth 100, no truncation, status `REST_SNAPSHOT_ONLY`. The depth endpoint is not on the transport allowlist; nothing fetches or stores depth.
+
+**G. Digit parsing.** Python's `\d` and `Decimal()` accept non-ASCII digits, so numeric patterns use `[0-9]`. Fixed in the Binance numeric parser (`d381372`) and the used-weight header (`3b73cc0`); the Retry-After classifier was already ASCII-only.
+
+**H. Accepted limitations.** No PostgreSQL test for a lease lost during a metadata write or an unknown commit outcome (inherited from the guard). Nothing calls the writers. Query cost on a very large candles table is unverified. No real uvicorn run. CoinGecko, WebSocket recovery, the real-network trust rule, controlled live validation and final acceptance are open. No real-network access is enabled; no trading capability exists.

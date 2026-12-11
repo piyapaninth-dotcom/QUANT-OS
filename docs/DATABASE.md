@@ -163,6 +163,15 @@ When migrations were introduced (2026-12-07), no database with data existed: the
 - **Downgrade erasure guard:** downgrading 0006 is refused while any signal table holds rows, unless `alembic -x confirm_erase_signal_history=yes` is passed.
 - **Test-database guard:** the PostgreSQL test fixtures validate that the URL is a throwaway database before they wipe it (`tests/conftest.py`).
 
+## Symbol rules and tickers, latest row only (Milestone 2, D-023)
+
+- `market_symbols` holds one row per exchange and symbol (trading filters); `tickers` holds one latest 24h snapshot per symbol. There is **no ticker history** and **no order-book storage**.
+- Both are written only by the lease-fenced functions `store_symbols_fenced` and `store_tickers_fenced` in `market_data/lease.py` (PostgreSQL lease required). Nothing calls them yet.
+- A changed symbol rule is updated in the same transaction as an `audit_log` row (action `market_symbol_rules_changed`, old and new values). Other outcomes (unchanged, stale) write nothing; rows are never deleted.
+- Prices and quantities use `ExactDecimal`.
+- `/api/v1/markets` discovers markets only from `candles` and `sync_state`, reads rules and tickers read-only, and writes nothing.
+- These slices added **no migration**; the schema is unchanged since revision 0006.
+
 ## Backups
 
 Not configured yet (Milestone 10): `pg_dump` for Postgres. The SQLite dev database is disposable.
