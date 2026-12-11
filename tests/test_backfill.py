@@ -429,6 +429,6 @@ def test_the_module_cannot_reach_a_real_network_has_no_loop_and_nothing_else_run
     assert not any(isinstance(n, ast.While) for n in ast.walk(ast.parse(src))), "no loop that could poll"
     assert "acquire(" not in src and "scheduler" not in src.lower()
     importer = re.compile(r"market_data(\.| import )backfill\b(?!_)")
-    users = [str(p) for p in Path(ROOT, "tradeplat").rglob("*.py")
+    users = [p.name for p in Path(ROOT, "tradeplat").rglob("*.py")
              if importer.search(p.read_text(encoding="utf-8")) and p.name != "backfill.py"]
-    assert users == []
+    assert users == ["stream_integration.py"]  # M2-C7d: the one authorised caller, guarded in its own tests
