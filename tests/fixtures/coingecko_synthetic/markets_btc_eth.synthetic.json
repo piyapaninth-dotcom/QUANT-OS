@@ -1,0 +1,28 @@
+[
+  {
+    "_synthetic": true,
+    "id": "bitcoin",
+    "symbol": "btc",
+    "name": "Synthetic Bitcoin",
+    "current_price": 43210.5,
+    "market_cap": 843210987654,
+    "market_cap_rank": 1,
+    "circulating_supply": 19512345.0,
+    "total_supply": 21000000.0,
+    "max_supply": 21000000,
+    "last_updated": "2026-12-01T10:00:00.123Z"
+  },
+  {
+    "_synthetic": true,
+    "id": "ethereum",
+    "symbol": "eth",
+    "name": "Synthetic Ethereum",
+    "current_price": 2310.75,
+    "market_cap": 277654321098.5,
+    "market_cap_rank": 2,
+    "circulating_supply": 120123456.789012345678,
+    "total_supply": 120123456.789012345678,
+    "max_supply": null,
+    "last_updated": "2026-12-01T10:00:05+00:00"
+  }
+]
