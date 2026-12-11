@@ -372,8 +372,11 @@ class Transport:
                                 write=min(p.connect_timeout_s, left), pool=min(p.connect_timeout_s, left))
         with self._client.stream("GET", path, params=dict(query), timeout=timeout) as response:
             declared = response.headers.get("content-length", "")
-            if declared.isdigit() and int(declared) > limit:
-                raise MalformedResponse(f"response declares {declared} bytes (limit {limit})", endpoint=path)
+            # ASCII digits only, else ignored: the streamed count below is the real limit. The length test comes first
+            # because int() refuses very long digit strings.
+            digits = declared.lstrip("0") or "0"
+            if re.fullmatch(r"[0-9]+", declared) and (len(digits) > len(str(limit)) or int(digits) > limit):
+                raise MalformedResponse(f"response declares {digits[:20]} bytes (limit {limit})", endpoint=path)
             chunks: list[bytes] = []
             total = 0
             for chunk in response.iter_bytes():  # decoded bytes: a compression bomb is stopped here too
