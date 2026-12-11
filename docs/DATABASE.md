@@ -176,6 +176,10 @@ When migrations were introduced (2026-12-07), no database with data existed: the
 
 There is no CoinGecko table, migration or `provider_state` row, and `market_symbols` and `tickers` are unaffected. Storing metadata, or a CoinGecko request gate, each needs its own reviewed schema change and migration.
 
+## Stream recovery stores nothing (D-025)
+
+No new table, no migration (the schema is unchanged since revision 0006), no stream-derived candle rows and no stream sequence cursor. Candles remain insert-only; conflicts remain audited issues; operator corrections remain separate. `sync_state` is a high-water mark, not proof of completeness. After a restart the missing slots are re-derived from stored candles.
+
 ## Backups
 
 Not configured yet (Milestone 10): `pg_dump` for Postgres. The SQLite dev database is disposable.
