@@ -379,13 +379,18 @@ def imported(path):
     return out
 
 
-def test_the_package_exists_with_four_modules():
-    assert [p.name for p in SOURCES] == ["__init__.py", "mapping.py", "models.py", "parsing.py"]
+def test_the_package_exists_with_six_modules():
+    assert [p.name for p in SOURCES] == ["__init__.py", "adapter.py", "mapping.py", "models.py", "parsing.py",
+                                         "transport.py"]
+
+
+# M2-C6b-3: the offline transport factory, and only it, builds on the shared Transport.
+TRANSPORT_ONLY = {"httpx", "tradeplat.market_data.providers.http"}
 
 
 @pytest.mark.parametrize("path", SOURCES, ids=lambda p: p.name)
 def test_no_network_database_trading_or_clock_imports(path):
-    found = imported(path)
+    found = imported(path) - (TRANSPORT_ONLY if path.name == "transport.py" else set())
     assert [m for m in found if m.split(".")[0] in FORBIDDEN_IMPORTS] == []
     assert [m for m in found if m.startswith(FORBIDDEN_TRADEPLAT)] == []
     text = path.read_text(encoding="utf-8")
