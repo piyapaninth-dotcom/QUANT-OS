@@ -13,6 +13,7 @@ Safety rules, all bounded and all testable with injected clock / sleep / random:
   * HTTP 418 (IP ban): never retried. Every later call fails at once, without touching the network, until the ban
     time has passed. HTTP 451 (location refused): raised, never retried, never bypassed.
   * JSON numbers with a decimal point or exponent are refused: prices arrive as strings and must never become floats.
+    This is the default `body_decoder`; a caller that replaces it affects HTTP 200 bodies only, never error bodies.
   * The response size limit is enforced while the body is being read.
 No automatic failover to another host: a host is chosen by the caller and stays chosen.
 """
@@ -54,7 +55,8 @@ WeightFn = Callable[[Mapping[str, str]], int]
 RETRY_STATUSES = frozenset({500, 502, 503, 504})
 # Parameters that only authenticated or private requests use. Refusing them is defence in depth: no allowlisted
 # public endpoint takes them, so a request carrying one is a bug.
-FORBIDDEN_PARAMS = frozenset({"signature", "timestamp", "recvwindow", "apikey", "api_key", "listenkey"})
+FORBIDDEN_PARAMS = frozenset({"signature", "timestamp", "recvwindow", "apikey", "api_key", "listenkey",
+                              "x_cg_demo_api_key", "x_cg_pro_api_key"})
 INVALID_SYMBOL_CODE = -1121
 _USED_WEIGHT_HEADER = "x-mbx-used-weight-1m"
 _MAX_ITERATIONS = 1_000  # a hard stop for the wait loop, whatever a broken clock does
@@ -201,6 +203,7 @@ class Transport:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,  # noqa: S311  (backoff jitter, not security)
+        body_decoder: Callable[[bytes], Any] = parse_json,  # HTTP 200 only; must raise ValueError on a bad body
     ) -> None:
         self.base_url = validate_base_url(base_url, allowed_hosts)  # a bad URL is reported first
         if not isinstance(http_transport, httpx.MockTransport):
@@ -211,6 +214,9 @@ class Transport:
                                           request_sent=False)
         if gate is not None and not isinstance(gate, RequestGate):
             raise TypeError("gate must provide check, record and finish")
+        if not callable(body_decoder):
+            raise TypeError("body_decoder must be a function that takes the response bytes")
+        self._body_decoder = body_decoder
         self._gate = gate
         self._gate_broken = False  # set when the gate could not save a restriction: no more requests
         self._endpoints = dict(endpoints)
@@ -381,10 +387,9 @@ class Transport:
                 raise ProviderUnavailable(f"deadline of {self.policy.deadline_s:g}s reached", endpoint=path)
             return response.status_code, response.headers, b"".join(chunks)
 
-    @staticmethod
-    def _decode(body: bytes, path: str) -> Any:
+    def _decode(self, body: bytes, path: str) -> Any:
         try:
-            return parse_json(body)
+            return self._body_decoder(body)
         except (ValueError, RecursionError) as exc:  # includes JSON errors, bad UTF-8 and refused floats
             raise MalformedResponse(f"not valid JSON of the documented kind ({type(exc).__name__}: {exc})"[:200],
                                     endpoint=path) from exc
