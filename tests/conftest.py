@@ -5,6 +5,7 @@ from decimal import Decimal as D
 
 import pytest
 from alembic import command
+from sqlalchemy import create_engine, inspect, text
 
 os.environ["APP_ENV"] = "test"
 
@@ -22,11 +23,29 @@ def migrate(url: str) -> str:
     return url
 
 
+# The two provider_state rows added by migration 0007. Tests may leave them restricted; the downgrade must still run.
+NEW_PROVIDER_ROWS = ("coingecko_rest_metadata", "binance_ws_notify")
+CLEAR_NEW_PROVIDER_ROWS = (
+    "UPDATE provider_state SET manual_block = false, ban_until = NULL, cooldown_until = NULL, strikes = 0, "
+    "last_restriction_kind = NULL, last_http_status = NULL, last_restriction_at = NULL, requested_wait_s = NULL, "
+    "in_flight_holder = NULL, in_flight_epoch = 0, in_flight_until = NULL "
+    "WHERE provider IN ('coingecko_rest_metadata', 'binance_ws_notify')")
+
+
 def wipe(url: str) -> None:
-    """Downgrade a validated THROWAWAY database to empty. Migration 0006 refuses to erase signal history unless told
-    to; the confirmation is given here only, after `test_postgres_url`/`validate_test_postgres_url` accepted the URL."""
+    """Downgrade a THROWAWAY database to empty. The URL is re-validated here (fail closed, before anything is touched).
+    Migrations 0006 and 0007 refuse to erase history or restrictions unless told to; both confirmations are given here
+    only, and only the two rows added by 0007 are reset (binance_spot is never touched; the migration guard stays)."""
+    validate_test_postgres_url(url, os.environ)
+    engine = create_engine(url)
+    try:
+        with engine.begin() as c:  # one short transaction; an error propagates and rolls back
+            if inspect(c).has_table("provider_state"):
+                c.execute(text(CLEAR_NEW_PROVIDER_ROWS))
+    finally:
+        engine.dispose()
     cfg = alembic_config(url)
-    cfg.cmd_opts = argparse.Namespace(x=["confirm_erase_signal_history=yes"])
+    cfg.cmd_opts = argparse.Namespace(x=["confirm_erase_signal_history=yes", "confirm_erase_network_authorization=yes"])
     command.downgrade(cfg, "base")
 
 

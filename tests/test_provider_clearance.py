@@ -152,9 +152,11 @@ def sql(engine, statement, **params):
 BLOCKED = ("UPDATE provider_state SET manual_block = true, ban_until = clock_timestamp() + interval '1 hour', "
            "cooldown_until = clock_timestamp() + interval '5 minutes', strikes = 2, last_restriction_kind = 'GEO', "
            "last_http_status = 451, last_restriction_at = clock_timestamp(), requested_wait_s = 600, "
-           "in_flight_holder = 'h1', in_flight_epoch = 5, in_flight_until = clock_timestamp() + interval '1 minute'")
+           "in_flight_holder = 'h1', in_flight_epoch = 5, in_flight_until = clock_timestamp() + interval '1 minute' "
+           "WHERE provider = 'binance_spot'")
 SNAP = ("SELECT manual_block, ban_until, cooldown_until, strikes, last_restriction_kind, last_http_status, "
-        "last_restriction_at, in_flight_holder, in_flight_epoch, in_flight_until FROM provider_state")
+        "last_restriction_at, in_flight_holder, in_flight_epoch, in_flight_until FROM provider_state "
+        "WHERE provider = 'binance_spot'")
 
 
 def test_pg_clears_only_the_block_and_writes_one_audit_row(engine):
@@ -164,7 +166,8 @@ def test_pg_clears_only_the_block_and_writes_one_audit_row(engine):
     after = sql(engine, SNAP)[0]
     assert before[0] is True and after[0] is False
     assert after[1:] == before[1:]  # ban, cooldown, strikes, history, marker and epoch untouched
-    assert sql(engine, "SELECT requested_wait_s FROM provider_state")[0][0] is None  # diagnostic only
+    assert sql(engine, "SELECT requested_wait_s FROM provider_state "
+                       "WHERE provider = 'binance_spot'")[0][0] is None  # diagnostic only
     rows = sql(engine, "SELECT id, provider, action, operator, reason, previous_manual_block, new_manual_block, "
                        "created_at <= clock_timestamp() FROM provider_state_audit")
     assert rows == [(audit_id, "binance_spot", "CLEAR_MANUAL_BLOCK", "alice", "legal review finished",
@@ -191,7 +194,7 @@ def test_pg_an_audit_failure_rolls_the_clearance_back(engine):
     try:
         with pytest.raises(ProviderGateUnavailable, match="nothing was changed"):
             call(engine)
-        assert sql(engine, "SELECT manual_block FROM provider_state")[0][0] is True
+        assert sql(engine, "SELECT manual_block FROM provider_state WHERE provider = 'binance_spot'")[0][0] is True
     finally:
         sql(engine, "ALTER TABLE provider_state_audit_hidden RENAME TO provider_state_audit")
 
@@ -210,3 +213,26 @@ def test_pg_the_audit_table_rejects_a_row_that_does_not_clear_a_block(engine):
             sql(engine, "INSERT INTO provider_state_audit (provider, action, operator, reason, created_at, "
                         "previous_manual_block, new_manual_block) VALUES ('binance_spot', 'CLEAR_MANUAL_BLOCK', 'a', "
                         "'r', clock_timestamp(), :p, :n)", p=previous, n=new)
+
+
+# --- C8d-1b: the shared throwaway-database wipe (offline; no connection is ever made) ---
+
+def test_wipe_refuses_an_unguarded_url_before_touching_anything(monkeypatch):
+    from tests import conftest
+    from tests.pg_guard import UnsafeTestDatabase
+
+    monkeypatch.delenv("TEST_POSTGRES_DISPOSABLE", raising=False)
+    monkeypatch.setattr(conftest, "create_engine", lambda *a, **k: pytest.fail("connected before the guard"))
+    for url in ("postgresql+psycopg://u:p@localhost:5432/ci", "postgresql+psycopg://u:p@db.example.com:5432/ci"):
+        with pytest.raises(UnsafeTestDatabase):
+            conftest.wipe(url)
+
+
+def test_the_wipe_resets_only_the_two_new_provider_rows():
+    from tests import conftest
+
+    sql_text = conftest.CLEAR_NEW_PROVIDER_ROWS
+    assert conftest.NEW_PROVIDER_ROWS == ("coingecko_rest_metadata", "binance_ws_notify")
+    assert all(f"'{p}'" in sql_text for p in conftest.NEW_PROVIDER_ROWS)
+    assert "binance_spot" not in sql_text and "DELETE" not in sql_text.upper()
+    assert sql_text.count("WHERE provider IN") == 1

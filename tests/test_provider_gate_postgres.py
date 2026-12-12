@@ -474,7 +474,8 @@ def test_pg_time_is_the_database_clock(engine):
     with pytest.raises(ProviderGateUnavailable):
         PostgresRequestGate(engine).check("/p")  # live by the database's clock, whatever this machine thinks
     PostgresRequestGate(engine).record(RL, 429, valid(90))
-    left = sql(engine, "SELECT extract(epoch FROM cooldown_until - clock_timestamp()) FROM provider_state")[0][0]
+    left = sql(engine, "SELECT extract(epoch FROM cooldown_until - clock_timestamp()) FROM provider_state "
+                       "WHERE provider = 'binance_spot'")[0][0]
     assert 80 < float(left) <= 90
 
 
