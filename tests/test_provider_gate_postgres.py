@@ -459,7 +459,8 @@ def test_pg_epoch_increases_for_every_new_holder(engine):
 def test_pg_an_expired_marker_is_overwritten_and_the_old_session_is_ended(engine):
     old = PostgresRequestGate(engine)
     old.check("/p")
-    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second'")
+    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second' "
+               "WHERE provider = 'binance_spot'")
     new = PostgresRequestGate(engine)
     new.check("/p")
     assert row(engine).in_flight_holder == new._holder and row(engine).in_flight_epoch == 2
@@ -470,7 +471,7 @@ def test_pg_an_expired_marker_is_overwritten_and_the_old_session_is_ended(engine
 
 def test_pg_time_is_the_database_clock(engine):
     sql(engine, "UPDATE provider_state SET in_flight_holder = 'other', in_flight_epoch = 7, "
-                "in_flight_until = clock_timestamp() + interval '1 hour'")
+                "in_flight_until = clock_timestamp() + interval '1 hour' WHERE provider = 'binance_spot'")
     with pytest.raises(ProviderGateUnavailable):
         PostgresRequestGate(engine).check("/p")  # live by the database's clock, whatever this machine thinks
     PostgresRequestGate(engine).record(RL, 429, valid(90))
@@ -506,13 +507,14 @@ def test_pg_a_ban_and_a_manual_block(engine):
 def test_pg_record_works_without_the_marker_and_after_it_expired(engine):
     gate = PostgresRequestGate(engine)
     gate.check("/p")
-    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 minute'")
+    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 minute' "
+               "WHERE provider = 'binance_spot'")
     gate.record(RL, 429, ABSENT)
     assert row(engine).strikes == 1
 
 
 def test_pg_finish_rules(engine):
-    sql(engine, "UPDATE provider_state SET strikes = 3")
+    sql(engine, "UPDATE provider_state SET strikes = 3 WHERE provider = 'binance_spot'")
     ok = PostgresRequestGate(engine)
     ok.check("/p")
     ok.finish(GateOutcome.SUCCESS)
@@ -522,10 +524,11 @@ def test_pg_finish_rules(engine):
     unknown.check("/p")
     unknown.finish(GateOutcome.UNKNOWN)
     assert row(engine).in_flight_holder == unknown._holder  # kept until it expires
-    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second', strikes = 2")
+    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second', strikes = 2 "
+               "WHERE provider = 'binance_spot'")
     late = PostgresRequestGate(engine)
     late.check("/p")
-    sql(engine, "UPDATE provider_state SET in_flight_holder = 'someone', strikes = 2")
+    sql(engine, "UPDATE provider_state SET in_flight_holder = 'someone', strikes = 2 WHERE provider = 'binance_spot'")
     late.finish(GateOutcome.SUCCESS)  # not ours any more
     r = row(engine)
     assert r.in_flight_holder == "someone" and r.strikes == 2
@@ -649,3 +652,11 @@ def test_a_failed_restriction_write_leaves_the_marker_so_a_new_session_waits(wor
         new_gate().check("/p")  # the live marker blocks a successor for one marker lifetime...
     world.now += first._ttl
     new_gate().check("/p")  # ...after which the lost restriction is simply unknown: a documented crash window
+
+
+def test_pg_binance_scoped_updates_leave_the_other_provider_rows_clear(engine):
+    sql(engine, "UPDATE provider_state SET strikes = 3, in_flight_holder = 'h', "
+                "in_flight_until = clock_timestamp() WHERE provider = 'binance_spot'")
+    assert sql(engine, "SELECT strikes FROM provider_state WHERE provider = 'binance_spot'")[0][0] == 3
+    assert sql(engine, "SELECT count(*) FROM provider_state WHERE provider <> 'binance_spot' AND (strikes <> 0 "
+                       "OR manual_block OR in_flight_holder IS NOT NULL OR in_flight_until IS NOT NULL)")[0][0] == 0
