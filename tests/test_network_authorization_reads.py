@@ -656,17 +656,48 @@ def test_pg_a_read_only_repeatable_read_transaction_refuses_a_deliberate_write(e
 def pinned(monkeypatch, concurrent):
     """Every read-only transaction of the repository reads once (its snapshot is certainly taken), then another
     connection commits `concurrent()`, then the repository continues. Records the arguments it was opened with."""
-    real, opened = txn.short_txn, []
+    real, opened, inside = txn.short_txn, [], []
 
     @contextmanager
     def wrapper(engine_, **kw):
+        if inside:  # a writer started by concurrent(): it must run on the real helper, never on this wrapper
+            with real(engine_, **kw) as s:
+                yield s
+            return
         opened.append(kw)
         with real(engine_, **kw) as s:
             s.execute(text("SELECT count(*) FROM network_authorization")).scalar_one()
-            concurrent()
+            inside.append(True)
+            try:
+                concurrent()
+            finally:
+                inside.clear()
             yield s
     monkeypatch.setattr(repo, "short_txn", wrapper)
     return opened
+
+
+def test_the_pin_wraps_only_the_read_and_a_concurrent_writer_uses_the_real_helper(monkeypatch):
+    calls, ran = [], []
+
+    class Sess:
+        def execute(self, *a, **k):
+            return SimpleNamespace(scalar_one=lambda: 0)
+
+    @contextmanager
+    def real(engine_, **kw):
+        calls.append(kw)
+        yield Sess()
+    monkeypatch.setattr(txn, "short_txn", real)
+
+    def concurrent():
+        ran.append(True)
+        with repo.short_txn(None):  # what a writer does: with the old harness this re-entered the wrapper
+            pass
+    opened = pinned(monkeypatch, concurrent)
+    with repo.short_txn(None, **RR):
+        pass
+    assert ran == [True] and opened == [RR] and calls == [RR, {}]
 
 
 def test_pg_one_status_never_mixes_facts_from_before_and_after_a_concurrent_commit(engine, monkeypatch):
