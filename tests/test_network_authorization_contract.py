@@ -399,7 +399,7 @@ def test_errors_have_fixed_messages_and_no_automatic_retry():
     names = ["UnsupportedBackend", "MissingDeployment", "WrongDeployment", "MissingPolicy", "PolicyMismatch",
              "IncompletePolicy", "MissingAuthorization", "ExpiredAuthorization", "RevokedAuthorization",
              "ActiveRestriction", "CorruptHistory", "LockTimeout", "UnknownCommitOutcome", "OperationConflict",
-             "ReconciliationIndeterminate"]
+             "ReconciliationIndeterminate", "StatementTimeout", "DatabaseUnavailable", "InternalSchemaMismatch"]
     for name in names:
         error = getattr(c, name)
         assert issubclass(error, c.AuthorizationOperationError) and str(error()) == error.message
@@ -408,6 +408,8 @@ def test_errors_have_fixed_messages_and_no_automatic_retry():
         assert all(bad not in error.message.lower() for bad in ("http", "select ", "password", "postgres://"))
     assert len({getattr(c, n).message for n in names}) == len(names)
     assert not c.LockTimeout.requires_operator and not c.ActiveRestriction.requires_operator
+    assert not c.StatementTimeout.requires_operator and not c.DatabaseUnavailable.requires_operator
+    assert c.InternalSchemaMismatch.requires_operator
     assert c.UnknownCommitOutcome.requires_operator and c.CorruptHistory.requires_operator
     assert not any(hasattr(c, n) for n in ("retry", "retryable", "RETRY"))
 
@@ -444,7 +446,28 @@ def test_the_module_is_pure_and_exposes_no_database_or_permission_surface():
                                                                   "grant", "activate_", "authorize"))}
 
 
-def test_no_other_production_module_imports_the_pure_contract_yet():
+def test_only_the_policy_repository_imports_the_pure_contract():
     users = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tradeplat").rglob("*.py")
                    if p != SOURCE and "network_authorization_contract" in p.read_text(encoding="utf-8"))
-    assert users == []
+    assert users == ["tradeplat/market_data/network_policy_repository.py"]
+
+
+def test_an_unknown_commit_can_carry_its_reference_for_reconciliation():
+    err = c.UnknownCommitOutcome().with_ref(REGISTER)
+    assert err.ref is REGISTER and str(err) == c.UnknownCommitOutcome.message
+    assert c.CorruptHistory().ref is None
+
+
+def test_snapshot_of_derives_everything_from_the_decoded_bytes():
+    got = c.snapshot_of(REGISTER)
+    assert got == snap() and got.capability == CAP.value and got.max_lifetime_s == 3600
+    with pytest.raises(nc.ContractError):
+        c.snapshot_of("x")  # type: ignore[arg-type]
+
+
+def test_public_validators_use_the_schema_limits():
+    assert c.validate_operator("a" * 64) and c.validate_reason("r" * 500) and c.validate_policy_hash("a" * 64)
+    for call, bad in ((c.validate_operator, "a" * 65), (c.validate_operator, " "), (c.validate_reason, "r" * 501),
+                      (c.validate_policy_hash, "A" * 64), (c.validate_policy_hash, 5)):
+        with pytest.raises(nc.ContractError):
+            call(bad)

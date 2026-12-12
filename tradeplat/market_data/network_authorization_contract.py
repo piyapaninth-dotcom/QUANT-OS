@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self
 
 from tradeplat.market_data.network_capabilities import (
     MAX_INT,
@@ -53,8 +53,14 @@ class AuthorizationOperationError(Exception):
     message = "authorization operation refused"
     requires_operator = True  # True: a person must act; False: the caller may try again after reading the state again
 
+    ref: object | None = None  # the operation reference of an unknown commit, for later read-only reconciliation
+
     def __init__(self) -> None:
         super().__init__(self.message)
+
+    def with_ref(self, ref: object) -> Self:
+        self.ref = ref
+        return self
 
 
 def _error(name: str, text: str, operator: bool = True) -> type[AuthorizationOperationError]:
@@ -76,6 +82,13 @@ LockTimeout = _error("LockTimeout", "a database lock could not be taken in time;
 UnknownCommitOutcome = _error("UnknownCommitOutcome", "the commit outcome is unknown: reconcile before anything else")
 OperationConflict = _error("OperationConflict", "the operation key already exists with different content")
 ReconciliationIndeterminate = _error("ReconciliationIndeterminate", "the operation outcome cannot be established")
+StatementTimeout = _error("StatementTimeout", "a database statement took too long; nothing was changed",
+                          operator=False)
+DatabaseUnavailable = _error("DatabaseUnavailable",
+                             "the database is unavailable or the operation could not complete; nothing was changed",
+                             operator=False)
+InternalSchemaMismatch = _error("InternalSchemaMismatch",
+                                "the stored schema does not match what this code expects")
 
 
 # --- field validation (exact types: no bool-as-int, no float, no coercion) ---
@@ -120,6 +133,18 @@ def _epoch(name: str, value: object) -> int:
 
 def _lifetime(value: object) -> int:
     return _int("lifetime_s", value, 1, MAX_INT)
+
+
+def validate_operator(value: object) -> str:
+    return _text("operator", value, OPERATOR_MAX)
+
+
+def validate_reason(value: object) -> str:
+    return _text("reason", value, REASON_MAX)
+
+
+def validate_policy_hash(value: object) -> str:
+    return _hash("policy_hash", value)
 
 
 def _corrupt(check: Any, *args: Any) -> None:
@@ -337,6 +362,16 @@ class StoredRevocation:
 
 
 # --- policy snapshot verification ---
+
+def snapshot_of(ref: PolicyRegisterRef) -> StoredSnapshot:
+    """The snapshot row a registration stores. Capability and lifetime come ONLY from the decoded policy bytes."""
+    if not isinstance(ref, PolicyRegisterRef):
+        raise ContractError("a policy registration reference is required")
+    policy = policy_from_canonical(ref.canonical)
+    if policy.max_lifetime_s is None:
+        raise IncompletePolicy()
+    return StoredSnapshot(ref.policy_hash, policy.capability.value, ref.canonical, policy.max_lifetime_s)
+
 
 def verify_snapshot(snap: StoredSnapshot, *, compiled_hash: str | None = None,
                     require_ready: bool = False) -> CapabilityPolicy:

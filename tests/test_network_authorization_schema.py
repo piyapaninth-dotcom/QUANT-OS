@@ -579,8 +579,17 @@ def test_an_unsupported_dialect_gets_no_tables_without_triggers():
 def test_only_the_models_file_mentions_the_new_tables_among_production_modules():
     needles = ("network_authorization", "network_deployment", "network_policy_snapshot", "NetworkAuthorizationRow",
                "NetworkDeploymentRow", "NetworkPolicySnapshotRow", "NetworkAuthorizationEventRow")
-    users = [p.name for p in (ROOT / "tradeplat").rglob("*.py") if p.name != "db.py"
-             and any(n in p.read_text(encoding="utf-8") for n in needles)]
+    snapshot_only = ("network_policy_snapshot", "NetworkPolicySnapshotRow")  # C8e-3b repository may use these
+    users = []
+    for p in (ROOT / "tradeplat").rglob("*.py"):
+        if p.name == "db.py":
+            continue
+        text, wanted = p.read_text(encoding="utf-8"), needles
+        if p.name == "network_policy_repository.py":  # the snapshot table only, plus its import of the pure contract
+            text = text.replace("network_authorization_contract", "")
+            wanted = tuple(n for n in needles if n not in snapshot_only)
+        if any(n in text for n in wanted):
+            users.append(p.name)
     assert users == []
 
 
