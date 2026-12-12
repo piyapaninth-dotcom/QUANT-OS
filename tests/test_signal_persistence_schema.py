@@ -23,6 +23,10 @@ APPEND_ONLY = ["lifecycle_policies", "signals", "signal_revisions", "signal_life
                "signal_policy_changes"]
 
 
+NETWORK = {"network_deployment", "network_policy_snapshot", "network_authorization",
+           "network_authorization_event"}  # added by 0007, after the 0006 this test is about
+
+
 def h(char: str) -> str:
     return char * 64
 
@@ -139,7 +143,9 @@ def refused(engine, table, row, match=None):
 def test_0006_follows_0005_and_is_the_only_head():
     scripts = ScriptDirectory.from_config(alembic_config())
     assert scripts.get_revision("0006").down_revision == "0005"
-    assert scripts.get_heads() == ["0006"]
+    assert scripts.get_revision("0007").down_revision == "0006"  # a later revision follows it (M2-C8d-1)
+    assert "0006" in [r.revision for r in scripts.walk_revisions()]
+    assert len(scripts.get_heads()) == 1  # the history stays linear; tests/test_migrations.py names the head
 
 
 def test_tables_and_columns_match_the_models(db):
@@ -192,7 +198,7 @@ def test_existing_tables_are_unchanged_by_0006(tmp_path):
         engine = create_engine(url)
         try:
             insp = inspect(engine)
-            names = sorted(set(insp.get_table_names()) - {"alembic_version"} - set(NEW))
+            names = sorted(set(insp.get_table_names()) - {"alembic_version"} - set(NEW) - NETWORK)
             return {t: ([(c["name"], str(c["type"]), c["nullable"]) for c in insp.get_columns(t)],
                         sorted(u["name"] for u in insp.get_unique_constraints(t)),
                         sorted(c["name"] for c in insp.get_check_constraints(t)),

@@ -44,12 +44,14 @@ def accepted(engine, sql):
 
 # --- upgrade ---
 
-def test_upgrade_creates_the_table_with_exactly_one_clear_row(engine):
+def test_upgrade_creates_the_table_with_only_clear_rows(engine):
+    # binance_spot from 0004; the two capability rows were added by 0007 (M2-C8d-1) in the same clear state.
     with engine.connect() as c:
-        rows = c.execute(ROW).all()
-        stamp = c.execute(text("SELECT updated_at FROM provider_state")).scalar()
-    assert [tuple(r) for r in rows] == [("binance_spot", False, None, None, 0, None, None, None, None, None, 0, None)]
-    assert stamp is not None
+        rows = sorted(tuple(r) for r in c.execute(ROW).all())
+        stamps = c.execute(text("SELECT updated_at FROM provider_state")).scalars().all()
+    clear = (False, None, None, 0, None, None, None, None, None, 0, None)
+    assert rows == [(name, *clear) for name in ("binance_spot", "binance_ws_notify", "coingecko_rest_metadata")]
+    assert len(stamps) == 3 and None not in stamps
 
 
 def test_columns_nullability_primary_key_and_checks(engine):
@@ -153,7 +155,7 @@ def test_restrictions_and_a_manual_block_can_be_stored_together(engine):
     accepted(engine, "UPDATE provider_state SET manual_block = TRUE, ban_until = CURRENT_TIMESTAMP, "
                      "cooldown_until = CURRENT_TIMESTAMP, strikes = 3")
     with engine.connect() as c:
-        row = c.execute(ROW).one()
+        row = c.execute(text(ROW.text + " WHERE provider = 'binance_spot'")).one()
     assert row[1] in (True, 1) and row[4] == 3 and row[2] is not None and row[3] is not None
 
 
@@ -204,7 +206,9 @@ def test_the_migration_row_is_the_allowed_provider_and_the_table_does_not_enforc
 
     with engine.connect() as c:
         names = {r[0] for r in c.execute(text("SELECT provider FROM provider_state"))}
-    assert names == set(ALLOWED_PROVIDERS)
+    # ALLOWED_PROVIDERS still holds only binance_spot: the two rows added by 0007 are storage, not yet permitted names.
+    assert set(ALLOWED_PROVIDERS) == {"binance_spot"}
+    assert names == set(ALLOWED_PROVIDERS) | {"coingecko_rest_metadata", "binance_ws_notify"}
     # The table itself accepts other names (a runtime allowlist, not a constraint, is the identity rule), so any
     # reader must go through validate_provider; migration 0004 is deliberately unchanged for this.
     accepted(engine, "INSERT INTO provider_state (provider, updated_at) VALUES ('other', CURRENT_TIMESTAMP)")
@@ -215,7 +219,7 @@ def test_the_revision_history_is_intact_and_0004_follows_0003():  # 0005 (S7) is
 
     scripts = ScriptDirectory.from_config(alembic_config())
     chain = [r.revision for r in scripts.walk_revisions()]
-    assert chain == ["0006", "0005", "0004", "0003", "0002", "0001"]
+    assert chain == ["0007", "0006", "0005", "0004", "0003", "0002", "0001"]
     assert scripts.get_revision("0004").down_revision == "0003"
 
 

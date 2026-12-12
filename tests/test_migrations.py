@@ -19,8 +19,10 @@ BASELINE_TABLES = {"audit_log", "risk_decisions", "system_state"}  # revision 00
 MARKET_TABLES = {"candles", "market_symbols", "tickers", "sync_state", "market_data_issues"}  # revision 0002
 SIGNAL_TABLES = {"lifecycle_policies", "signal_streams", "signals", "signal_revisions", "signal_lifecycle_events",
                  "signal_policy_changes"}  # revision 0006
+NETWORK_TABLES = {"network_deployment", "network_policy_snapshot", "network_authorization",
+                  "network_authorization_event"}  # revision 0007
 TABLES = (BASELINE_TABLES | MARKET_TABLES | {"worker_lease", "provider_state", "provider_state_audit"}
-          | SIGNAL_TABLES)  # 0003-0006
+          | SIGNAL_TABLES | NETWORK_TABLES)  # 0003-0007
 
 
 def tables(url):

@@ -17,6 +17,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     SmallInteger,
     String,
@@ -456,6 +457,92 @@ class SignalPolicyChangeRow(Base):
         CheckConstraint("change_no >= 1", name="change_no_positive"),
         CheckConstraint("previous_policy_id <> new_policy_id", name="policies_differ"),
         CheckConstraint("length(trim(actor)) > 0", name="actor_set"),
+        CheckConstraint("length(trim(reason)) > 0", name="reason_set"),
+    )
+
+
+# ---------- network authorization (M2-C8d-1, migration 0007) ----------
+# Storage only: nothing reads or writes these tables yet and they grant nothing. All four are append-only (triggers in
+# the migration). The capability ids are repeated here on purpose: a test checks them against the pure capability
+# contract, which no production module imports yet. The migration also holds PostgreSQL-only rules no model can express.
+NETWORK_CAPABILITIES = ("binance_rest_public", "coingecko_rest_metadata", "binance_ws_notify")
+
+
+class NetworkDeploymentRow(Base):
+    """One deployment identity generation. A rotation is a NEW row; the migration inserts none."""
+    __tablename__ = "network_deployment"
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    deployment_id: Mapped[str] = mapped_column(String(36))
+    provisioned_by: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))  # the DATABASE clock, supplied by the writer
+    __table_args__ = (
+        UniqueConstraint("deployment_id", name="uq_network_deployment_deployment_id"),
+        CheckConstraint("generation >= 1", name="generation_positive"),
+        CheckConstraint("length(deployment_id) = 36 AND deployment_id = lower(deployment_id)",
+                        name="deployment_id_shape"),
+        CheckConstraint("length(trim(provisioned_by)) > 0", name="provisioned_by_set"),
+        CheckConstraint("length(trim(reason)) > 0", name="reason_set"),
+    )
+
+
+class NetworkPolicySnapshotRow(Base):
+    """The exact canonical bytes of one capability policy, keyed by their SHA-256 (never reserialized)."""
+    __tablename__ = "network_policy_snapshot"
+    policy_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    capability: Mapped[str] = mapped_column(String(32))
+    canonical_policy: Mapped[bytes] = mapped_column(LargeBinary)
+    max_lifetime_s: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint(_hash64("policy_hash"), name="hash_shape"),
+        CheckConstraint(f"capability IN ({_sql_list(NETWORK_CAPABILITIES)})", name="capability_known"),
+        CheckConstraint("length(canonical_policy) >= 1 AND length(canonical_policy) <= 4096", name="policy_size"),
+        CheckConstraint("max_lifetime_s >= 1", name="lifetime_positive"),
+    )
+
+
+class NetworkAuthorizationRow(Base):
+    """One immutable authorization epoch for one capability. Revocation is a separate event row, never an update."""
+    __tablename__ = "network_authorization"
+    capability: Mapped[str] = mapped_column(String(32), primary_key=True)
+    epoch: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    policy_hash: Mapped[str] = mapped_column(ForeignKey("network_policy_snapshot.policy_hash"), type_=String(64))
+    deployment_id: Mapped[str] = mapped_column(ForeignKey("network_deployment.deployment_id"), type_=String(36))
+    not_before: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lifetime_s: Mapped[int] = mapped_column(Integer)
+    operator: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint(f"capability IN ({_sql_list(NETWORK_CAPABILITIES)})", name="capability_known"),
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        CheckConstraint("lifetime_s >= 1", name="lifetime_positive"),
+        CheckConstraint("expires_at > not_before", name="window_ordered"),
+        CheckConstraint("length(trim(operator)) > 0", name="operator_set"),
+        CheckConstraint("length(trim(reason)) > 0", name="reason_set"),
+    )
+
+
+class NetworkAuthorizationEventRow(Base):
+    """An append-only revocation of one exact epoch. No status column: revocation is derived from these rows."""
+    __tablename__ = "network_authorization_event"
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True,
+                                    autoincrement=True)
+    capability: Mapped[str] = mapped_column(String(32))
+    epoch: Mapped[int] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(String(16))
+    operator: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        ForeignKeyConstraint(["capability", "epoch"],
+                             ["network_authorization.capability", "network_authorization.epoch"],
+                             name="fk_network_authorization_event_capability_network_authorization"),
+        UniqueConstraint("capability", "epoch", "action", name="uq_network_authorization_event_once"),
+        CheckConstraint("action = 'REVOKE'", name="action_known"),
+        CheckConstraint("length(trim(operator)) > 0", name="operator_set"),
         CheckConstraint("length(trim(reason)) > 0", name="reason_set"),
     )
 
