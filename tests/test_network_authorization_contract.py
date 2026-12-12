@@ -455,6 +455,7 @@ def test_only_the_repositories_and_their_shared_helper_import_the_pure_contract(
     users = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tradeplat").rglob("*.py")
                    if p != SOURCE and "network_authorization_contract" in p.read_text(encoding="utf-8"))
     assert users == ["tradeplat/market_data/_network_repository_txn.py",
+                     "tradeplat/market_data/network_authorization_repository.py",
                      "tradeplat/market_data/network_deployment_repository.py",
                      "tradeplat/market_data/network_policy_repository.py"]
 

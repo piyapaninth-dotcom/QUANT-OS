@@ -582,6 +582,9 @@ def test_only_the_models_file_mentions_the_new_tables_among_production_modules()
     allowed = {  # production module -> the table names it may use (C8e-3b policy, C8e-3c deployment repository)
         "network_policy_repository.py": ("network_policy_snapshot", "NetworkPolicySnapshotRow"),
         "network_deployment_repository.py": ("network_deployment", "NetworkDeploymentRow"),
+        "network_authorization_repository.py": (  # C8e-4c activation writer: reads the facts, inserts one epoch
+            "network_authorization", "network_deployment", "network_policy_snapshot", "NetworkAuthorizationRow",
+            "NetworkAuthorizationEventRow", "NetworkDeploymentRow", "NetworkPolicySnapshotRow"),
     }
     users = []
     for p in (ROOT / "tradeplat").rglob("*.py"):
@@ -606,7 +609,7 @@ def test_no_authorization_or_gate_code_was_added():
     prod = {p.name for p in (ROOT / "tradeplat" / "market_data").rglob("*.py")}
     # the one allowed authorization-named module is the pure contract (C8e-2); any gate, factory or other is refused
     assert not {n for n in prod if "network_gate" in n or "network_factory" in n or "authorization" in n
-                if n != "network_authorization_contract.py"}
+                if n not in ("network_authorization_contract.py", "network_authorization_repository.py")}
 
 
 # ---------- PostgreSQL (CI only) ----------
