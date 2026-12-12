@@ -595,7 +595,9 @@ def test_the_migration_has_no_network_credential_or_default_identity_code():
 
 def test_no_authorization_or_gate_code_was_added():
     prod = {p.name for p in (ROOT / "tradeplat" / "market_data").rglob("*.py")}
-    assert not {n for n in prod if "network_gate" in n or "network_factory" in n or "authorization" in n}
+    # the one allowed authorization-named module is the pure contract (C8e-2); any gate, factory or other is refused
+    assert not {n for n in prod if "network_gate" in n or "network_factory" in n or "authorization" in n
+                if n != "network_authorization_contract.py"}
 
 
 # ---------- PostgreSQL (CI only) ----------

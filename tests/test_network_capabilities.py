@@ -401,8 +401,8 @@ def test_module_has_no_io_clock_randomness_or_environment() -> None:
                         "connect", "request", "get", "post", "read_text", "write_text"}
 
 
-def test_no_other_production_module_uses_the_contract_yet() -> None:
+def test_only_the_pure_authorization_contract_uses_the_contract() -> None:
     root = SOURCE.parents[2]
-    users = [p.name for p in (root / "tradeplat").rglob("*.py")
-             if p != SOURCE and "network_capabilities" in p.read_text(encoding="utf-8")]
-    assert users == []
+    users = sorted(p.relative_to(root).as_posix() for p in (root / "tradeplat").rglob("*.py")
+                   if p != SOURCE and "network_capabilities" in p.read_text(encoding="utf-8"))
+    assert users == ["tradeplat/market_data/network_authorization_contract.py"]
