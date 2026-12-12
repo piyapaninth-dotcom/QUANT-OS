@@ -319,11 +319,16 @@ def test_a_matching_row_is_found_and_a_missing_key_is_not_found():
         assert c.reconcile(ref, ()) == c.ReconciliationResult(c.Reconciled.NOT_FOUND, c.Detail.KEY_ABSENT)
 
 
+ROTATE_2 = dataclasses.replace(PROVISION, kind=c.OperationKind.DEPLOYMENT_ROTATE, intended_generation=2)
+
+
 def test_a_conflicting_key_is_distinct_from_a_missing_one():
     conflicts = [(ACTIVATE, auth(operator="mallory")), (ACTIVATE, auth(lifetime_s=60, expires_at=NOW)),
                  (ACTIVATE, auth(reason="other")), (REVOKE, revocation(reason="other")),
                  (REVOKE, revocation(operator="eve")), (PROVISION, dep(operator="eve")),
-                 (PROVISION, dep(reason="other")), (dataclasses.replace(PROVISION, intended_generation=2), dep(1)),
+                 (PROVISION, dep(reason="other")), (ROTATE_2, dep(1)),
+                 (dataclasses.replace(PROVISION, kind=c.OperationKind.DEPLOYMENT_ROTATE), dep(1)),  # wrong kind
+                 (PROVISION, dep(2)),  # a rotation row is never a provisioning
                  (REGISTER, snap(canonical_policy=b"x" + nc.policy_to_canonical(policy())))]
     for ref, row in conflicts:
         got = c.reconcile(ref, (row,))
@@ -446,10 +451,12 @@ def test_the_module_is_pure_and_exposes_no_database_or_permission_surface():
                                                                   "grant", "activate_", "authorize"))}
 
 
-def test_only_the_policy_repository_imports_the_pure_contract():
+def test_only_the_repositories_and_their_shared_helper_import_the_pure_contract():
     users = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tradeplat").rglob("*.py")
                    if p != SOURCE and "network_authorization_contract" in p.read_text(encoding="utf-8"))
-    assert users == ["tradeplat/market_data/network_policy_repository.py"]
+    assert users == ["tradeplat/market_data/_network_repository_txn.py",
+                     "tradeplat/market_data/network_deployment_repository.py",
+                     "tradeplat/market_data/network_policy_repository.py"]
 
 
 def test_an_unknown_commit_can_carry_its_reference_for_reconciliation():
@@ -471,3 +478,20 @@ def test_public_validators_use_the_schema_limits():
                       (c.validate_policy_hash, "A" * 64), (c.validate_policy_hash, 5)):
         with pytest.raises(nc.ContractError):
             call(bad)
+
+
+def test_a_deployment_reference_ties_its_kind_to_the_generation():
+    prov, rot = c.OperationKind.DEPLOYMENT_PROVISION, c.OperationKind.DEPLOYMENT_ROTATE
+    assert c.DeploymentRef(prov, D1, "a", "r", 1).intended_generation == 1
+    assert c.DeploymentRef(rot, D2, "a", "r", 2).intended_generation == 2
+    for kind, gen in ((prov, 2), (prov, 7), (rot, 1)):
+        with pytest.raises(nc.ContractError):
+            c.DeploymentRef(kind, D1, "a", "r", gen)
+    assert c.kind_fits_generation(prov, 1) and not c.kind_fits_generation(prov, 2)
+    assert c.kind_fits_generation(rot, 5) and not c.kind_fits_generation(rot, 1)
+
+
+def test_a_matching_rotation_row_reconciles_and_a_matching_provision_row_too():
+    rot = c.DeploymentRef(c.OperationKind.DEPLOYMENT_ROTATE, D2, "alice", "next")
+    assert c.reconcile(rot, (dep(2, D2, operator="alice", reason="next"),)).state is c.Reconciled.FOUND
+    assert c.reconcile(PROVISION, (dep(1),)).state is c.Reconciled.FOUND

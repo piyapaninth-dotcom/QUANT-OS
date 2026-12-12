@@ -199,6 +199,14 @@ class DeploymentRef:
         _text("reason", self.reason, REASON_MAX)
         if self.intended_generation is not None:
             _int("intended_generation", self.intended_generation, 1, MAX_INT)
+            # migration 0007 does not record the operation kind, so the kind is tied to the generation instead
+            if (self.intended_generation == 1) != (self.kind is OperationKind.DEPLOYMENT_PROVISION):
+                raise ContractError("a provision is generation 1 and a rotation is a later generation")
+
+
+def kind_fits_generation(kind: OperationKind, generation: int) -> bool:
+    """PROVISION is generation 1 only; ROTATE is any later generation."""
+    return (generation == 1) == (kind is OperationKind.DEPLOYMENT_PROVISION)
 
 
 @dataclass(frozen=True)
@@ -458,7 +466,8 @@ def _matches(ref: OperationRef, row: object) -> bool | None:
         return row.policy_hash == ref.policy_hash and row.canonical_policy == ref.canonical
     if isinstance(ref, DeploymentRef) and isinstance(row, StoredDeployment):
         return (row.deployment_id == ref.deployment_id and row.operator == ref.operator and row.reason == ref.reason
-                and ref.intended_generation in (None, row.generation))
+                and ref.intended_generation in (None, row.generation)
+                and kind_fits_generation(ref.kind, row.generation))
     if isinstance(ref, ActivationRef) and isinstance(row, StoredAuthorization):
         return (row.capability == ref.capability.value and row.epoch == ref.expected_epoch
                 and row.policy_hash == ref.policy_hash and row.deployment_id == ref.deployment_id

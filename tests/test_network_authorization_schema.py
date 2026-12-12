@@ -579,16 +579,16 @@ def test_an_unsupported_dialect_gets_no_tables_without_triggers():
 def test_only_the_models_file_mentions_the_new_tables_among_production_modules():
     needles = ("network_authorization", "network_deployment", "network_policy_snapshot", "NetworkAuthorizationRow",
                "NetworkDeploymentRow", "NetworkPolicySnapshotRow", "NetworkAuthorizationEventRow")
-    snapshot_only = ("network_policy_snapshot", "NetworkPolicySnapshotRow")  # C8e-3b repository may use these
+    allowed = {  # production module -> the table names it may use (C8e-3b policy, C8e-3c deployment repository)
+        "network_policy_repository.py": ("network_policy_snapshot", "NetworkPolicySnapshotRow"),
+        "network_deployment_repository.py": ("network_deployment", "NetworkDeploymentRow"),
+    }
     users = []
     for p in (ROOT / "tradeplat").rglob("*.py"):
         if p.name == "db.py":
             continue
-        text, wanted = p.read_text(encoding="utf-8"), needles
-        if p.name == "network_policy_repository.py":  # the snapshot table only, plus its import of the pure contract
-            text = text.replace("network_authorization_contract", "")
-            wanted = tuple(n for n in needles if n not in snapshot_only)
-        if any(n in text for n in wanted):
+        text = p.read_text(encoding="utf-8").replace("network_authorization_contract", "")  # the pure module's name
+        if any(n in text for n in needles if n not in allowed.get(p.name, ())):
             users.append(p.name)
     assert users == []
 

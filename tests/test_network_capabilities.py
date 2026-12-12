@@ -405,4 +405,5 @@ def test_only_the_pure_authorization_contract_uses_the_contract() -> None:
     root = SOURCE.parents[2]
     users = sorted(p.relative_to(root).as_posix() for p in (root / "tradeplat").rglob("*.py")
                    if p != SOURCE and "network_capabilities" in p.read_text(encoding="utf-8"))
-    assert users == ["tradeplat/market_data/network_authorization_contract.py"]
+    assert users == ["tradeplat/market_data/network_authorization_contract.py",
+                     "tradeplat/market_data/network_deployment_repository.py"]  # MAX_INT and ContractError only

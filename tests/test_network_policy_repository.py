@@ -14,6 +14,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, ProgrammingError
 
 from tests.test_network_authorization_contract import CAP, policy
+from tradeplat.market_data import _network_repository_txn as txn
 from tradeplat.market_data import network_capabilities as nc
 from tradeplat.market_data import network_policy_repository as repo
 from tradeplat.market_data import provider_gate
@@ -242,7 +243,7 @@ def dbapi(kind, sqlstate=None):
     (dbapi(OperationalError, "57P01"), DatabaseUnavailable), (dbapi(OperationalError, "25P03"), DatabaseUnavailable),
     (dbapi(DBAPIError, "XX000"), DatabaseUnavailable)])
 def test_errors_are_classified_by_sqlstate_without_leaking(exc, expected):
-    error = repo.classify(exc, committing=False)
+    error = txn.classify(exc, committing=False)
     assert type(error) is expected
     for secret in ("hunter2", "password", "alice", "/var/secret", "SELECT", "FATAL"):
         assert secret not in str(error) and secret not in repr(error)
@@ -250,11 +251,11 @@ def test_errors_are_classified_by_sqlstate_without_leaking(exc, expected):
 
 def test_after_commit_was_requested_every_database_failure_is_an_unknown_outcome():
     for state in (None, "08006", "40001", "23505", "42P01", "57014", "55P03", "XX000"):
-        assert type(repo.classify(dbapi(OperationalError, state), committing=True)) is UnknownCommitOutcome
+        assert type(txn.classify(dbapi(OperationalError, state), committing=True)) is UnknownCommitOutcome
 
 
 def test_the_timeouts_are_the_request_gates_own_values():
-    assert (repo.LOCK_TIMEOUT_MS, repo.STATEMENT_TIMEOUT_MS, repo.IDLE_IN_TRANSACTION_TIMEOUT_MS) == (
+    assert (txn.LOCK_TIMEOUT_MS, txn.STATEMENT_TIMEOUT_MS, txn.IDLE_IN_TRANSACTION_TIMEOUT_MS) == (
         provider_gate.LOCK_TIMEOUT_MS, provider_gate.STATEMENT_TIMEOUT_MS,
         provider_gate.IDLE_IN_TRANSACTION_TIMEOUT_MS)
 
@@ -453,7 +454,7 @@ def test_pg_a_database_outage_fails_closed_and_reconciles_as_indeterminate(postg
 
 
 def test_pg_a_held_conflicting_insert_makes_registration_time_out_without_changing_anything(engine, monkeypatch):
-    monkeypatch.setattr(repo, "LOCK_TIMEOUT_MS", 300)
+    monkeypatch.setattr(txn, "LOCK_TIMEOUT_MS", 300)
     r = ref()
     with engine.connect() as holder:
         insert_row(holder, r)  # uncommitted: the same primary key is held by another transaction
@@ -464,7 +465,7 @@ def test_pg_a_held_conflicting_insert_makes_registration_time_out_without_changi
 
 
 def test_pg_real_sqlstates_become_the_fixed_errors(engine, monkeypatch):
-    monkeypatch.setattr(repo, "STATEMENT_TIMEOUT_MS", 50)
+    monkeypatch.setattr(txn, "STATEMENT_TIMEOUT_MS", 50)
     with pytest.raises(StatementTimeout):
         with repo._txn(engine) as s:
             s.execute(text("SELECT pg_sleep(2)"))
