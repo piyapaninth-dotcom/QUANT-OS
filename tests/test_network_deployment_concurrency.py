@@ -38,6 +38,16 @@ def uuid_n(i: int) -> str:
     return f"123e4567-e89b-42d3-a456-4266141740{i:02d}"
 
 
+def rotation_ids(count: int, provisioned: tuple[str, ...]) -> list[str]:
+    """Fresh identities for a rotation workload. uuid_n(1..3) equal D1..D3, so the range starts at 11. A rotation
+    onto an already used identity is (correctly) refused, so a colliding fixture would fail for the wrong reason."""
+    ids = [uuid_n(i + 10) for i in range(1, count + 1)]
+    assert len(set(ids)) == count and not set(ids) & {D1, D2, D3, *provisioned}
+    for identity in ids:
+        rot(identity)  # the contract's own UUID validation
+    return ids
+
+
 # ---------- helpers ----------
 
 @pytest.fixture
@@ -307,8 +317,8 @@ def test_pg_a_bounded_mixed_workload_keeps_the_history_consistent_and_reports_de
         return go
 
     calls: list[Callable[[], object]] = []
-    for i in range(1, 7):
-        calls.append(do_rotate(engine, rot(uuid_n(i), reason=f"r{i}")))
+    for i, identity in enumerate(rotation_ids(6, (prov().deployment_id,)), start=1):
+        calls.append(do_rotate(engine, rot(identity, reason=f"r{i}")))
         calls.append(holder(i))
     results = run_together(*calls)
     rotations = results[0::2]
@@ -505,10 +515,12 @@ def test_pg_every_read_is_internally_consistent_while_rotations_commit(engine):
     done = threading.Event()
     outcomes: list[object] = []
 
+    identities = rotation_ids(8, (prov().deployment_id,))
+
     def writer() -> None:
         try:
-            for i in range(1, 9):
-                outcomes.append(capture(do_rotate(engine, rot(uuid_n(i), reason=f"r{i}"))))
+            for i, identity in enumerate(identities, start=1):
+                outcomes.append(capture(do_rotate(engine, rot(identity, reason=f"r{i}"))))
         finally:
             done.set()
 
@@ -589,3 +601,11 @@ def test_pg_the_transaction_helper_never_retries(engine):
     finally:
         event.remove(engine, "commit", boom)
     assert attempts == [1]
+
+
+def test_the_rotation_fixture_identities_are_disjoint_from_the_provisioned_ones():
+    ids = rotation_ids(8, (prov().deployment_id,))
+    assert uuid_n(1) == D1 and D1 not in ids  # the collision that made two tests fail in CI #52
+    assert len(ids) == len(set(ids)) == 8 and not {D1, D2, D3} & set(ids)
+    with pytest.raises(AssertionError):
+        rotation_ids(1, (uuid_n(11),))  # the guard itself rejects an overlap
