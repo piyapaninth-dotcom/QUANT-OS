@@ -26,12 +26,14 @@ from tradeplat.market_data.network_authorization_contract import (
     IncompletePolicy,
     InternalSchemaMismatch,
     LockTimeout,
+    MissingAuthorization,
     MissingDeployment,
     MissingPolicy,
     OperationConflict,
     OperationKind,
     PolicyMismatch,
     PolicyRegisterRef,
+    RevocationRef,
     UnknownCommitOutcome,
     UnsupportedBackend,
     WrongDeployment,
@@ -387,6 +389,140 @@ def test_an_unknown_commit_carries_the_reference_and_is_not_retried(monkeypatch)
     assert caught.value.ref is r and calls == [1]
 
 
+# ----- revocation (M2-C8e-4d-B) -----
+
+def rev(cap: Capability = CAP, epoch: int = 1, **over: object) -> RevocationRef:
+    base: dict[str, object] = dict(capability=cap, epoch=epoch, operator="bob", reason="stop")
+    base.update(over)
+    return RevocationRef(**base)  # type: ignore[arg-type]
+
+
+def revoke(monkeypatch, session, r: RevocationRef | None = None):
+    r = r or rev()
+    return use(monkeypatch, session).revoke_authorization(r, confirmation_phrase(r))
+
+
+def test_an_invalid_revocation_is_refused_before_any_database_access(monkeypatch):
+    def forbidden(*a, **k):
+        raise AssertionError("the database was touched")
+    monkeypatch.setattr(repo, "short_txn", forbidden)
+    r = NetworkAuthorizationRepository(fake_pg_engine())
+    good = rev()
+    ok = confirmation_phrase(good)
+    assert ok == f"REVOKE {CAP.value} EPOCH 1"
+    for ref_, confirm in ((ref(), phrase(ref())), ("ref", ok), (None, ok), (good, ""), (good, ok.lower()),
+                          (good, ok + " "), (good, None), (good, phrase(ref())),
+                          (good, confirmation_phrase(rev(epoch=2))),
+                          (good, confirmation_phrase(rev(Capability.BINANCE_WS_NOTIFY)))):
+        with pytest.raises(ContractError):
+            r.revoke_authorization(ref_, confirm)  # type: ignore[arg-type]
+
+
+def test_a_new_revocation_locks_then_reads_the_clock_then_reads_then_writes_and_needs_no_policy_or_deployment(
+        monkeypatch):
+    s = FakeSession(auths=[auth_row(1)], deps=[], snaps=[])  # no deployment and no policy snapshot exist
+    got = revoke(monkeypatch, s)
+    assert [e[0] for e in s.events] == ["lock", "clock", "key", "highest", "event", "insert", "audit"]
+    assert got.created and got.epoch_is_highest and not got.superseded
+    assert got.authorization.epoch == 1 and got.authorization.deployment_id == D1
+    assert (got.revocation.capability, got.revocation.epoch, got.revocation.operator, got.revocation.reason,
+            got.revocation.created_at) == (CAP.value, 1, "bob", "stop", NOW)
+
+
+def test_the_new_event_and_the_audit_row_have_exactly_the_specified_shape(monkeypatch):
+    s = FakeSession(auths=[auth_row(1)])
+    revoke(monkeypatch, s)
+    (params,) = s.inserted
+    assert params == dict(capability=CAP.value, epoch=1, action="REVOKE", operator="bob", reason="stop",
+                          created_at=NOW)
+    (audit,) = s.audits
+    assert (audit.at, audit.actor, audit.action) == (NOW, "bob", "network_authorization_revoked")
+    assert audit.detail == {"capability": CAP.value, "epoch": 1, "reason": "stop"}
+
+
+def test_an_identical_repeat_identifies_the_event_and_writes_nothing(monkeypatch):
+    s = FakeSession(auths=[auth_row(1)], revocations=[event_row(1)])
+    got = revoke(monkeypatch, s)
+    assert not got.created and got.revocation.operator == "bob" and got.revocation.reason == "stop"
+    assert [e[0] for e in s.events] == ["lock", "clock", "key", "highest", "event"]
+    assert s.inserted == [] and s.audits == []
+
+
+def test_a_conflicting_repeat_is_refused_and_writes_nothing(monkeypatch):
+    for other in (rev(reason="different"), rev(operator="carol")):
+        s = FakeSession(auths=[auth_row(1)], revocations=[event_row(1)])
+        with pytest.raises(OperationConflict):
+            revoke(monkeypatch, s, other)
+        assert s.inserted == [] and s.audits == []
+
+
+def test_a_missing_authorization_is_refused_and_writes_nothing(monkeypatch):
+    for session, r in ((FakeSession(), rev()), (FakeSession(auths=[auth_row(1)]), rev(epoch=2))):
+        with pytest.raises(MissingAuthorization):
+            revoke(monkeypatch, session, r)
+        assert session.inserted == [] and session.audits == []
+
+
+def test_an_older_epoch_is_revoked_as_superseded_and_the_newer_one_is_untouched(monkeypatch):
+    s = FakeSession(auths=[auth_row(1), auth_row(2)])
+    got = revoke(monkeypatch, s)
+    assert got.created and got.superseded and not got.epoch_is_highest and got.authorization.epoch == 1
+    assert [p["epoch"] for p in s.inserted] == [1]  # only the named epoch: no fallback, no renewal
+
+
+def test_an_expired_epoch_can_be_revoked(monkeypatch):
+    gone = auth_row(1, not_before=NOW - 3 * HOUR, expires_at=NOW - 2 * HOUR, created_at=NOW - 3 * HOUR)
+    got = revoke(monkeypatch, FakeSession(auths=[gone]))
+    assert got.created and got.authorization.expires_at < NOW
+
+
+def test_a_restriction_never_stops_a_revocation_and_the_provider_row_is_never_read(monkeypatch):
+    soon = NOW + HOUR
+    for provider in ((True, None, None), (False, soon, None), (False, None, soon), ("yes", "garbage", object()),
+                     (None, None, None)):
+        s = FakeSession(auths=[auth_row(1)], provider=provider)
+        assert revoke(monkeypatch, s).created and len(s.inserted) == 1
+
+
+def test_each_capability_locks_its_own_single_provider_row(monkeypatch):
+    for cap in Capability:
+        s = FakeSession(auths=[auth_row(1, cap)])
+        revoke(monkeypatch, s, rev(cap))
+        assert [e for e in s.events if e[0] == "lock"] == [("lock", STATE_OF[cap])]
+        assert s.inserted[0]["capability"] == cap.value
+
+
+def test_a_missing_provider_row_refuses_before_anything_else(monkeypatch):
+    s = FakeSession(auths=[auth_row(1)], missing_provider=True)
+    with pytest.raises(InternalSchemaMismatch):
+        revoke(monkeypatch, s)
+    assert s.events == [("lock", "binance_spot")] and s.inserted == [] and s.audits == []
+
+
+def test_contradictory_stored_rows_are_corrupt_and_nothing_is_written(monkeypatch):
+    other = event_row(1, Capability.BINANCE_WS_NOTIFY)  # an event of another capability under this key
+    for session in (FakeSession(auths=[auth_row(1, lifetime_s=1)]), FakeSession(auths=[auth_row(1)],
+                    revocations=[other]), FakeSession(auths=[auth_row(1, created_at=datetime(2030, 1, 1))])):
+        with pytest.raises(CorruptHistory):
+            revoke(monkeypatch, session)
+        assert session.inserted == [] and session.audits == []
+
+
+def test_a_revocation_unknown_commit_carries_the_exact_reference_and_is_not_retried(monkeypatch):
+    calls = []
+
+    @contextmanager
+    def fake(engine, *, read_only=False):
+        calls.append(1)
+        raise UnknownCommitOutcome()
+        yield  # pragma: no cover
+    monkeypatch.setattr(repo, "short_txn", fake)
+    r = rev()
+    with pytest.raises(UnknownCommitOutcome) as caught:
+        NetworkAuthorizationRepository(fake_pg_engine()).revoke_authorization(r, confirmation_phrase(r))
+    assert caught.value.ref is r and calls == [1]
+
+
 # ----- source safety -----
 
 def test_the_module_has_no_network_gate_clock_or_session_surface():
@@ -396,13 +532,17 @@ def test_the_module_has_no_network_gate_clock_or_session_surface():
                    "while ", "sleep", "datetime.now", "utcnow", "update(", "delete(", "providerstaterow"):
         assert needle not in text_, needle
     public = {n for n in dir(NetworkAuthorizationRepository) if not n.startswith("_")}
-    assert public == {"activate_authorization"}
-    sig = str(inspect.signature(NetworkAuthorizationRepository.activate_authorization))
-    assert "Session" not in sig and "Connection" not in sig and "Callable" not in sig
+    assert public == {"activate_authorization", "revoke_authorization"}
+    for name in public:
+        sig = str(inspect.signature(getattr(NetworkAuthorizationRepository, name)))
+        assert "Session" not in sig and "Connection" not in sig and "Callable" not in sig
     assert not hasattr(NetworkAuthorizationRepository(fake_pg_engine()), "engine")
-    assert dataclasses.is_dataclass(repo.ActivationResult) and repo.ActivationResult.__dataclass_params__.frozen  # type: ignore[attr-defined]
-    names = {f.name for f in dataclasses.fields(repo.ActivationResult)}
-    assert not {n for n in names if any(w in n for w in ("token", "allow", "permit", "transport", "gate", "grant"))}
+    for result in (repo.ActivationResult, repo.RevocationResult):
+        assert dataclasses.is_dataclass(result) and result.__dataclass_params__.frozen  # type: ignore[attr-defined]
+        names = {f.name for f in dataclasses.fields(result)}
+        assert not {n for n in names if any(w in n for w in ("token", "allow", "permit", "transport", "gate", "grant"))}
+    assert [f.name for f in dataclasses.fields(repo.RevocationResult)] == [
+        "authorization", "revocation", "created", "epoch_is_highest", "superseded"]
 
 
 # ---------- PostgreSQL (CI only) ----------
@@ -695,5 +835,210 @@ def test_pg_a_database_outage_fails_closed(postgres_db):
     try:
         with pytest.raises(DatabaseUnavailable):
             activate(bad, ref())
+    finally:
+        bad.dispose()
+
+
+# ---------- PostgreSQL: revocation (M2-C8e-4d-B) ----------
+
+def revoke_pg(engine, r: RevocationRef):
+    return NetworkAuthorizationRepository(engine).revoke_authorization(r, confirmation_phrase(r))
+
+
+def event_rows(engine):
+    return sql(engine, "SELECT capability, epoch, action, operator, reason, created_at "
+                       "FROM network_authorization_event ORDER BY capability, epoch")
+
+
+REVOKED_AUDIT = "SELECT actor, action, detail, at FROM audit_log WHERE action = 'network_authorization_revoked'"
+
+
+def test_pg_a_first_revocation_stores_one_event_and_one_audit_entry_and_changes_nothing_else(engine):
+    seed(engine)
+    activate(engine, ref())
+    before, base, auths = provider_rows(engine), counts(engine), auth_rows(engine)
+    got = revoke_pg(engine, rev())
+    assert got.created and got.epoch_is_highest and not got.superseded and got.authorization.epoch == 1
+    ((cap, epoch, action, who, why, created_at),) = event_rows(engine)
+    assert (cap, epoch, action, who, why) == (CAP.value, 1, "REVOKE", "bob", "stop")
+    assert created_at == got.revocation.created_at and created_at.utcoffset() == timedelta(0)
+    assert sql(engine, REVOKED_AUDIT) == [("bob", "network_authorization_revoked",
+                                          {"capability": CAP.value, "epoch": 1, "reason": "stop"}, created_at)]
+    after = counts(engine)
+    assert after["network_authorization_event"] == 1 and after["audit_log"] == base["audit_log"] + 1
+    assert after["network_authorization"] == base["network_authorization"]
+    assert auth_rows(engine) == auths and provider_rows(engine) == before  # nothing modified, no restriction touched
+    assert not {f.name for f in dataclasses.fields(got)} & {"effective", "valid", "usable", "allowed", "token"}
+
+
+def test_pg_an_identical_revocation_repeat_after_a_restart_adds_nothing_and_a_conflicting_one_is_refused(
+        engine):
+    seed(engine)
+    activate(engine, ref())
+    first = revoke_pg(engine, rev())
+    before = counts(engine)
+    fresh = create_engine(engine.url)  # a new engine: nothing is remembered in memory
+    try:
+        again = revoke_pg(fresh, rev())
+        assert not again.created and again.revocation == first.revocation and counts(engine) == before
+        for other in (rev(reason="different"), rev(operator="carol")):
+            with pytest.raises(OperationConflict):
+                revoke_pg(fresh, other)
+    finally:
+        fresh.dispose()
+    assert counts(engine) == before and len(event_rows(engine)) == 1
+
+
+def test_pg_a_missing_authorization_is_refused_and_writes_nothing(engine):
+    seed(engine)
+    before = counts(engine)
+    with pytest.raises(MissingAuthorization):
+        revoke_pg(engine, rev())  # nothing was ever activated
+    activate(engine, ref())
+    base = counts(engine)
+    with pytest.raises(MissingAuthorization):
+        revoke_pg(engine, rev(epoch=2))  # a future epoch is not an authorization
+    assert counts(engine) == base and before["network_authorization_event"] == 0 == base["network_authorization_event"]
+
+
+def test_pg_revoking_the_highest_epoch_leaves_older_ones_alone_and_a_new_epoch_is_a_new_activation(engine):
+    seed(engine)
+    activate(engine, ref())
+    activate(engine, ref(epoch=2, reason="renew"))
+    older = revoke_pg(engine, rev(epoch=1))
+    assert older.created and older.superseded and not older.epoch_is_highest
+    assert [e[1] for e in event_rows(engine)] == [1]  # the highest epoch is not revoked by revoking an older one
+    top = revoke_pg(engine, rev(epoch=2, reason="stop again"))
+    assert top.created and top.epoch_is_highest and not top.superseded
+    assert [e[1] for e in event_rows(engine)] == [1, 2] and [r[1] for r in auth_rows(engine)] == [1, 2]
+    renewed = activate(engine, ref(epoch=3, reason="again"))  # nothing is revived: only a new epoch is usable
+    assert renewed.created and renewed.revoked is False and renewed.is_highest
+    assert [e[1] for e in event_rows(engine)] == [1, 2]
+
+
+def test_pg_an_expired_epoch_can_be_revoked(engine):
+    seed(engine)
+    activate(engine, ref(lifetime_s=1))  # the shortest lifetime the schema allows: no bypass of any constraint
+    sql(engine, "SELECT pg_sleep(1.3)")
+    assert sql(engine, "SELECT clock_timestamp() > expires_at FROM network_authorization") == [(True,)]
+    assert revoke_pg(engine, rev()).created and len(event_rows(engine)) == 1
+
+
+def test_pg_a_rotated_away_authorization_can_still_be_revoked(engine):
+    seed(engine)
+    activate(engine, ref())
+    rotate(engine, D2)
+    got = revoke_pg(engine, rev())
+    assert got.created and got.authorization.deployment_id == D1 and len(event_rows(engine)) == 1
+
+
+def test_pg_a_manual_block_a_ban_and_a_cooldown_never_stop_a_revocation_and_are_never_cleared(engine):
+    seed(engine)
+    for epoch in (1, 2, 3):
+        activate(engine, ref(epoch=epoch))
+    try:
+        sql(engine, "UPDATE provider_state SET manual_block = true WHERE provider = 'binance_spot'")
+        before = provider_rows(engine)
+        assert revoke_pg(engine, rev(epoch=1)).created and provider_rows(engine) == before
+        sql(engine, "UPDATE provider_state SET manual_block = false, ban_until = now() + interval '1 hour' "
+                    "WHERE provider = 'binance_spot'")
+        before = provider_rows(engine)
+        assert revoke_pg(engine, rev(epoch=2)).created and provider_rows(engine) == before
+        sql(engine, "UPDATE provider_state SET ban_until = NULL, cooldown_until = now() + interval '1 hour' "
+                    "WHERE provider = 'binance_spot'")
+        before = provider_rows(engine)
+        assert revoke_pg(engine, rev(epoch=3)).created and provider_rows(engine) == before
+    finally:  # the test's own restriction is removed here; a failure to do so propagates
+        sql(engine, "UPDATE provider_state SET manual_block = false, ban_until = NULL, cooldown_until = NULL "
+                    "WHERE provider = 'binance_spot'")
+    assert sql(engine, f"SELECT provider FROM provider_state WHERE {NOT_PRISTINE}") == []  # noqa: S608
+    assert [e[1] for e in event_rows(engine)] == [1, 2, 3]
+
+
+def test_pg_revocation_events_are_append_only(engine):
+    seed(engine)
+    activate(engine, ref())
+    revoke_pg(engine, rev())
+    before = event_rows(engine)
+    for statement in ("UPDATE network_authorization_event SET reason = 'x'", "DELETE FROM network_authorization_event",
+                      "TRUNCATE network_authorization_event",
+                      "INSERT INTO network_authorization_event "
+                      "(capability, epoch, action, operator, reason, created_at) "
+                      "VALUES ('binance_rest_public', 1, 'REVOKE', 'x', 'x', now())",  # the key already exists
+                      "UPDATE network_authorization SET reason = 'x'", "DELETE FROM network_authorization"):
+        with pytest.raises(DBAPIError):
+            sql(engine, statement)
+    assert event_rows(engine) == before and len(auth_rows(engine)) == 1
+
+
+def test_pg_a_failed_audit_write_rolls_the_revocation_back(engine):
+    seed(engine)
+    activate(engine, ref())
+    base = counts(engine)
+    sql(engine, "ALTER TABLE audit_log RENAME TO audit_log_hidden")
+    try:
+        with pytest.raises(InternalSchemaMismatch):
+            revoke_pg(engine, rev())
+    finally:
+        sql(engine, "ALTER TABLE audit_log_hidden RENAME TO audit_log")
+    assert event_rows(engine) == [] and counts(engine) == base
+
+
+def test_pg_a_held_provider_row_makes_revocation_time_out_without_changing_anything(engine, monkeypatch):
+    seed(engine)
+    activate(engine, ref())
+    monkeypatch.setattr(txn, "LOCK_TIMEOUT_MS", 300)
+    before = counts(engine)
+    with hold(engine, "binance_spot"):
+        with pytest.raises(LockTimeout):
+            revoke_pg(engine, rev())
+    assert counts(engine) == before
+    assert revoke_pg(engine, rev()).created  # a timed-out revocation is simply repeated by the operator
+
+
+def test_pg_a_revocation_commit_that_fails_before_persisting_is_unknown_and_a_key_checked_repeat_creates_one_event(
+        engine):
+    seed(engine)
+    activate(engine, ref())
+    r = rev()
+
+    def boom(conn):
+        raise OperationalError("COMMIT", {}, Driver(None, "connection lost"))
+    event.listen(engine, "commit", boom)
+    try:
+        with pytest.raises(UnknownCommitOutcome) as caught:
+            revoke_pg(engine, r)
+    finally:
+        event.remove(engine, "commit", boom)
+    assert caught.value.ref is r and event_rows(engine) == []
+    assert revoke_pg(engine, r).created and len(event_rows(engine)) == 1  # explicit repeat of the same epoch
+
+
+def test_pg_a_revocation_whose_acknowledgement_is_lost_is_unknown_and_a_repeat_adds_no_second_event(engine,
+                                                                                                    monkeypatch):
+    seed(engine)
+    activate(engine, ref())
+    base = counts(engine)
+    r = rev()
+    real = engine.dialect.do_commit
+
+    def lost(dbapi_connection):
+        real(dbapi_connection)
+        raise OperationalError("COMMIT", {}, Driver(None, "acknowledgement lost"))
+    monkeypatch.setattr(engine.dialect, "do_commit", lost)
+    with pytest.raises(UnknownCommitOutcome) as caught:
+        revoke_pg(engine, r)
+    monkeypatch.undo()
+    assert caught.value.ref is r and len(event_rows(engine)) == 1
+    again = revoke_pg(engine, r)
+    assert not again.created and len(event_rows(engine)) == 1
+    assert counts(engine)["audit_log"] == base["audit_log"] + 1  # the repeat wrote no second audit row
+
+
+def test_pg_a_revocation_during_a_database_outage_fails_closed(postgres_db):
+    bad = create_engine(make_url(postgres_db).set(port=1), connect_args={"connect_timeout": 2})
+    try:
+        with pytest.raises(DatabaseUnavailable):
+            revoke_pg(bad, rev())
     finally:
         bad.dispose()
