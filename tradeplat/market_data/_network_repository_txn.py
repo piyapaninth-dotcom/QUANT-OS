@@ -1,8 +1,9 @@
 """Shared PostgreSQL transaction handling for the network policy and deployment repositories (M2-C8e-3c).
 
-Internal: not part of any public API. One short READ COMMITTED transaction with transaction-local timeouts, the database
-clock, and the SQLSTATE classification of failures into fixed, secret-free errors. COMMIT is only requested after every
-statement was flushed; from that moment any database failure is an UnknownCommitOutcome. Nothing here retries.
+Internal: not part of any public API. One short transaction (READ COMMITTED unless a read asks for REPEATABLE READ)
+with transaction-local timeouts, the database clock, and the SQLSTATE classification of failures into fixed, secret-free
+errors. COMMIT is only requested after every statement was flushed; from that moment any database failure is an
+UnknownCommitOutcome. Nothing here retries.
 """
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -22,11 +23,13 @@ from tradeplat.market_data.network_authorization_contract import (
     StatementTimeout,
     UnknownCommitOutcome,
 )
+from tradeplat.market_data.network_capabilities import ContractError
 
 # The established short-transaction conventions of the request gate (a test pins these to the gate's own values).
 LOCK_TIMEOUT_MS = 2_000
 STATEMENT_TIMEOUT_MS = 5_000
 IDLE_IN_TRANSACTION_TIMEOUT_MS = 10_000
+ISOLATION_LEVELS = frozenset({"READ COMMITTED", "REPEATABLE READ"})  # nothing else is ever requested
 _LOCK_STATES = frozenset({"55P03", "40P01", "40001"})  # lock timeout, deadlock, serialization: nothing was changed
 _STATEMENT_STATE = "57014"
 _UNIQUE_STATE = "23505"
@@ -56,12 +59,18 @@ def classify(exc: DBAPIError, *, committing: bool) -> AuthorizationOperationErro
 
 
 @contextmanager
-def short_txn(engine: Engine, *, read_only: bool = False) -> Iterator[Session]:
-    """One short READ COMMITTED transaction. COMMIT is only sent after everything was flushed; a DBAPI error from that
-    moment on is an unknown outcome. Nothing is retried here."""
+def short_txn(engine: Engine, *, read_only: bool = False,
+              isolation: str = "READ COMMITTED") -> Iterator[Session]:
+    """One short transaction, READ COMMITTED unless a read asks for REPEATABLE READ (one snapshot for all its reads).
+    COMMIT is only sent after everything was flushed; a DBAPI error from that moment on is an unknown outcome.
+    Nothing is retried here. The level is set before the transaction starts; the first statement below only sets
+    timeouts and the read-only flag, and no code relies on which statement takes the snapshot (every later read
+    shares it)."""
+    if not isinstance(isolation, str) or isolation not in ISOLATION_LEVELS:
+        raise ContractError("unsupported isolation level")  # before any database access
     committing = False
     try:
-        with Session(engine.execution_options(isolation_level="READ COMMITTED")) as s, s.begin():
+        with Session(engine.execution_options(isolation_level=isolation)) as s, s.begin():
             s.execute(
                 text("SELECT set_config('lock_timeout', :lock, true), set_config('statement_timeout', :stmt, true), "
                      "set_config('idle_in_transaction_session_timeout', :idle, true), "

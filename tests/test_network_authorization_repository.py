@@ -532,12 +532,14 @@ def test_the_module_has_no_network_gate_clock_or_session_surface():
                    "while ", "sleep", "datetime.now", "utcnow", "update(", "delete(", "providerstaterow"):
         assert needle not in text_, needle
     public = {n for n in dir(NetworkAuthorizationRepository) if not n.startswith("_")}
-    assert public == {"activate_authorization", "revoke_authorization"}
+    assert public == {"activate_authorization", "revoke_authorization", "read_authorization_status",
+                      "reconcile_activation", "reconcile_revocation"}
     for name in public:
         sig = str(inspect.signature(getattr(NetworkAuthorizationRepository, name)))
         assert "Session" not in sig and "Connection" not in sig and "Callable" not in sig
     assert not hasattr(NetworkAuthorizationRepository(fake_pg_engine()), "engine")
-    for result in (repo.ActivationResult, repo.RevocationResult):
+    for result in (repo.ActivationResult, repo.RevocationResult, repo.AuthorizationStatus,
+                   repo.ActivationReconciliation, repo.RevocationReconciliation):
         assert dataclasses.is_dataclass(result) and result.__dataclass_params__.frozen  # type: ignore[attr-defined]
         names = {f.name for f in dataclasses.fields(result)}
         assert not {n for n in names if any(w in n for w in ("token", "allow", "permit", "transport", "gate", "grant"))}
