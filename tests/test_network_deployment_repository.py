@@ -491,7 +491,16 @@ def test_pg_a_failed_audit_write_rolls_the_deployment_back(engine):
     assert counts(engine)["network_deployment"] == 0
 
 
+# A provider_state row that carries no restriction, marker or strike (the state the migrations insert it in).
+NOT_PRISTINE = ("manual_block IS NOT FALSE OR ban_until IS NOT NULL OR cooldown_until IS NOT NULL OR strikes <> 0 "
+                "OR requested_wait_s IS NOT NULL OR in_flight_holder IS NOT NULL OR in_flight_until IS NOT NULL "
+                "OR in_flight_epoch <> 0")
+
+
 def test_pg_a_missing_provider_row_refuses_and_is_never_created(engine):
+    # Fail, never silently reset: only a pristine row may be deleted, because it is re-inserted pristine afterwards.
+    assert sql(engine, f"SELECT provider FROM provider_state WHERE {NOT_PRISTINE}") == []  # noqa: S608
+    assert sql(engine, "SELECT count(*) FROM provider_state WHERE provider = 'coingecko_rest_metadata'") == [(1,)]
     sql(engine, "DELETE FROM provider_state WHERE provider = 'coingecko_rest_metadata'")
     try:
         with pytest.raises(InternalSchemaMismatch):
