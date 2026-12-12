@@ -609,3 +609,215 @@ def audit_history(deployments: object, snapshots: object, authorizations: object
             raise CorruptHistory()
         seen.add(key)
     return AuditReport(len(deps), len(snapshots), len(authorizations), len(revocations))
+
+
+# --- activation and revocation decisions (pure: the repository applies a plan inside its own transaction) ---
+# A plan or verdict is NOT permission. It never contains a token, a flag that allows a request, or a transport.
+
+class RestrictionState(StrEnum):
+    """The capability's own provider restriction at the database instant, as the repository derived it."""
+    CLEAR = "CLEAR"
+    COOLDOWN = "COOLDOWN"
+    BAN = "BAN"
+    MANUAL_BLOCK = "MANUAL_BLOCK"
+
+
+class PlanKind(StrEnum):
+    EXISTING = "EXISTING"  # a matching record is already stored: nothing is written
+    INSERT = "INSERT"
+
+
+@dataclass(frozen=True)
+class ActivationPlan:
+    kind: PlanKind
+    created: bool  # True only for INSERT
+    capability: Capability
+    epoch: int
+    policy_hash: str
+    deployment_id: str
+    lifetime_s: int
+    not_before: datetime
+    expires_at: datetime
+    operator: str
+    reason: str
+    restricted_now: bool  # a ban or cooldown is active (informational; never cleared here)
+    is_highest: bool
+    revoked: bool | None  # None: the supplied facts do not say (an older epoch whose revocation was not supplied)
+    deployment_current: bool  # the record is bound to the highest deployment AND the expected identity
+
+
+def _head(ref: ActivationRef, auth: object, rev: object) -> None:
+    """The highest authorization and its revocation must be well formed and belong together."""
+    if auth is not None and (not isinstance(auth, StoredAuthorization) or auth.capability != ref.capability.value):
+        raise CorruptHistory()
+    if rev is not None and (auth is None or not isinstance(rev, StoredRevocation)
+                            or (rev.capability, rev.epoch) != (auth.capability, auth.epoch)):
+        raise CorruptHistory()
+
+
+def _same_key(ref: ActivationRef, row: object, highest: object) -> StoredAuthorization | None:
+    if row is None:
+        return None
+    if (not isinstance(row, StoredAuthorization) or row.capability != ref.capability.value
+            or row.epoch != ref.expected_epoch or not isinstance(highest, StoredAuthorization)
+            or highest.epoch < row.epoch or (highest.epoch == row.epoch and highest != row)):
+        raise CorruptHistory()
+    return row
+
+
+def plan_activation(ref: ActivationRef, expected_deployment: DeploymentIdentity, compiled_policy: CapabilityPolicy,
+                    snapshot: StoredSnapshot | None, deployments: tuple[StoredDeployment, ...],
+                    existing_same_key: StoredAuthorization | None,
+                    highest_authorization: StoredAuthorization | None, highest_revocation: StoredRevocation | None,
+                    restriction: RestrictionState, now: datetime) -> ActivationPlan:
+    """Decide one activation from supplied facts. Caller mistakes raise ContractError; every other refusal is a typed
+    fixed-message error. `now` is the trusted database instant: this module never reads a clock."""
+    if (not isinstance(ref, ActivationRef) or not isinstance(expected_deployment, DeploymentIdentity)
+            or not isinstance(compiled_policy, CapabilityPolicy) or not isinstance(restriction, RestrictionState)):
+        raise ContractError("activation inputs have the wrong types")
+    _utc("now", now)
+    _head(ref, highest_authorization, highest_revocation)
+    deps = check_deployments(deployments)
+    existing = _same_key(ref, existing_same_key, highest_authorization)
+    restricted_now = restriction in (RestrictionState.COOLDOWN, RestrictionState.BAN)
+    if existing is not None:  # key first: a stored record stays identifiable after rotation, but is never revived
+        if not deps:
+            raise CorruptHistory()  # the row's foreign key means a deployment must exist
+        if not _matches(ref, existing):
+            raise OperationConflict()
+        if not isinstance(highest_authorization, StoredAuthorization):
+            raise CorruptHistory()  # unreachable after _same_key; keeps the type honest
+        is_highest = highest_authorization.epoch == existing.epoch
+        return ActivationPlan(
+            PlanKind.EXISTING, False, ref.capability, existing.epoch, existing.policy_hash, existing.deployment_id,
+            existing.lifetime_s, existing.not_before, existing.expires_at, existing.operator, existing.reason,
+            restricted_now, is_highest, (highest_revocation is not None) if is_highest else None,
+            deps[-1].deployment_id == existing.deployment_id == expected_deployment.value)
+    if ref.deployment_id != expected_deployment.value:
+        raise WrongDeployment()
+    if compiled_policy.capability is not ref.capability:
+        raise PolicyMismatch()
+    if activation_readiness(compiled_policy):
+        raise IncompletePolicy()
+    if policy_hash(compiled_policy) != ref.policy_hash:
+        raise PolicyMismatch()
+    require_expected_deployment(deps, expected_deployment)
+    if snapshot is None:
+        raise MissingPolicy()
+    stored = verify_snapshot(snapshot, compiled_hash=ref.policy_hash, require_ready=True)
+    if stored.capability is not ref.capability:
+        raise CorruptHistory()
+    if ref.lifetime_s > snapshot.max_lifetime_s:
+        raise OperationConflict()  # the caller asked for more than the stored policy allows
+    highest = highest_authorization.epoch if highest_authorization is not None else 0
+    try:
+        wanted = AuthorizationEpoch(highest + 1).value
+    except ContractError:
+        raise OperationConflict() from None  # the epoch counter is exhausted
+    if ref.expected_epoch != wanted:
+        raise OperationConflict()  # stale or gapped: the caller must read the state again
+    if restriction is RestrictionState.MANUAL_BLOCK:
+        raise ActiveRestriction()
+    try:
+        expires_at = now + timedelta(seconds=ref.lifetime_s)  # exact: microseconds are kept
+    except OverflowError:
+        raise OperationConflict() from None
+    return ActivationPlan(PlanKind.INSERT, True, ref.capability, ref.expected_epoch, ref.policy_hash,
+                          ref.deployment_id, ref.lifetime_s, now, expires_at, ref.operator, ref.reason,
+                          restricted_now, True, False, True)
+
+
+@dataclass(frozen=True)
+class RevocationPlan:
+    kind: PlanKind
+    created: bool
+    capability: Capability
+    epoch: int
+    operator: str
+    reason: str
+    epoch_is_highest: bool
+    superseded: bool  # a newer epoch exists; revoking this one does not touch it
+
+
+def plan_revocation(ref: RevocationRef, authorization: StoredAuthorization | None,
+                    existing_event: StoredRevocation | None, highest_epoch: int) -> RevocationPlan:
+    """Decide one revocation. Expired and superseded epochs may be revoked; nothing falls back to an older epoch."""
+    if not isinstance(ref, RevocationRef):
+        raise ContractError("a revocation reference is required")
+    if authorization is None:
+        raise MissingAuthorization()
+    if (not isinstance(authorization, StoredAuthorization) or authorization.capability != ref.capability.value
+            or authorization.epoch != ref.epoch or isinstance(highest_epoch, bool)
+            or not isinstance(highest_epoch, int) or highest_epoch < ref.epoch):
+        raise CorruptHistory()
+    highest = highest_epoch == ref.epoch
+    if existing_event is None:
+        return RevocationPlan(PlanKind.INSERT, True, ref.capability, ref.epoch, ref.operator, ref.reason,
+                              highest, not highest)
+    if (not isinstance(existing_event, StoredRevocation) or existing_event.capability != ref.capability.value
+            or existing_event.epoch != ref.epoch):
+        raise CorruptHistory()
+    if not _matches(ref, existing_event):
+        raise OperationConflict()
+    return RevocationPlan(PlanKind.EXISTING, False, ref.capability, ref.epoch, existing_event.operator,
+                          existing_event.reason, highest, not highest)
+
+
+class StatusCode(StrEnum):
+    EFFECTIVE = "EFFECTIVE"
+    MISSING_DEPLOYMENT = "MISSING_DEPLOYMENT"
+    WRONG_DEPLOYMENT = "WRONG_DEPLOYMENT"
+    MISSING_POLICY = "MISSING_POLICY"
+    POLICY_MISMATCH = "POLICY_MISMATCH"
+    INCOMPLETE_POLICY = "INCOMPLETE_POLICY"
+    MISSING_AUTHORIZATION = "MISSING_AUTHORIZATION"
+    NOT_YET_VALID = "NOT_YET_VALID"
+    EXPIRED = "EXPIRED"
+    REVOKED = "REVOKED"
+    ACTIVE_RESTRICTION = "ACTIVE_RESTRICTION"
+    TIME_UNAVAILABLE = "TIME_UNAVAILABLE"
+    CORRUPT_HISTORY = "CORRUPT_HISTORY"
+
+
+_STATUS_OF: MappingProxyType[type, StatusCode] = MappingProxyType({
+    MissingDeployment: StatusCode.MISSING_DEPLOYMENT, WrongDeployment: StatusCode.WRONG_DEPLOYMENT,
+    MissingPolicy: StatusCode.MISSING_POLICY, PolicyMismatch: StatusCode.POLICY_MISMATCH,
+    IncompletePolicy: StatusCode.INCOMPLETE_POLICY, MissingAuthorization: StatusCode.MISSING_AUTHORIZATION,
+    ExpiredAuthorization: StatusCode.EXPIRED, RevokedAuthorization: StatusCode.REVOKED,
+    ActiveRestriction: StatusCode.ACTIVE_RESTRICTION, CorruptHistory: StatusCode.CORRUPT_HISTORY})
+
+
+@dataclass(frozen=True)
+class StatusVerdict:
+    """Informational only: a later request must re-verify under its own lock. Never a token."""
+    code: StatusCode
+    record_exists: bool  # an authorization row is part of the facts
+    effective: bool  # that record is usable right now by the permission-critical rules
+    restricted: bool | None  # the capability's provider restriction, independent of the code (None: unknown)
+    deployment_current: bool | None  # the record is bound to the highest deployment (None: not determinable)
+
+
+def status_verdict(facts: CriticalFacts, *, expected: DeploymentIdentity, compiled_hash: str) -> StatusVerdict:
+    """Wrap verify_permission_critical into a name. Missing time or any unreadable fact is never `effective`."""
+    auth = facts.authorization if isinstance(facts, CriticalFacts) else None
+    exists = isinstance(auth, StoredAuthorization)
+    restricted = facts.restricted if isinstance(facts, CriticalFacts) and isinstance(facts.restricted, bool) else None
+    current: bool | None = None
+    if isinstance(auth, StoredAuthorization):
+        try:
+            deps = check_deployments(facts.deployments)
+            current = bool(deps) and deps[-1].deployment_id == auth.deployment_id == expected.value
+        except (AuthorizationOperationError, AttributeError, TypeError):
+            current = None
+    if isinstance(facts, CriticalFacts) and facts.now is None:
+        return StatusVerdict(StatusCode.TIME_UNAVAILABLE, exists, False, restricted, current)
+    try:
+        verify_permission_critical(facts, expected=expected, compiled_hash=compiled_hash)
+    except AuthorizationOperationError as exc:
+        code = _STATUS_OF.get(type(exc), StatusCode.CORRUPT_HISTORY)
+        if code is StatusCode.MISSING_AUTHORIZATION and exists:
+            code = StatusCode.NOT_YET_VALID  # the verifier reports "not valid yet" as no authorization
+        return StatusVerdict(code, exists, False, restricted, current)
+    except (ContractError, TypeError, ValueError, AttributeError, OverflowError):
+        return StatusVerdict(StatusCode.CORRUPT_HISTORY, exists, False, restricted, current)
+    return StatusVerdict(StatusCode.EFFECTIVE, True, True, restricted, current)

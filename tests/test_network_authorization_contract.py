@@ -495,3 +495,297 @@ def test_a_matching_rotation_row_reconciles_and_a_matching_provision_row_too():
     rot = c.DeploymentRef(c.OperationKind.DEPLOYMENT_ROTATE, D2, "alice", "next")
     assert c.reconcile(rot, (dep(2, D2, operator="alice", reason="next"),)).state is c.Reconciled.FOUND
     assert c.reconcile(PROVISION, (dep(1),)).state is c.Reconciled.FOUND
+
+
+# ---------- C8e-4b: pure activation and revocation decisions ----------
+
+R = c.RestrictionState
+EXPECTED = DeploymentIdentity(D1)
+LOW_US = datetime(2030, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
+
+
+def act_ref(cap: Capability = CAP, epoch: int = 1, **over: object) -> c.ActivationRef:
+    base: dict[str, object] = dict(capability=cap, expected_epoch=epoch, policy_hash=nc.policy_hash(policy(cap)),
+                                   deployment_id=D1, lifetime_s=3600, operator="alice", reason="go")
+    base.update(over)
+    return c.ActivationRef(**base)  # type: ignore[arg-type]
+
+
+def plan(**over: object) -> c.ActivationPlan:
+    cap = over.pop("cap", CAP)  # type: ignore[arg-type]
+    base: dict[str, object] = dict(
+        ref=act_ref(cap), expected_deployment=EXPECTED, compiled_policy=policy(cap), snapshot=snap(policy(cap)),
+        deployments=(dep(),), existing_same_key=None, highest_authorization=None, highest_revocation=None,
+        restriction=R.CLEAR, now=NOW)
+    base.update(over)
+    return c.plan_activation(**base)  # type: ignore[arg-type]
+
+
+def stored(cap: Capability = CAP, epoch: int = 1, **over: object) -> c.StoredAuthorization:
+    base: dict[str, object] = dict(capability=cap.value, policy_hash=nc.policy_hash(policy(cap)))
+    return auth(epoch, **{**base, **over})
+
+
+@pytest.mark.parametrize("cap", list(Capability))
+def test_first_activation_plans_an_insert_for_every_capability(cap):
+    got = plan(cap=cap, now=LOW_US)
+    assert (got.kind, got.created, got.epoch, got.capability) == (c.PlanKind.INSERT, True, 1, cap)
+    assert got.not_before == LOW_US and got.expires_at == LOW_US + timedelta(seconds=3600)
+    assert (got.is_highest, got.revoked, got.deployment_current, got.restricted_now) == (True, False, True, False)
+
+
+def test_exact_microsecond_arithmetic_and_no_clock():
+    got = plan(now=LOW_US, ref=act_ref(lifetime_s=1))
+    assert got.expires_at - got.not_before == timedelta(seconds=1) and got.expires_at.microsecond == 123456
+    with pytest.raises(nc.ContractError):
+        plan(now=datetime(2030, 1, 1))
+    with pytest.raises(nc.ContractError):
+        plan(now=datetime(2030, 1, 1, tzinfo=timezone(timedelta(hours=1))))
+    with pytest.raises(nc.ContractError):
+        plan(now="2030")
+
+
+def test_second_activation_is_epoch_two_after_any_state_of_the_first():
+    for rev in (None, revocation(1)):
+        got = plan(ref=act_ref(epoch=2), highest_authorization=auth(1), highest_revocation=rev)
+        assert got.kind is c.PlanKind.INSERT and got.epoch == 2
+    expired = auth(1, not_before=NOW - timedelta(days=2), expires_at=NOW - timedelta(days=1) + timedelta(seconds=0),
+                   lifetime_s=86400)
+    assert plan(ref=act_ref(epoch=2), highest_authorization=expired).epoch == 2
+
+
+@pytest.mark.parametrize("epoch,highest", [(1, 1), (2, 2), (3, 1), (1, 2), (5, None), (2, None)])
+def test_stale_or_gapped_epochs_conflict(epoch, highest):
+    kw = {} if highest is None else {"highest_authorization": auth(highest)}
+    with pytest.raises(c.OperationConflict):
+        plan(ref=act_ref(epoch=epoch), **kw)
+
+
+def test_epoch_overflow_conflicts():
+    top = 2**63 - 1
+    with pytest.raises(c.OperationConflict):
+        plan(ref=act_ref(epoch=top), highest_authorization=auth(top))
+    assert plan(ref=act_ref(epoch=top), highest_authorization=auth(top - 1)).epoch == top
+
+
+def test_lifetime_ceiling_is_the_stored_maximum():
+    assert plan(ref=act_ref(lifetime_s=3600)).lifetime_s == 3600
+    with pytest.raises(c.OperationConflict):
+        plan(ref=act_ref(lifetime_s=3601))
+    with pytest.raises(nc.ContractError):
+        act_ref(lifetime_s=0)
+
+
+def test_a_date_beyond_the_calendar_conflicts():
+    with pytest.raises(c.OperationConflict):
+        plan(now=datetime(9999, 12, 31, 23, 59, tzinfo=UTC))
+
+
+def test_deployment_facts():
+    with pytest.raises(c.MissingDeployment):
+        plan(deployments=())
+    with pytest.raises(c.WrongDeployment):
+        plan(deployments=(dep(1, D1), dep(2, D2)))  # highest is D2, expected D1
+    with pytest.raises(c.WrongDeployment):
+        plan(expected_deployment=DeploymentIdentity(D2))  # ref names D1
+    with pytest.raises(c.CorruptHistory):
+        plan(deployments=(dep(2, D1), dep(1, D2)))
+    with pytest.raises(nc.ContractError):
+        plan(expected_deployment=D1)
+
+
+def test_policy_facts():
+    with pytest.raises(c.MissingPolicy):
+        plan(snapshot=None)
+    other = policy(hosts=("b.example.test",))
+    with pytest.raises(c.PolicyMismatch):
+        plan(compiled_policy=other)  # compiled hash differs from ref.policy_hash
+    with pytest.raises(c.PolicyMismatch):
+        plan(snapshot=snap(other))  # stored snapshot is another policy
+    with pytest.raises(c.PolicyMismatch):
+        plan(compiled_policy=policy(Capability.COINGECKO_REST_METADATA))
+    bare = policy(budget_per_min=None)
+    with pytest.raises(c.IncompletePolicy):
+        plan(compiled_policy=bare)
+    with pytest.raises(c.CorruptHistory):
+        plan(snapshot=snap(policy_hash="0" * 64))  # bytes do not hash to the stored hash
+    with pytest.raises(nc.ContractError):
+        plan(compiled_policy="policy")
+    with pytest.raises(nc.ContractError):
+        plan(ref="ref")
+
+
+def test_corrupt_highest_authorization_blocks_a_new_epoch():
+    with pytest.raises(c.CorruptHistory):
+        plan(ref=act_ref(epoch=2), highest_authorization=auth(1, capability=Capability.BINANCE_WS_NOTIFY.value))
+    with pytest.raises(c.CorruptHistory):
+        plan(ref=act_ref(epoch=2), highest_authorization="row")
+    with pytest.raises(c.CorruptHistory):
+        plan(ref=act_ref(epoch=2), highest_authorization=auth(1), highest_revocation=revocation(2))
+    with pytest.raises(c.CorruptHistory):
+        plan(highest_revocation=revocation(1))  # a revocation without an authorization
+    with pytest.raises(c.CorruptHistory):
+        c.StoredAuthorization(**{**dataclasses.asdict(auth()), "lifetime_s": 1})  # window disagrees with lifetime
+
+
+def test_restrictions_manual_refuses_ban_and_cooldown_inform():
+    with pytest.raises(c.ActiveRestriction):
+        plan(restriction=R.MANUAL_BLOCK)
+    assert plan(restriction=R.BAN).restricted_now is True and plan(restriction=R.COOLDOWN).restricted_now is True
+    assert plan(restriction=R.CLEAR).restricted_now is False
+    with pytest.raises(nc.ContractError):
+        plan(restriction="CLEAR")
+
+
+def test_existing_matching_record_is_returned_even_during_manual_block():
+    row = stored()
+    got = plan(existing_same_key=row, highest_authorization=row, restriction=R.MANUAL_BLOCK)
+    assert (got.kind, got.created, got.not_before, got.expires_at) == (c.PlanKind.EXISTING, False, row.not_before,
+                                                                    row.expires_at)
+    assert got.is_highest and got.revoked is False and got.deployment_current and not got.restricted_now
+    assert plan(existing_same_key=row, highest_authorization=row, highest_revocation=revocation(1)).revoked is True
+
+
+@pytest.mark.parametrize("field,value", [("policy_hash", "1" * 64), ("deployment_id", D2), ("lifetime_s", 1800),
+                                         ("operator", "carol"), ("reason", "other")])
+def test_existing_key_with_any_difference_conflicts(field, value):
+    row = stored(**{field: value, **({"expires_at": NOW - timedelta(minutes=1) + timedelta(seconds=1800)}
+                                     if field == "lifetime_s" else {})})
+    with pytest.raises(c.OperationConflict):
+        plan(existing_same_key=row, highest_authorization=row)
+
+
+def test_historical_matching_record_after_rotation_is_not_current_and_not_revived():
+    row = stored()
+    got = plan(existing_same_key=row, highest_authorization=row, deployments=(dep(1, D1), dep(2, D2)),
+               expected_deployment=DeploymentIdentity(D2))
+    assert got.kind is c.PlanKind.EXISTING and got.deployment_current is False and not got.created
+    # a NEW epoch for the old deployment is refused
+    with pytest.raises(c.WrongDeployment):
+        plan(ref=act_ref(epoch=2), highest_authorization=row, deployments=(dep(1, D1), dep(2, D2)),
+             expected_deployment=DeploymentIdentity(D2))
+
+
+def test_existing_key_that_is_superseded_reports_it_without_a_new_epoch():
+    old, new = stored(epoch=1), stored(epoch=2)
+    got = plan(ref=act_ref(epoch=1), existing_same_key=old, highest_authorization=new)
+    assert got.kind is c.PlanKind.EXISTING and got.is_highest is False and got.revoked is None
+
+
+def test_existing_key_inconsistencies_are_corrupt_never_repaired():
+    row = stored()
+    with pytest.raises(c.CorruptHistory):
+        plan(existing_same_key=row)  # no highest supplied
+    with pytest.raises(c.CorruptHistory):
+        plan(existing_same_key=row, highest_authorization=stored(epoch=1, operator="zed"))  # same epoch, other row
+    with pytest.raises(c.CorruptHistory):
+        plan(ref=act_ref(epoch=2), existing_same_key=stored(epoch=2), highest_authorization=stored(epoch=1))
+    with pytest.raises(c.CorruptHistory):
+        plan(existing_same_key=stored(epoch=2), highest_authorization=stored(epoch=2))  # key epoch differs
+    with pytest.raises(c.CorruptHistory):
+        plan(existing_same_key=row, highest_authorization=row, deployments=())
+
+
+def test_plans_are_deterministic_frozen_and_carry_no_permission():
+    assert plan() == plan()
+    got = plan()
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        got.epoch = 9  # type: ignore[misc]
+    names = {f.name for f in dataclasses.fields(c.ActivationPlan)} | {f.name for f in dataclasses.fields(
+        c.RevocationPlan)} | {f.name for f in dataclasses.fields(c.StatusVerdict)}
+    assert not {n for n in names if any(w in n for w in ("token", "allow", "permit", "transport", "gate", "grant"))}
+
+
+# ----- revocation -----
+
+def test_revoking_current_older_and_expired_epochs():
+    cur = c.plan_revocation(REVOKE, auth(1), None, 1)
+    assert (cur.kind, cur.created, cur.epoch_is_highest, cur.superseded) == (c.PlanKind.INSERT, True, True, False)
+    old = c.plan_revocation(REVOKE, auth(1), None, 2)
+    assert old.created and not old.epoch_is_highest and old.superseded
+    expired = auth(1, not_before=NOW - timedelta(days=2), expires_at=NOW - timedelta(days=2) + timedelta(seconds=60),
+                   lifetime_s=60)
+    assert c.plan_revocation(REVOKE, expired, None, 1).created
+
+
+def test_revocation_repeat_conflict_and_missing():
+    same = c.plan_revocation(REVOKE, auth(1), revocation(1), 1)
+    assert same.kind is c.PlanKind.EXISTING and not same.created
+    with pytest.raises(c.OperationConflict):
+        c.plan_revocation(REVOKE, auth(1), revocation(1, operator="carol"), 1)
+    with pytest.raises(c.OperationConflict):
+        c.plan_revocation(REVOKE, auth(1), revocation(1, reason="other"), 1)
+    with pytest.raises(c.MissingAuthorization):
+        c.plan_revocation(REVOKE, None, None, 1)
+    with pytest.raises(nc.ContractError):
+        c.plan_revocation("ref", auth(1), None, 1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("a,e,h", [
+    (auth(2), None, 2), (auth(1, capability=Capability.BINANCE_WS_NOTIFY.value), None, 1),
+    (auth(1), revocation(2), 1), (auth(1), None, 0), (auth(1), None, True), ("row", None, 1)])
+def test_revocation_inconsistent_facts_are_corrupt(a, e, h):
+    with pytest.raises(c.CorruptHistory):
+        c.plan_revocation(REVOKE, a, e, h)
+
+
+def test_revoking_an_older_epoch_leaves_the_newer_one_effective():
+    c.plan_revocation(REVOKE, auth(1), None, 2)
+    newer = c.status_verdict(critical(authorization=auth(2), revocation=None), expected=EXPECTED,
+                             compiled_hash=nc.policy_hash(policy()))
+    assert newer.code is c.StatusCode.EFFECTIVE
+
+
+# ----- status verdict -----
+
+def verdict(**over: object) -> c.StatusVerdict:
+    return c.status_verdict(critical(**over), expected=EXPECTED, compiled_hash=nc.policy_hash(policy()))
+
+
+def test_status_distinguishes_every_cause():
+    cases = [({}, c.StatusCode.EFFECTIVE), ({"authorization": None}, c.StatusCode.MISSING_AUTHORIZATION),
+             ({"snapshot": None}, c.StatusCode.MISSING_POLICY), ({"deployments": ()}, c.StatusCode.MISSING_DEPLOYMENT),
+             ({"deployments": (dep(1), dep(2, D2))}, c.StatusCode.WRONG_DEPLOYMENT),
+             ({"snapshot": snap(policy(hosts=("b.example.test",)))}, c.StatusCode.POLICY_MISMATCH),
+             ({"authorization": auth(not_before=NOW + timedelta(seconds=1), expires_at=NOW + timedelta(hours=1)
+                                     + timedelta(seconds=1))}, c.StatusCode.NOT_YET_VALID),
+             ({"authorization": auth(expires_at=NOW, not_before=NOW - timedelta(hours=1))}, c.StatusCode.EXPIRED),
+             ({"revocation": revocation(1)}, c.StatusCode.REVOKED),
+             ({"restricted": True}, c.StatusCode.ACTIVE_RESTRICTION),
+             ({"snapshot": snap(policy_hash="0" * 64)}, c.StatusCode.CORRUPT_HISTORY),
+             ({"now": None}, c.StatusCode.TIME_UNAVAILABLE)]
+    for over, code in cases:
+        got = verdict(**over)
+        assert got.code is code and got.effective is (code is c.StatusCode.EFFECTIVE), over
+
+
+def test_status_keeps_record_restriction_and_deployment_facts_separate():
+    got = verdict(restricted=True)
+    assert got.record_exists and not got.effective and got.restricted is True and got.deployment_current is True
+    got = verdict(deployments=(dep(1), dep(2, D2)))
+    assert got.record_exists and got.deployment_current is False and got.restricted is False
+    assert verdict(authorization=None).record_exists is False
+    assert verdict(now=None).record_exists is True
+
+
+def test_status_expiry_boundary_is_exclusive():
+    last = NOW + timedelta(microseconds=1)
+    assert verdict(authorization=auth(expires_at=last, not_before=last - timedelta(hours=1),
+                                      lifetime_s=3600)).effective
+    assert verdict(authorization=auth(expires_at=NOW, not_before=NOW - timedelta(hours=1))).code is c.StatusCode.EXPIRED
+    assert verdict(authorization=auth(not_before=NOW, expires_at=NOW + timedelta(hours=1))).effective
+
+
+def test_status_garbage_is_corrupt_not_a_crash():
+    got = c.status_verdict("facts", expected=EXPECTED, compiled_hash="x")  # type: ignore[arg-type]
+    assert got.code is c.StatusCode.CORRUPT_HISTORY and not got.effective and not got.record_exists
+
+
+@pytest.mark.parametrize("bad_snapshot", [None, snap(policy(hosts=("b.example.test",))), snap(policy_hash="0" * 64)])
+def test_existing_record_is_identified_without_a_usable_snapshot_and_never_called_effective(bad_snapshot):
+    row = stored()
+    got = plan(existing_same_key=row, highest_authorization=row, snapshot=bad_snapshot)
+    assert got.kind is c.PlanKind.EXISTING and not got.created
+    assert not {f.name for f in dataclasses.fields(c.ActivationPlan)} & {"effective", "valid", "usable"}
+    verdict_now = verdict(snapshot=bad_snapshot, authorization=row)
+    assert verdict_now.record_exists and not verdict_now.effective
