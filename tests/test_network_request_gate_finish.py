@@ -505,10 +505,12 @@ def test_pg_strikes_reset_only_on_a_clean_success(engine):
     gate2 = seeded(engine, strikes=3)
     gate2.finish(BAD)
     assert strikes(engine) == 3
-    sql(engine, "UPDATE provider_state SET in_flight_holder = NULL, in_flight_until = NULL")
+    sql(engine, "UPDATE provider_state SET in_flight_holder = NULL, in_flight_until = NULL "
+        "WHERE provider = 'binance_spot'")
     gate3 = live(engine, holder_id=HOLDER)
     gate3.check(PATH)
-    sql(engine, "UPDATE provider_state SET cooldown_until = clock_timestamp() + interval '5 minutes', strikes = 3")
+    sql(engine, "UPDATE provider_state SET cooldown_until = clock_timestamp() + interval '5 minutes', strikes = 3 "
+        "WHERE provider = 'binance_spot'")
     before = sql(engine, "SELECT manual_block, ban_until, cooldown_until, strikes FROM provider_state "
                          "WHERE provider = 'binance_spot'")
     gate3.finish(OK)
@@ -528,7 +530,8 @@ def test_pg_finish_after_revocation_rotation_and_a_late_record(engine):
 
 def test_pg_finish_after_a_lost_marker_and_after_a_broken_session(engine):
     gate = seeded(engine)
-    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second'")
+    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second' "
+        "WHERE provider = 'binance_spot'")
     new = live(engine, holder_id=OTHER)
     new.check(PATH)
     with pytest.raises(SessionLost):
@@ -536,7 +539,8 @@ def test_pg_finish_after_a_lost_marker_and_after_a_broken_session(engine):
     gate.finish(OK)
     assert gate.finish_status is S.NOT_OWNED and marker(engine)[:2] == (OTHER, 2)
     broken = live(engine, holder_id=HOLDER)
-    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second'")
+    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second' "
+        "WHERE provider = 'binance_spot'")
     broken.check(PATH)
     with failing_commit(engine), pytest.raises(ProviderGateUnavailable):
         broken.record(RestrictionKind.RATE_LIMIT, 429, ABSENT)
@@ -602,7 +606,8 @@ def test_pg_two_concurrent_finishes_release_once_and_a_replaced_marker_is_not_cl
 
 def test_pg_finish_against_a_concurrent_takeover_never_clears_the_new_holder(engine):
     old = seeded(engine)
-    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second'")
+    sql(engine, "UPDATE provider_state SET in_flight_until = clock_timestamp() - interval '1 second' "
+        "WHERE provider = 'binance_spot'")
     new = live(engine, holder_id=OTHER)
     new.check(PATH)
     old.finish(OK)
