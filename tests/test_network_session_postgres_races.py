@@ -18,9 +18,10 @@ production source, not yet run on PostgreSQL), ASSUMED (neither).
 import ast
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 
 from tests.test_network_authorization_concurrency import check_history
@@ -39,12 +40,19 @@ from tests.test_network_request_gate_concurrency import authorized_everywhere, r
 from tests.test_network_request_gate_record import restriction
 from tests.test_network_session_postgres import clean, expire, get, opened
 from tests.test_network_session_postgres_faults import observer  # noqa: F401  (a fixture)
+from tests.test_network_session_requests import Call, Hold
 from tradeplat.market_data.network_permission_contract import PermissionRefusalCode as Code
 from tradeplat.market_data.network_request_gate import CapabilityGateRefused, GateFinishStatus
 from tradeplat.market_data.network_session import SessionClosed
 from tradeplat.market_data.network_session_state import BreakReason, SessionPhase
 from tradeplat.market_data.provider_state import SessionLost
-from tradeplat.market_data.providers.base import GeoRestricted, ProviderGateUnavailable
+from tradeplat.market_data.providers.base import (
+    GeoRestricted,
+    ProviderBanned,
+    ProviderError,
+    ProviderGateUnavailable,
+    RateLimited,
+)
 
 S = GateFinishStatus
 SPOT = "binance_spot"
@@ -56,8 +64,8 @@ PRODUCTION = HERE.parents[1] / "tradeplat"
 
 def test_this_module_neither_sleeps_nor_names_a_real_host_or_a_real_transport():
     source = HERE.read_text(encoding="utf-8")
-    for needle in ("sle" + "ep(", "soc" + "ket", "req" + "uests", "url" + "lib", "HTTP" + "Transport(",
-                   "binance" + ".com", "coin" + "gecko.com"):
+    for needle in ("sle" + "ep(", "soc" + "ket", "import req" + "uests", "from req" + "uests",
+                   "url" + "lib", "HTTP" + "Transport(", "binance" + ".com", "coin" + "gecko.com"):
         assert needle not in source, needle  # ordering comes from the lock queue, never from a pause
 
 
@@ -289,4 +297,226 @@ def test_pg_a_request_racing_a_manual_block_is_sent_only_if_its_check_committed_
         # the deliberate change is undone here, not only by the fixture's final reset (provider-scoped)
         sql(engine, "UPDATE provider_state SET manual_block = false WHERE provider = 'binance_spot'")
     assert tuple(restriction(observer))[:4] == (False, None, None, 0)
+    invariants(observer)
+
+
+# ======================= record and finish races (C8f-D-C-C-C-B) =======================
+# The handler is held by an Event, so the order "check, then the change, then the record" is fixed by construction and
+# needs no race. Only the finish tests use race(), and they accept every serialization the persisted state allows.
+
+def reply(status, retry=None):
+    headers = {"Retry-After": str(retry)} if retry else {}
+    return lambda _request: httpx.Response(status, headers=headers)
+
+
+def bad(_request):
+    return httpx.Response(400, json={"code": -1, "msg": "bad"})  # a FAILED aggregate: a later finish really releases
+
+
+@contextmanager
+def started(session, hold):
+    """A request on its own thread, parked inside the handler (after its committed check). The hold is always
+    released and the thread always joined, so a failing test never leaves a thread or a connection behind."""
+    call = Call(lambda: get(session))
+    call.start()
+    try:
+        assert hold.entered.wait(10)
+        yield call
+    finally:
+        hold.release.set()
+        call.finish()
+
+
+def change_of(kind, engine):
+    return (lambda: revoke_pg(engine, rev())) if kind == "revocation" else (lambda: rotate(engine, D2))
+
+
+def change_committed(observer, kind):
+    if kind == "revocation":
+        assert sql(observer, "SELECT capability, epoch FROM network_authorization_event") == [(CAP.value, 1)]
+    else:
+        assert sorted(int(str(r[0])) for r in sql(observer, "SELECT generation FROM network_deployment")) == [1, 2]
+
+
+def restore_block(engine):
+    sql(engine, "UPDATE provider_state SET manual_block = false WHERE provider = 'binance_spot'")
+
+
+@pytest.mark.parametrize(("status", "retry", "exc", "kind", "code"), [
+    (429, 90, RateLimited, "revocation", Code.REVOKED),
+    (418, None, ProviderBanned, "rotation", Code.WRONG_DEPLOYMENT),
+], ids=["429_after_revocation", "418_after_rotation"])
+def test_pg_a_restriction_is_saved_even_when_authorization_changed_while_the_request_was_in_flight(
+        engine, observer, status, retry, exc, kind, code):
+    prepare(engine)
+    hold = Hold(reply(status, retry))
+    with opened(engine, hold) as (session, wire):
+        with started(session, hold) as call:
+            held = marker(observer)
+            assert held[0] == holder_of(session)
+            change_of(kind, engine)()  # committed while the handler is parked: nothing blocks it
+        change_committed(observer, kind)
+        assert type(call.error) is exc and call.error.request_sent is True  # CI-PROVEN gate level: record needs no auth
+        _manual, ban, cooldown, strikes, *_ = restriction(observer)
+        assert strikes == 1 and (cooldown if status == 429 else ban) is not None
+        assert marker(observer) == held  # record never touches ownership
+        sent = len(wire.calls)
+        with pytest.raises(CapabilityGateRefused) as later:  # SOURCE: the verifier names the authorization first
+            get(session)
+        assert later.value.code is code and len(wire.calls) == sent
+    invariants(observer)
+
+
+def test_pg_a_451_keeps_the_manual_block_added_meanwhile_and_adds_no_strike(engine, observer):
+    prepare(engine)
+    hold = Hold(reply(451))
+    try:
+        with opened(engine, hold) as (session, wire):
+            with started(session, hold) as call:
+                held = marker(observer)
+                sql(engine, "UPDATE provider_state SET manual_block = true WHERE provider = 'binance_spot'")
+            assert type(call.error) is GeoRestricted and call.error.request_sent is True
+            row = restriction(observer)
+            assert row[0] is True and row[3] == 0 and marker(observer) == held  # D-C-B: a 451 adds no strike
+            sent = len(wire.calls)
+            with pytest.raises(GeoRestricted):
+                get(session)
+            assert len(wire.calls) == sent
+    finally:
+        restore_block(engine)
+    assert restriction(observer)[0] is False and restriction(observer)[3] == 0
+    invariants(observer)
+
+
+def test_pg_two_overlapping_429s_count_one_episode_and_the_longer_wait_survives(engine, observer):
+    prepare(engine)
+    slow, fast = Hold(reply(429, 60)), Hold(reply(429, 600))
+    with opened(engine, slow) as (a, wa), opened(engine, fast) as (b, wb):
+        with started(a, slow) as call_a:
+            expire(engine)  # a's marker is gone: b takes over while a's request is still on the wire
+            with started(b, fast) as call_b:
+                held = marker(observer)
+                assert held[0] == holder_of(b) and held[1] == 2
+                slow.release.set()
+                fast.release.set()  # both records now run; which commits first is read back, never assumed
+        assert type(call_a.error) is RateLimited and type(call_b.error) is RateLimited
+        assert call_a.error.request_sent is True and call_b.error.request_sent is True
+        assert restriction(observer)[3] == 1  # CI-PROVEN gate level: one episode, one strike
+        assert sql(observer, "SELECT cooldown_until > clock_timestamp() + interval '400 seconds' FROM provider_state "
+                             "WHERE provider = 'binance_spot'") == [(True,)]  # ASSUMED: 600 s is not clamped below 400
+        assert marker(observer) == held  # neither record changed ownership
+        sent = (len(wa.calls), len(wb.calls))
+        for session in (a, b):
+            with pytest.raises(RateLimited) as refused:
+                get(session)
+            assert type(refused.value) is RateLimited and refused.value.request_sent is False
+        assert (len(wa.calls), len(wb.calls)) == sent
+    invariants(observer)
+
+
+def test_pg_a_displaced_holder_still_records_its_429_without_touching_the_new_holders_marker(engine, observer):
+    prepare(engine)
+    hold = Hold(reply(429, 90))
+    with opened(engine, hold) as (old, _wo), opened(engine) as (new, wn):
+        with started(old, hold) as call:
+            expire(engine)
+            assert get(new).status == 200 and wn.calls == [PATH]
+            held = marker(observer)
+            assert held[0] == holder_of(new) and held[1] == 2
+        assert type(call.error) is RateLimited and call.error.request_sent is True  # CI-PROVEN gate level
+        assert restriction(observer)[3] == 1 and marker(observer) == held
+        with pytest.raises(RateLimited) as refused:  # the new holder is now refused by the restriction, correctly
+            get(new)
+        assert type(refused.value) is RateLimited and refused.value.request_sent is False
+        assert wn.calls == [PATH]
+    invariants(observer)
+
+
+# ---------- finish races: a FAILED aggregate (HTTP 400) makes close() really try to release ----------
+
+def failed_once(session):
+    with pytest.raises(ProviderError):
+        get(session)
+    assert marker_held(session)
+
+
+def marker_held(session):
+    return session._gate.ended is False  # SOURCE: a 400 leaves the gate usable and the marker in place
+
+
+def test_pg_finish_of_an_already_expired_marker_is_not_owned_in_either_order(engine, observer):
+    prepare(engine)
+    with opened(engine, bad) as (old, _wo), opened(engine) as (new, wn):
+        failed_once(old)
+        expire(engine)
+        out = race(engine, [old.close, lambda: get(new)])
+        assert out[0] is None and not isinstance(out[1], Exception) and wn.calls == [PATH]
+        assert old.finish_status is S.NOT_OWNED  # CI-PROVEN gate level, whichever serialization happened
+        held = marker(observer)
+        assert held[0] == holder_of(new) and held[1] == 2  # the new holder's marker is intact
+    invariants(observer)
+
+
+def test_pg_finish_of_a_live_marker_raced_by_a_foreign_session_always_releases(engine, observer):
+    prepare(engine)
+    with opened(engine, bad) as (owner, _wo), opened(engine) as (other, wn):
+        failed_once(owner)
+        out = race(engine, [owner.close, lambda: get(other)])
+        assert out[0] is None and owner.finish_status is S.RELEASED  # the owner releases what it owns, always
+        if not isinstance(out[1], Exception):  # the release committed first, then the other took the free marker
+            assert wn.calls == [PATH] and marker(observer)[:2] == (holder_of(other), 2)
+        else:  # the foreign check came first and was refused by the still-live marker
+            assert isinstance(out[1], ProviderGateUnavailable) and not isinstance(out[1], CapabilityGateRefused)
+            assert out[1].request_sent is False and wn.calls == [] and marker(observer)[:2] == (None, 1)
+    invariants(observer)
+
+
+@pytest.mark.parametrize("kind", ["revocation", "rotation"])
+def test_pg_finish_racing_a_revocation_or_a_rotation_still_releases(engine, observer, kind):
+    prepare(engine)
+    with opened(engine, bad) as (session, _w):
+        failed_once(session)
+        out = race(engine, [session.close, change_of(kind, engine)])
+        assert out[0] is None and not isinstance(out[1], Exception)
+        change_committed(observer, kind)
+        assert session.finish_status is S.RELEASED and marker(observer) == (None, 1, None)  # no authorization needed
+    invariants(observer)
+
+
+def test_pg_finish_racing_a_manual_block_releases_and_keeps_the_block(engine, observer):
+    prepare(engine)
+
+    def block():
+        sql(engine, "UPDATE provider_state SET manual_block = true WHERE provider = 'binance_spot'")
+    try:
+        with opened(engine, bad) as (session, _w):
+            failed_once(session)
+            out = race(engine, [session.close, block])
+            assert out[0] is None and not isinstance(out[1], Exception)
+            assert session.finish_status is S.RELEASED and marker(observer) == (None, 1, None)
+            assert restriction(observer)[0] is True  # finish never clears a restriction
+    finally:
+        restore_block(engine)
+    assert restriction(observer)[0] is False
+    invariants(observer)
+
+
+def test_pg_a_displaced_holders_finish_racing_the_new_holders_record_loses_nothing(engine, observer):
+    prepare(engine)
+    hold = Hold(reply(429, 90))
+    with opened(engine, bad) as (old, _wo), opened(engine, hold) as (new, _wn):
+        failed_once(old)
+        expire(engine)
+        with started(new, hold) as call:
+            held = marker(observer)
+            assert held[0] == holder_of(new) and held[1] == 2
+
+            def release_and_wait():
+                hold.release.set()
+                return call.finish()
+            out = race(engine, [old.close, release_and_wait])
+            assert out[0] is None and not isinstance(out[1], Exception)
+        assert old.finish_status is S.NOT_OWNED and type(call.error) is RateLimited
+        assert restriction(observer)[3] == 1  # the record survived, and the stale finish wrote nothing
+        assert marker(observer) == held
     invariants(observer)
