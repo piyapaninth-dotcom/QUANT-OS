@@ -353,7 +353,7 @@ def test_pg_a_restriction_is_saved_before_cleanup_and_persists_after_close(engin
         assert caught.value.request_sent is True and wire.calls == [PATH]
         manual, ban, cooldown, strikes, saved_kind, saved_status, *_ = restriction(engine)  # before any cleanup
         assert (saved_kind, saved_status) == (kind.value, status) and session.finish_status is S.NOT_FINISHED
-        assert strikes == 1
+        assert strikes == (0 if status == 451 else 1)  # a manual block adds no strike
         if status == 429:
             assert manual is False and ban is None and cooldown is not None  # the policy floors are 60 s and up
         elif status == 418:
@@ -460,6 +460,7 @@ def test_pg_closing_twice_finishes_once_and_a_with_block_error_still_cleans_up(e
         session.close()
         session.close()
         assert len(gate_spy.calls) == 1 and len(close_spy.calls) == 1
+    expire(engine)  # the first session kept its marker (interim rule): let it lapse before a new holder
     with opened(engine) as (second, _w2):
         with pytest.raises(KeyError):
             with second:
