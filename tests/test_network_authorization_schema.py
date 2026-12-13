@@ -613,8 +613,8 @@ def test_no_authorization_or_gate_code_was_added():
     # the authorization-named modules are the pure contract (C8e-2) and the repository (C8e-4c); the ONLY gate module is
     # the capability request gate (C8e-5c-B, check path only; the legacy provider_gate.py predates this milestone).
     # Any other gate or factory module is refused by name, whatever it is called, as long as it says gate or factory.
-    allowed = ("network_authorization_contract.py", "network_authorization_repository.py", "network_request_gate.py",
-               "provider_gate.py")
+    allowed = ("network_authorization_contract.py", "network_authorization_repository.py", "network_factory.py",
+               "network_request_gate.py", "provider_gate.py")  # network_factory.py: C8f-B-B, disabled and pure
     assert not {n for n in prod if "gate" in n or "factory" in n or "authorization" in n if n not in allowed}
 
 
