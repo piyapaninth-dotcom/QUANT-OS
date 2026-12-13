@@ -33,7 +33,7 @@ Constraint names follow a fixed convention (`pk_<table>`, `ix_<table>_<column>`,
 | `sync_state` | `(exchange, symbol, timeframe)` | Newest candle stored, last success and attempt, failure count, last error |
 | `market_data_issues` | `id` (unique `fingerprint`) | Rejected candles, conflicts and gaps, with the full stored and proposed values |
 
-`worker_lease` (the single-worker lock) arrives with migration `0003`, `provider_state` with `0004`, `provider_state_audit` with `0005` and the signal tables with `0006`, described below.
+`worker_lease` (the single-worker lock) arrives with migration `0003`, `provider_state` with `0004`, `provider_state_audit` with `0005`, the signal tables with `0006` and the network authorization tables with `0007`, all described below.
 
 - Times are integer **milliseconds since 1970 (UTC)** (`open_time_ms`), which avoids SQLite's missing-timezone problem. `fetched_at` and similar columns are timezone-aware; `tradeplat.db.as_utc()` makes SQLite and PostgreSQL values agree when reading.
 - Exchange, symbol and timeframe are plain strings checked in code. Adding a timeframe needs no migration.
@@ -92,7 +92,7 @@ This is enforced by the code and its tests, **not by the database**: someone wit
 
 A **migration** is a numbered script that changes the database structure. The database records which scripts it has run, in the `alembic_version` table, so every copy of the database can be brought to exactly the same structure without losing data.
 
-- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables; `0003_worker_lease.py` creates `worker_lease`; `0004_provider_state.py` creates `provider_state` (persistent restrictions, D-020); `0005_provider_state_audit.py` creates `provider_state_audit` (the manual-clearance audit, application-enforced, not tamper-proof); `0006_signal_persistence.py` creates the six signal tables below). No production migration has been executed by this project; 0006 is verified only on throwaway PostgreSQL databases in CI (run #24).
+- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables; `0003_worker_lease.py` creates `worker_lease`; `0004_provider_state.py` creates `provider_state` (persistent restrictions, D-020); `0005_provider_state_audit.py` creates `provider_state_audit` (the manual-clearance audit, application-enforced, not tamper-proof); `0006_signal_persistence.py` creates the six signal tables below; `0007_network_authorization.py` creates the four network authorization tables and adds two `provider_state` rows, see the section below). No production migration has been executed by this project; 0006 is verified only on throwaway PostgreSQL databases in CI (run #24).
 - Config: `alembic.ini` (contains **no** database URL), `migrations/env.py` (reads `DATABASE_URL`, like the app).
 
 ### Migrations are explicit (D-010)
@@ -170,7 +170,7 @@ When migrations were introduced (2026-12-07), no database with data existed: the
 - A changed symbol rule is updated in the same transaction as an `audit_log` row (action `market_symbol_rules_changed`, old and new values). Other outcomes (unchanged, stale) write nothing; rows are never deleted.
 - Prices and quantities use `ExactDecimal`.
 - `/api/v1/markets` discovers markets only from `candles` and `sync_state`, reads rules and tickers read-only, and writes nothing.
-- These slices added **no migration**; the schema is unchanged since revision 0006.
+- These slices added **no migration** (the schema was unchanged since revision 0006 at that time; revision 0007 came later, see the network authorization section).
 
 ## CoinGecko metadata is not stored (D-024)
 
@@ -183,3 +183,23 @@ No new table, no migration (the schema is unchanged since revision 0006), no str
 ## Backups
 
 Not configured yet (Milestone 10): `pg_dump` for Postgres. The SQLite dev database is disposable.
+
+
+## Network authorization (migration 0007, D-026)
+
+Written by the repositories in `tradeplat/market_data/network_*_repository.py`, which are **PostgreSQL-only for writes**; SQLite is used for offline schema tests only. Migration 0007 grants nothing: it inserts **no** deployment identity, no policy snapshot and no authorization, so a fresh database refuses every real-network capability. Real-network access stays disabled.
+
+| Table | Key | Meaning |
+|---|---|---|
+| `network_deployment` | `generation` (unique `deployment_id`) | Deployment identity generations; a rotation is a new generation. Checks: generation at least 1, lowercase 36-character id (PostgreSQL also checks the UUID shape), non-empty `provisioned_by` and `reason` |
+| `network_policy_snapshot` | `policy_hash` | The exact canonical policy bytes (1 to 4096 bytes), content-addressed by SHA-256, with `capability` (one of the three known) and `max_lifetime_s` (at least 1). PostgreSQL also checks lowercase hex and that the hash equals `sha256` of the stored bytes |
+| `network_authorization` | `(capability, epoch)` | One immutable authorization epoch: policy snapshot (foreign key), deployment id (foreign key), `not_before`, `expires_at`, `lifetime_s`, `operator`, `reason`. Checks: epoch at least 1, `expires_at` after `not_before`, non-empty operator and reason |
+| `network_authorization_event` | `id` (unique `(capability, epoch, action)`) | Revocations: `action` can only be `REVOKE`; foreign key to the epoch it revokes; one revocation per epoch |
+
+- **Append-only:** triggers refuse UPDATE and DELETE on all four tables, and TRUNCATE on PostgreSQL (SQLite: `RAISE(ABORT)`; PostgreSQL: one plpgsql function). A table owner or superuser can drop or disable them: tamper evidence, not a security boundary.
+- **Insert guard on `network_authorization`:** the referenced snapshot must exist for the same capability, `lifetime_s` must not exceed the snapshot's `max_lifetime_s`, and the epoch must exceed the capability's current maximum (a regression guard, **not a lock**; epochs need not be gapless). PostgreSQL additionally requires `expires_at = not_before + lifetime_s` exactly. SQLite does **not** check the exact `expires_at` arithmetic, the hex shape or the SHA-256 match, and proves nothing about concurrency. The repository repeats every rule in application code and serializes writers on the capability's `provider_state` row.
+- **`provider_state` marker fields:** the in-flight marker columns (`in_flight_holder`, `in_flight_epoch`, `in_flight_until`; holder and expiry are both set or both empty) come from migration 0004, are written by the capability request gate and are read against the **database clock**. Migration 0007 adds two rows in the safe default state, `coingecko_rest_metadata` and `binance_ws_notify`; `binance_spot` is untouched.
+- **Application-enforced, not database-enforced:** that the highest epoch decides, that a revocation applies to the next attempt, that a marker holder is the only one allowed to renew it, and the restriction rules. The revocation and activation audit is not tamper-proof.
+- **Downgrade erases the authorization history.** It is refused while any of the four tables holds a row unless `alembic -x confirm_erase_network_authorization=yes` is passed (offline mode always needs it), and the flag never covers provider restrictions: the two added rows are removed only while pristine, and an online downgrade refuses if either holds a restriction, strike, block or marker.
+- **Not implemented:** restricted database roles (any role with the URL can write these tables) and operator authentication. Restoring an older database copy rewinds epochs, revocations, deployment generations, restrictions and markers.
+- **CI evidence:** 0007 and its guards were verified on PostgreSQL 16 in CI in earlier slices. The scoped-session PostgreSQL tests (C8f-D) are run-level green only; their Pytest summaries were not read.
