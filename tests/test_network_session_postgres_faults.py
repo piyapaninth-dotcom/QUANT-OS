@@ -338,9 +338,10 @@ def test_pg_a_later_session_obeys_the_restriction_that_may_have_been_saved(engin
         with nth_commit(engine, 2, model), pytest.raises(ProviderGateUnavailable):
             get(old)
     with opened(engine) as (new, wire):
-        with pytest.raises(ProviderGateUnavailable) as caught:
-            get(new)
         # SOURCE: authorize_request checks restrictions before the marker, so a saved cooldown is reported as one
+        # (RateLimited is a ProviderError, not a ProviderGateUnavailable); with nothing saved, the marker refuses
+        with pytest.raises(RateLimited if model == "ack_lost" else ProviderGateUnavailable) as caught:
+            get(new)
         assert isinstance(caught.value, RateLimited) == (model == "ack_lost") and wire.calls == []
         assert caught.value.request_sent is False
 
