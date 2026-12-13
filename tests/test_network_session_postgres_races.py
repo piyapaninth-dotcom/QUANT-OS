@@ -1,0 +1,292 @@
+# ruff: noqa: F811
+"""Scoped sessions racing on a REAL PostgreSQL gate (M2-C8f-D-C-C-B). Test-only: tradeplat is unchanged.
+
+Part 1 is offline (this file's own hygiene). Part 2 builds NetworkSession objects through _open_mock_session with a real
+Engine, the real gate and an httpx.MockTransport. It uses the guarded disposable PostgreSQL fixture, so it is skipped
+locally without TEST_POSTGRES_URL: a local run does NOT show it to pass. Nothing here touches a network.
+
+How the races are built. `race` (the existing helper) holds the capability's provider_state row on another connection,
+starts every call on its own thread, waits (bounded) until PostgreSQL shows them queued, then releases it. Which call
+commits first is NEVER assumed: it is read back from the outcomes and the committed state, and each test names the
+serializations it accepts and asserts the invariants of the one that happened. The wire counter (every request that
+reached the MockTransport) proves send or no send. A real interleaving cannot be forced this way, only queued, so no
+claim here is stronger than the evidence.
+
+Provenance tags in the comments: CI-PROVEN (an existing gate test passed on PostgreSQL in CI), SOURCE (read from the
+production source, not yet run on PostgreSQL), ASSUMED (neither).
+"""
+import ast
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+import pytest
+
+from tests.test_network_authorization_concurrency import check_history
+from tests.test_network_authorization_contract import D2
+from tests.test_network_authorization_repository import activate, ref, rev, revoke_pg, rotate, sql
+from tests.test_network_request_gate import (  # noqa: F401  (engine is a fixture)
+    CAP,
+    CAPS,
+    PATH,
+    engine,
+    marker,
+    others,
+    prepare,
+)
+from tests.test_network_request_gate_concurrency import authorized_everywhere, race
+from tests.test_network_request_gate_record import restriction
+from tests.test_network_session_postgres import clean, expire, get, opened
+from tests.test_network_session_postgres_faults import observer  # noqa: F401  (a fixture)
+from tradeplat.market_data.network_permission_contract import PermissionRefusalCode as Code
+from tradeplat.market_data.network_request_gate import CapabilityGateRefused, GateFinishStatus
+from tradeplat.market_data.network_session import SessionClosed
+from tradeplat.market_data.network_session_state import BreakReason, SessionPhase
+from tradeplat.market_data.provider_state import SessionLost
+from tradeplat.market_data.providers.base import GeoRestricted, ProviderGateUnavailable
+
+S = GateFinishStatus
+SPOT = "binance_spot"
+HERE = Path(__file__)
+PRODUCTION = HERE.parents[1] / "tradeplat"
+
+
+# ======================= part 1: offline hygiene of this file =======================
+
+def test_this_module_neither_sleeps_nor_names_a_real_host_or_a_real_transport():
+    source = HERE.read_text(encoding="utf-8")
+    for needle in ("sle" + "ep(", "soc" + "ket", "req" + "uests", "url" + "lib", "HTTP" + "Transport(",
+                   "binance" + ".com", "coin" + "gecko.com"):
+        assert needle not in source, needle  # ordering comes from the lock queue, never from a pause
+
+
+def test_every_provider_state_write_of_this_module_is_scoped_to_its_provider_row():
+    tree = ast.parse(HERE.read_text(encoding="utf-8"))
+    bare, seen = [], 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "sql":
+            body = "".join(c.value for a in node.args[:2] for c in ast.walk(a)
+                           if isinstance(c, ast.Constant) and isinstance(c.value, str))
+            if ("UPDATE provider" + "_state") in body or ("DELETE FROM provider" + "_state") in body:  # noqa: S608
+                seen += 1
+                if "WHERE provider" not in body:
+                    bare.append(node.lineno)
+    assert bare == [] and seen >= 1
+
+
+def test_no_thread_wait_of_this_module_is_unbounded():
+    tree = ast.parse(HERE.read_text(encoding="utf-8"))
+    unbounded = [node.lineno for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr in {"result", "join", "wait"} and not node.args and not node.keywords]
+    assert unbounded == []
+
+
+def test_no_production_file_imports_the_test_helpers():
+    offenders = [str(p) for p in PRODUCTION.rglob("*.py")
+                 if any(line.lstrip().startswith(("from tests", "import tests")) for line in
+                        p.read_text(encoding="utf-8").splitlines())]
+    assert offenders == []
+
+
+# ======================= part 2: real PostgreSQL (CI only) =======================
+
+def holder_of(session):
+    return session._gate._holder  # SOURCE: the gate's own generated holder id (the builder takes none)
+
+
+def invariants(obs):
+    """What must hold after every scenario, whatever the interleaving was."""
+    check_history(obs)  # CI-PROVEN: gapless epochs, one audit row per new record, no orphan revocation, ordered gens
+    assert sql(obs, "SELECT count(*) FROM provider_state WHERE (in_flight_holder IS NULL) <> "
+                    "(in_flight_until IS NULL)") == [(0,)]  # ASSUMED: a marker is always a complete holder/until pair
+
+
+def both_orders(out, change_index=1):
+    """The change must have succeeded in every serialization; returns the session's outcome."""
+    assert not isinstance(out[change_index], Exception), out[change_index]
+    return out[1 - change_index]
+
+
+# ---------- concurrent holders ----------
+
+def test_pg_two_sessions_racing_for_one_capability_leave_exactly_one_holder(engine, observer):
+    prepare(engine)
+    before = others(observer)
+    with opened(engine) as (a, wa), opened(engine) as (b, wb):
+        out = race(engine, [lambda: get(a), lambda: get(b)])
+        failures = [o for o in out if isinstance(o, Exception)]
+        assert len(failures) == 1  # CI-PROVEN (gate level): either serialization, exactly one wins
+        win, lose = (a, b) if not isinstance(out[0], Exception) else (b, a)
+        wire_win, wire_lose = (wa, wb) if win is a else (wb, wa)
+        loser = failures[0]
+        assert isinstance(loser, ProviderGateUnavailable) and not isinstance(loser, CapabilityGateRefused)
+        assert loser.request_sent is False and wire_lose.calls == [] and wire_win.calls == [PATH]
+        clean(loser)
+        holder, epoch, _until = marker(observer)
+        assert holder == holder_of(win) and holder != holder_of(lose) and epoch == 1
+        assert lose._gate.ended is False and lose._state.phase is SessionPhase.ACTIVE  # the loser is reusable
+    assert others(observer) == before
+    invariants(observer)
+
+
+def test_pg_three_capabilities_at_once_each_take_only_their_own_marker(engine, observer):
+    authorized_everywhere(engine)
+    barrier = threading.Barrier(len(CAPS), timeout=10)
+    with ExitStack() as stack:
+        sessions = {cap: stack.enter_context(opened(engine, cap=cap)) for cap in CAPS}
+
+        def go(cap):
+            barrier.wait(10)
+            return get(sessions[cap][0])
+        with ThreadPoolExecutor(len(CAPS)) as pool:
+            futures = {cap: pool.submit(go, cap) for cap in CAPS}
+            assert all(f.result(timeout=40).status == 200 for f in futures.values())
+        holders = set()
+        for cap, (session, wire) in sessions.items():
+            holder, epoch, _until = marker(observer, cap)
+            assert holder == holder_of(session) and epoch == 1 and wire.calls == [PATH]  # CI-PROVEN gate level
+            holders.add(holder)
+        assert len(holders) == len(CAPS)
+    invariants(observer)
+
+
+# ---------- takeover and restart ----------
+
+def test_pg_an_expired_marker_raced_by_its_old_holder_and_a_new_one_always_ends_with_the_new_one(engine, observer):
+    prepare(engine)
+    with opened(engine) as (old, _wo), opened(engine) as (new, wn):
+        get(old)
+        expire(engine)
+        out = race(engine, [lambda: get(old), lambda: get(new)])
+        # CI-PROVEN (gate level): in either order an expired marker is never renewed by its old holder
+        assert isinstance(out[0], SessionLost) and out[1].status == 200 and wn.calls == [PATH]
+        held = marker(observer)
+        assert held[0] == holder_of(new) and held[1] == 2
+        assert old._state.phase is SessionPhase.BROKEN and old._state.broken_reason is BreakReason.GATE_ENDED
+        assert old.cleanup_complete and old.finish_status is S.KEPT_UNKNOWN  # never a release
+        with pytest.raises(SessionClosed):
+            get(old)
+        assert marker(observer) == held  # the new holder's marker is untouched
+    invariants(observer)
+
+
+def test_pg_marker_epochs_only_increase_across_successive_takeovers(engine, observer):
+    prepare(engine)
+    epochs, holders = [], []
+    for _ in range(4):
+        with opened(engine) as (session, _wire):
+            get(session)
+            holder, epoch, _until = marker(observer)
+            assert holder == holder_of(session)
+            epochs.append(epoch)
+            holders.append(holder)
+            expire(engine)  # the session is closed at the end of the block and keeps its (expired) marker
+    assert epochs == [1, 2, 3, 4] and len(set(holders)) == 4  # CI-PROVEN: the epoch counter is never reused
+    invariants(observer)
+
+
+def test_pg_a_restart_waits_out_the_abandoned_marker_then_takes_over_and_the_old_session_cannot_touch_it(engine,
+                                                                                                         observer):
+    prepare(engine)
+    with opened(engine) as (abandoned, _wa), opened(engine) as (restarted, wr):
+        get(abandoned)  # the process "dies" here: this session is never closed by the test
+        first = marker(observer)
+        with pytest.raises(ProviderGateUnavailable) as caught:
+            get(restarted)
+        assert not isinstance(caught.value, CapabilityGateRefused) and wr.calls == [] and marker(observer) == first
+        expire(engine)
+        assert get(restarted).status == 200
+        holder, epoch, until = marker(observer)
+        assert holder == holder_of(restarted) and holder != first[0] and epoch == first[1] + 1
+        with pytest.raises(SessionLost):
+            get(abandoned)  # the old session can neither renew nor release the new holder's marker
+        assert marker(observer) == (holder, epoch, until)
+        abandoned.close()  # a late close writes nothing
+        assert marker(observer) == (holder, epoch, until) and abandoned.finish_status is S.KEPT_UNKNOWN
+    invariants(observer)
+
+
+# ---------- authorization races (both serializations accepted) ----------
+
+def test_pg_a_request_racing_a_revocation_is_sent_only_if_its_check_committed_first(engine, observer):
+    prepare(engine)
+    with opened(engine) as (session, wire):
+        out = race(engine, [lambda: get(session), lambda: revoke_pg(engine, rev())])
+        outcome = both_orders(out)
+        if isinstance(outcome, Exception):  # the revocation committed first
+            assert isinstance(outcome, CapabilityGateRefused) and outcome.code is Code.REVOKED  # CI-PROVEN
+            assert outcome.request_sent is False and wire.calls == [] and marker(observer) == (None, 0, None)
+        else:  # the check committed first: a request past its committed check may complete
+            assert outcome.status == 200 and wire.calls == [PATH] and marker(observer)[0] == holder_of(session)
+        assert sql(observer, "SELECT capability, epoch FROM network_authorization_event") == [(CAP.value, 1)]
+        sent = len(wire.calls)
+        with pytest.raises(CapabilityGateRefused) as later:  # in both orders the revocation is now in force
+            get(session)
+        assert later.value.code is Code.REVOKED and len(wire.calls) == sent
+    invariants(observer)
+
+
+def test_pg_a_request_racing_a_deployment_rotation_is_sent_only_if_its_check_committed_first(engine, observer):
+    prepare(engine)
+    with opened(engine) as (session, wire):
+        out = race(engine, [lambda: get(session), lambda: rotate(engine, D2)])
+        outcome = both_orders(out)
+        if isinstance(outcome, Exception):  # the rotation committed first: the expected identity is stale
+            assert isinstance(outcome, CapabilityGateRefused) and outcome.code is Code.WRONG_DEPLOYMENT  # CI-PROVEN
+            assert wire.calls == [] and marker(observer) == (None, 0, None)
+        else:
+            assert outcome.status == 200 and wire.calls == [PATH] and marker(observer)[0] == holder_of(session)
+        generations = [int(str(r[0])) for r in sql(observer, "SELECT generation FROM network_deployment")]
+        assert sorted(generations) == [1, 2]  # the rotation committed in every serialization
+        sent = len(wire.calls)
+        with pytest.raises(CapabilityGateRefused) as later:
+            get(session)
+        assert later.value.code is Code.WRONG_DEPLOYMENT and len(wire.calls) == sent
+    invariants(observer)
+
+
+def test_pg_a_request_racing_a_newer_activation_is_never_refused_and_uses_the_highest_epoch_afterwards(engine,
+                                                                                                       observer):
+    prepare(engine)
+    with opened(engine) as (session, wire):
+        out = race(engine, [lambda: get(session), lambda: activate(engine, ref(epoch=2))])
+        outcome = both_orders(out)
+        # the same deployment and policy stay current, so either epoch authorizes this request (SOURCE)
+        assert not isinstance(outcome, Exception) and outcome.status == 200 and wire.calls == [PATH]
+        rows = sql(observer, "SELECT epoch, deployment_id, policy_hash FROM network_authorization "
+                             "WHERE capability = :c ORDER BY epoch", c=CAP.value)
+        assert [r[0] for r in rows] == [1, 2] and rows[0][1:] == rows[1][1:]  # same deployment and compiled policy
+        assert get(session).status == 200 and len(wire.calls) == 2  # the next check reads the committed highest epoch
+        revoke_pg(engine, rev(epoch=2))
+        with pytest.raises(CapabilityGateRefused) as later:  # no fallback to the older, still unrevoked epoch 1
+            get(session)
+        assert later.value.code is Code.REVOKED and len(wire.calls) == 2
+    invariants(observer)
+
+
+def test_pg_a_request_racing_a_manual_block_is_sent_only_if_its_check_committed_first(engine, observer):
+    prepare(engine)
+
+    def block():
+        # CI-PROVEN pattern (gate race test)
+        sql(engine, "UPDATE provider_state SET manual_block = true WHERE provider = 'binance_spot'")
+    try:
+        with opened(engine) as (session, wire):
+            out = race(engine, [lambda: get(session), block])
+            outcome = both_orders(out)
+            if isinstance(outcome, Exception):  # the block committed first: the typed restriction, not a gate refusal
+                assert isinstance(outcome, GeoRestricted) and not isinstance(outcome, ProviderGateUnavailable)
+                assert outcome.request_sent is False and wire.calls == [] and marker(observer) == (None, 0, None)
+            else:
+                assert outcome.status == 200 and wire.calls == [PATH] and marker(observer)[0] == holder_of(session)
+            sent = len(wire.calls)
+            with pytest.raises(GeoRestricted):  # restrictions come before the marker, for the holder too (CI-PROVEN)
+                get(session)
+            assert len(wire.calls) == sent
+    finally:
+        # the deliberate change is undone here, not only by the fixture's final reset (provider-scoped)
+        sql(engine, "UPDATE provider_state SET manual_block = false WHERE provider = 'binance_spot'")
+    assert tuple(restriction(observer))[:4] == (False, None, None, 0)
+    invariants(observer)
