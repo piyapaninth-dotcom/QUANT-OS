@@ -20,6 +20,7 @@ and markers.
 """
 import math
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -67,19 +68,32 @@ from tradeplat.market_data.network_permission_contract import (
     check_capability_attempt,
 )
 from tradeplat.market_data.provider_state import (
+    MAX_STRIKES,
     Effective,
     ProviderState,
     SessionLost,
     authorize_request,
     effective_restriction,
+    record_restriction,
 )
-from tradeplat.market_data.providers.base import ProviderError, ProviderGateUnavailable
+from tradeplat.market_data.providers.base import (
+    ProviderError,
+    ProviderGateUnavailable,
+    RestrictionKind,
+    RetryAfter,
+    RetryAfterKind,
+)
 
 # The same value as the legacy request gate's marker margin and its deadline ceiling; a test pins both to that gate so
 # the two can never drift apart. They are inherited limits, NOT an approved operational policy: the owner decides.
 MARKER_MARGIN_S = 30
 MAX_DEADLINE_S = 3_600
 _REVOKE = "REVOKE"
+_STATUS_OF = {RestrictionKind.RATE_LIMIT: 429, RestrictionKind.BAN: 418, RestrictionKind.GEO: 451}
+_MAX_RETRY_AFTER_S = 999_999_999  # nine ASCII digits: what classify_retry_after accepts as VALID
+# The columns a restriction record may write, besides updated_at. The marker columns are never in this list.
+RESTRICTION_COLUMNS = ("manual_block", "ban_until", "cooldown_until", "strikes", "last_restriction_kind",
+                       "last_http_status", "last_restriction_at", "requested_wait_s")
 
 
 class CapabilityGateRefused(ProviderGateUnavailable):
@@ -145,6 +159,31 @@ def _provider_state(row: Any) -> ProviderState:
         raise CorruptHistory()
     return ProviderState(manual_block=row.manual_block, ban_until=ban, cooldown_until=cooldown, in_flight_holder=holder,
                          in_flight_epoch=epoch, in_flight_until=until)
+
+
+def _full_state(row: Any) -> ProviderState:
+    """Every column the restriction policy reads. A value the schema cannot hold is corrupt, never repaired."""
+    base = _provider_state(row)
+    kind, status, strikes, wait = row.last_restriction_kind, row.last_http_status, row.strikes, row.requested_wait_s
+    at = _utc(row.last_restriction_at)
+    try:
+        last = None if kind is None else RestrictionKind(kind)
+    except ValueError:
+        raise CorruptHistory() from None
+    if (isinstance(strikes, bool) or not isinstance(strikes, int) or not 0 <= strikes <= MAX_STRIKES
+            or not (status is None or isinstance(status, int) and not isinstance(status, bool))
+            or not (wait is None or isinstance(wait, int) and not isinstance(wait, bool))
+            or not (at is None or isinstance(at, datetime) and at.utcoffset() is not None)):
+        raise CorruptHistory()
+    return replace(base, strikes=strikes, last_kind=last, last_http_status=status, last_restriction_at=at,
+                   requested_wait_s=wait)
+
+
+def _consistent(retry_after: RetryAfter) -> bool:
+    seconds = retry_after.seconds
+    if retry_after.kind is RetryAfterKind.VALID:
+        return isinstance(seconds, int) and not isinstance(seconds, bool) and 1 <= seconds <= _MAX_RETRY_AFTER_S
+    return retry_after.kind in (RetryAfterKind.ABSENT, RetryAfterKind.UNREADABLE) and seconds is None
 
 
 def _first(s: Session, statement: Any) -> Any:
@@ -223,7 +262,8 @@ class CapabilityRequestGate:
         self._holder = holder
         self._ttl = timedelta(seconds=math.ceil(deadline_s) + MARKER_MARGIN_S)
         self._epoch: int | None = None  # set only after a marker acquisition was committed
-        self._ended = False
+        self._ended = False  # no further check: a lost marker, a broken or a finished session
+        self._broken = False  # a failure that makes this session unusable for everything, record() included
 
     @property
     def ended(self) -> bool:
@@ -251,7 +291,7 @@ class CapabilityRequestGate:
             exc.endpoint = exc.endpoint or (path if isinstance(path, str) else None)
             raise
         except UnknownCommitOutcome:  # the marker may or may not be saved: this session can no longer vouch for it
-            self._ended = True
+            self._ended = self._broken = True
             raise _unsent(ProviderGateUnavailable("the marker could not be confirmed saved", request_sent=False),
                           path) from None
         except CorruptHistory:
@@ -260,9 +300,54 @@ class CapabilityRequestGate:
             raise _unsent(ProviderGateUnavailable(_DATABASE_TEXT.get(type(exc), _DATABASE_DEFAULT),
                                                   request_sent=False), path) from None
         except Exception:  # an unexpected error: never an authorization refusal, never reused, never hidden
-            self._ended = True
+            self._ended = self._broken = True
             raise
         self._epoch = epoch  # only now: the commit succeeded, so permission is given for a saved marker
+
+    def record(self, kind: RestrictionKind, http_status: int, retry_after: RetryAfter) -> None:
+        """Save a restriction the provider just reported. Accounting, not authorization: it reads no authorization,
+        deployment or policy, needs no marker, and works after a lost marker, an expiry or a revocation, so an observed
+        429, 418 or 451 is never dropped. It only extends the stored restriction and never touches the marker. Any
+        failure breaks this session for good: it never retries, and the caller must not send again."""
+        if self._broken:
+            raise ProviderGateUnavailable("this gate session is broken: a restriction cannot be recorded",
+                                          request_sent=True)
+        try:
+            if (not isinstance(kind, RestrictionKind) or isinstance(http_status, bool)
+                    or not isinstance(http_status, int) or _STATUS_OF[kind] != http_status
+                    or not isinstance(retry_after, RetryAfter) or not _consistent(retry_after)):
+                raise ContractError("a valid restriction kind, status and retry-after are required")
+            self._save_restriction(kind, http_status, retry_after)
+        except UnknownCommitOutcome:  # saved or not: it is not known, and it is never retried here
+            self._ended = self._broken = True
+            raise ProviderGateUnavailable("a restriction could not be confirmed saved", request_sent=True) from None
+        except CorruptHistory:
+            self._ended = self._broken = True
+            raise ProviderGateUnavailable("a restriction could not be saved: the stored state is unreadable",
+                                          request_sent=True) from None
+        except AuthorizationOperationError as exc:
+            self._ended = self._broken = True
+            raise ProviderGateUnavailable("a restriction could not be saved: "
+                                          + _DATABASE_TEXT.get(type(exc), _DATABASE_DEFAULT),
+                                          request_sent=True) from None
+        except Exception:  # invalid input or a bug: never disguised as a provider restriction
+            self._ended = self._broken = True
+            raise
+
+    def _save_restriction(self, kind: RestrictionKind, http_status: int, retry_after: RetryAfter) -> None:
+        with short_txn(self._engine) as s:
+            row = _lock_provider_row(s, self._key)
+            now = db_now(s)  # after the lock, from the database
+            old = _full_state(row)
+            new = record_restriction(old, kind, http_status, retry_after, now)
+            values = dict(zip(RESTRICTION_COLUMNS, (
+                new.manual_block, new.ban_until, new.cooldown_until, new.strikes,
+                None if new.last_kind is None else new.last_kind.value, new.last_http_status,
+                new.last_restriction_at, new.requested_wait_s), strict=True))
+            for column, value in values.items():
+                if getattr(row, column) != value:  # only what the policy changed
+                    setattr(row, column, value)
+            row.updated_at = now
 
     def _attempt(self, request: AttemptRequest) -> int:
         with short_txn(self._engine) as s:

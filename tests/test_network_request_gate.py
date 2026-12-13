@@ -85,7 +85,9 @@ class ProviderRow:
     def __init__(self, provider: str, **over: object) -> None:
         object.__setattr__(self, "writes", [])
         for k, v in dict(provider=provider, manual_block=False, ban_until=None, cooldown_until=None, strikes=0,
-                         in_flight_holder=None, in_flight_epoch=0, in_flight_until=None, updated_at=None).items():
+                         last_restriction_kind=None, last_http_status=None, last_restriction_at=None,
+                         requested_wait_s=None, in_flight_holder=None, in_flight_epoch=0, in_flight_until=None,
+                         updated_at=None).items():
             object.__setattr__(self, k, v)
         for k, v in over.items():
             object.__setattr__(self, k, v)
@@ -581,12 +583,12 @@ def test_pure_verification_alone_is_never_permission(monkeypatch):
 
 # ---------- the surface and the isolation of the module ----------
 
-def test_the_gate_exposes_only_check_and_ended_and_is_not_yet_a_complete_request_gate():
+def test_the_gate_exposes_only_check_record_and_ended_and_is_not_yet_a_complete_request_gate():
     public = {n for n in dir(CapabilityRequestGate) if not n.startswith("_")}
-    assert public == {"check", "ended"}
+    assert public == {"check", "record", "ended"}
     gate = build()
-    assert not isinstance(gate, RequestGate)  # record and finish come in a later slice
-    assert not hasattr(gate, "record") and not hasattr(gate, "finish")
+    assert not isinstance(gate, RequestGate)  # finish comes in a later slice
+    assert not hasattr(gate, "finish")
     assert not [n for n in vars(gate) if "session" in n.lower() or "connection" in n.lower()]
 
 
