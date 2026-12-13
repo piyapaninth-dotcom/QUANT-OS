@@ -23,10 +23,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import event, text
 
 from tests.test_network_authorization_concurrency import check_history
 from tests.test_network_authorization_contract import D2
 from tests.test_network_authorization_repository import activate, ref, rev, revoke_pg, rotate, sql
+from tests.test_network_deployment_concurrency import wait_until
 from tests.test_network_request_gate import (  # noqa: F401  (engine is a fixture)
     CAP,
     CAPS,
@@ -36,14 +38,18 @@ from tests.test_network_request_gate import (  # noqa: F401  (engine is a fixtur
     others,
     prepare,
 )
-from tests.test_network_request_gate_concurrency import authorized_everywhere, race
+from tests.test_network_request_gate_concurrency import authorized_everywhere, race, waiting
 from tests.test_network_request_gate_record import restriction
-from tests.test_network_session_postgres import clean, expire, get, opened
-from tests.test_network_session_postgres_faults import observer  # noqa: F401  (a fixture)
+from tests.test_network_session_postgres import clean, expire, get, ok, opened
+from tests.test_network_session_postgres_faults import (  # noqa: F401  (observer is a fixture)
+    RowHold,
+    nth_commit,
+    observer,
+)
 from tests.test_network_session_requests import Call, Hold
 from tradeplat.market_data.network_permission_contract import PermissionRefusalCode as Code
 from tradeplat.market_data.network_request_gate import CapabilityGateRefused, GateFinishStatus
-from tradeplat.market_data.network_session import SessionClosed
+from tradeplat.market_data.network_session import SessionClosed, SessionEndedDuringRequest
 from tradeplat.market_data.network_session_state import BreakReason, SessionPhase
 from tradeplat.market_data.provider_state import SessionLost
 from tradeplat.market_data.providers.base import (
@@ -531,4 +537,214 @@ def test_pg_a_displaced_holders_finish_racing_the_new_holders_record_loses_nothi
         assert old.finish_status is S.NOT_OWNED and type(call.error) is RateLimited
         assert restriction(observer)[3] == 1  # the record survived, and the stale finish wrote nothing
         assert marker(observer) == held
+    invariants(observer)
+
+
+# ======================= in-flight boundary and close races (C8f-D-C-C-C-C) =======================
+
+class Tap:
+    """Logs and (when asked) fails the two cleanup steps of ONE session. The real client close and the real gate
+    finish still run unless a failure was requested, so the database effects are the real ones."""
+
+    def __init__(self, session):
+        self.log, self.close_threads, self.finish_threads = [], [], []
+        self.before_finish = self.finish_raises = self.close_raises = None
+        gate, transport = session._gate, session._transport
+        real_finish, real_close = gate.finish, transport.close
+
+        def finish(outcome):
+            self.log.append("finish")
+            self.finish_threads.append(threading.get_ident())
+            if self.before_finish is not None:
+                self.before_finish()
+            if self.finish_raises is not None:
+                raise self.finish_raises
+            real_finish(outcome)
+
+        def close():
+            self.log.append("client-close")
+            self.close_threads.append(threading.get_ident())
+            real_close()
+            if self.close_raises is not None:
+                raise self.close_raises
+        gate.finish, transport.close = finish, close
+
+
+NOWAIT = text("SELECT provider FROM provider_state WHERE provider = 'binance_spot' FOR UPDATE NOWAIT")
+
+
+def test_pg_while_a_request_is_on_the_wire_no_row_lock_or_open_transaction_is_held(engine, observer):
+    prepare(engine)
+    hold = Hold(ok)
+    pids: list[int] = []
+
+    def note(dbapi_connection, _record):
+        pids.append(dbapi_connection.info.backend_pid)  # ASSUMED: psycopg 3 has the pid as a plain attribute
+    engine.dispose()  # so that every connection of this session is created AFTER the listener and is recorded
+    event.listen(engine, "connect", note)
+    try:
+        with opened(engine, hold) as (session, wire), nth_commit(engine, None, "before") as seen:
+            with started(session, hold) as call:
+                parked = len(seen)
+                with observer.connect() as probe:  # PRIMARY evidence: the row can be taken without waiting
+                    probe.execute(NOWAIT)
+                    probe.rollback()
+                assert pids  # the session really opened a connection of its own
+                rows = sql(observer, "SELECT pid, state FROM pg_stat_activity WHERE pid = ANY(:p)", p=list(pids))
+                assert rows  # positive control: the view shows at least one of them, or this test proves nothing
+                assert all(state != "idle in transaction" for _pid, state in rows)  # corroboration only
+                assert marker(observer)[0] == holder_of(session)  # the check committed before the wire
+                revoke_pg(engine, rev())  # committed while the request is on the wire; nothing blocks it
+            assert call.error is None and call.result.status == 200 and wire.calls == [PATH]  # delivered
+            assert parked == 1  # ASSUMED: exactly one commit (the check) happened before the handler was reached
+            with pytest.raises(CapabilityGateRefused) as later:  # the NEXT request sees the new state
+                get(session)
+            assert later.value.code is Code.REVOKED and wire.calls == [PATH]
+    finally:
+        event.remove(engine, "connect", note)
+    invariants(observer)
+
+
+@pytest.mark.parametrize("kind", ["ok", "429"])
+def test_pg_close_while_a_request_is_parked_defers_both_cleanup_steps_to_the_request_thread(engine, observer, kind):
+    prepare(engine)
+    hold = Hold(ok if kind == "ok" else reply(429, 90))
+    with opened(engine, hold) as (session, wire):
+        tap, strikes_seen = Tap(session), []
+        tap.before_finish = lambda: strikes_seen.append(restriction(observer)[3])
+        with started(session, hold) as call:
+            held = marker(observer)
+            session.close()  # returns at once
+            assert session.terminated and not session.cleanup_complete
+            assert tap.log == [] and marker(observer) == held  # neither the client close nor the finish yet
+        assert tap.log == ["client-close", "finish"]  # SOURCE + offline CI: in this order, once each
+        assert tap.close_threads == tap.finish_threads == [call.tid] and session.cleanup_complete
+        if kind == "ok":  # the result is withheld; interim accounting keeps the marker (never a release)
+            assert type(call.error) is SessionEndedDuringRequest and call.error.request_sent is True
+            assert session.finish_status is S.KEPT_UNKNOWN and marker(observer) == held
+        else:  # the record ran BEFORE the finish, then the FAILED aggregate released the marker
+            assert type(call.error) is RateLimited and call.error.request_sent is True
+            assert strikes_seen == [1] and session.finish_status is S.RELEASED
+            assert restriction(observer)[3] == 1 and marker(observer)[:2] == (None, 1)
+        session.close()
+        assert tap.log == ["client-close", "finish"]  # a later close claims nothing
+        assert wire.calls == [PATH]
+    invariants(observer)
+
+
+def test_pg_two_simultaneous_closes_clean_up_once_and_the_second_never_waits(engine, observer):
+    prepare(engine)
+    with opened(engine, bad) as (session, _w):
+        failed_once(session)
+        tap, entered, release = Tap(session), threading.Event(), threading.Event()
+
+        def park():
+            entered.set()
+            assert release.wait(10)
+        tap.before_finish = park
+        first, second = Call(session.close), Call(session.close)
+        try:
+            first.start()
+            assert entered.wait(10)  # the first caller claimed the cleanup and is inside finish
+            second.start()
+            second.finish()  # it must return while the first is still parked
+            assert second.error is None and tap.log == ["client-close", "finish"] and not session.cleanup_complete
+        finally:
+            release.set()
+            first.finish()
+        assert first.error is None and session.cleanup_complete and session.terminated
+        assert session.finish_status is S.RELEASED and marker(observer)[:3] == (None, 1, None)
+        session.close()
+        assert tap.log == ["client-close", "finish"]  # one client close, one finish, ever
+    invariants(observer)
+
+
+def test_pg_close_while_the_record_is_blocked_on_the_row_records_first_and_then_finishes_once(engine, observer):
+    prepare(engine)
+    row = RowHold(engine, SPOT)
+
+    def holding(request):
+        row.take()  # between the committed check and the record: the record must queue behind it
+        return reply(429, 90)(request)
+    with opened(engine, holding) as (session, wire):
+        tap = Tap(session)
+        call = Call(lambda: get(session))
+        call.start()
+        try:
+            assert wait_until(lambda: waiting(observer) >= 1, 10.0)  # the record is queued on the row
+            session.close()  # returns at once; nothing is cleaned up while the request still runs
+            assert session.terminated and not session.cleanup_complete and tap.log == []
+        finally:
+            row.release()
+            call.finish()
+        assert type(call.error) is RateLimited and call.error.request_sent is True
+        assert tap.log == ["client-close", "finish"] and tap.finish_threads == [call.tid]
+        assert restriction(observer)[3] == 1 and session.finish_status is S.RELEASED  # the record committed first
+        assert marker(observer)[:2] == (None, 1) and wire.calls == [PATH]
+    invariants(observer)
+
+
+def test_pg_close_while_an_http_400_is_parked_cleans_up_once_on_the_request_thread(engine, observer):
+    prepare(engine)
+    hold = Hold(bad)
+    with opened(engine, hold) as (session, wire):
+        tap = Tap(session)
+        with started(session, hold) as call:
+            session.close()
+            assert tap.log == [] and not session.cleanup_complete
+        assert type(call.error) is ProviderError and call.error.request_sent is True  # exact: no subclass
+        assert tap.log == ["client-close", "finish"] and tap.finish_threads == [call.tid]
+        assert session.finish_status is S.RELEASED and marker(observer)[:3] == (None, 1, None)
+        assert wire.calls == [PATH]
+    invariants(observer)
+
+
+# ---------- cleanup failures ----------
+
+def test_pg_a_cleanup_failure_on_the_request_path_never_replaces_the_request_error(engine, observer):
+    prepare(engine)
+    hold = Hold(bad)
+    with opened(engine, hold) as (session, wire):
+        tap = Tap(session)
+        tap.finish_raises = RuntimeError("SECRET cleanup failure")
+        with started(session, hold) as call:
+            held = marker(observer)
+            session.close()
+        assert type(call.error) is ProviderError and "SECRET" not in repr(call.error)  # the request's own error wins
+        assert session.terminated and session.cleanup_complete and tap.log == ["client-close", "finish"]
+        assert marker(observer) == held  # the hook failed before the real finish: nothing was released
+        session.close()
+        with pytest.raises(SessionClosed):
+            get(session)
+        assert tap.log == ["client-close", "finish"] and wire.calls == [PATH]  # no retry, no reopening, no send
+    invariants(observer)
+
+
+def test_pg_a_cleanup_failure_on_a_direct_close_raises_once_and_the_session_stays_closed(engine, observer):
+    prepare(engine)
+    with opened(engine, bad) as (session, wire):
+        failed_once(session)
+        held = marker(observer)
+        tap = Tap(session)
+        tap.finish_raises = RuntimeError("SECRET cleanup failure")
+        with pytest.raises(RuntimeError) as caught:  # SOURCE + offline CI: the direct path propagates it
+            session.close()
+        assert caught.value is tap.finish_raises
+        assert session.terminated and session.cleanup_complete and marker(observer) == held
+        session.close()  # a second close returns quietly: nothing is claimed again
+        with pytest.raises(SessionClosed):
+            get(session)
+        assert tap.log == ["client-close", "finish"] and wire.calls == [PATH]
+    invariants(observer)
+
+
+def test_pg_a_failing_client_close_still_lets_the_gate_finish_release(engine, observer):
+    prepare(engine)
+    with opened(engine, bad) as (session, _w):
+        failed_once(session)
+        tap = Tap(session)
+        tap.close_raises = RuntimeError("SECRET client failure")
+        session.close()  # the client failure is logged by class and never raised
+        assert tap.log == ["client-close", "finish"] and session.cleanup_complete
+        assert session.finish_status is S.RELEASED and marker(observer)[:3] == (None, 1, None)
     invariants(observer)
