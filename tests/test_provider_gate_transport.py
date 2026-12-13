@@ -269,7 +269,7 @@ def test_retries_ending_in_a_5xx_reply_report_a_read_reply_and_timeouts_stay_unk
     assert timed_out.value.request_sent is None and not timed_out.value.proven_unsent  # unknown is never unsent
 
 
-def test_a_timeout_then_a_gate_refusal_does_not_turn_the_earlier_unknown_into_unsent():
+def test_a_timeout_then_a_gate_refusal_stays_unknown_for_the_whole_call():
     class DeniesSecond(FakeGate):
         def check(self, path):
             super().check(path)
@@ -280,7 +280,8 @@ def test_a_timeout_then_a_gate_refusal_does_not_turn_the_earlier_unknown_into_un
     transport, server, _ = build([httpx.ReadTimeout("slow"), ok({})], gate=gate)
     with pytest.raises(RateLimited) as caught:
         get(transport)
-    assert len(server.requests) == 1 and caught.value.proven_unsent  # this refusal is unsent; the timeout was separate
+    # B0.1: the call as a whole may have sent a request (the timed-out attempt), so it is never reported as unsent
+    assert len(server.requests) == 1 and caught.value.request_sent is None and not caught.value.proven_unsent
 
 
 def test_absent_and_unreadable_reach_the_gate_as_different_values_and_the_policy_agrees():
@@ -425,3 +426,152 @@ def test_every_retry_asks_again_and_the_deadline_still_bounds_the_whole_call():
         get(transport)
     assert len(gate.events) >= 2 and len(server.requests) <= len(gate.events)  # never a send without its own check
     assert fake.now - 1000.0 <= 41.0  # the fake clock starts at 1000: bounded by the deadline plus one slow check
+
+
+# --- cumulative send state (M2-C8f-C-C-B01): request_sent describes the WHOLE call, not its last attempt ---
+
+from tradeplat.market_data.providers.base import MalformedResponse  # noqa: E402
+from tradeplat.market_data.providers.http import HttpPolicy  # noqa: E402
+
+TIMEOUT = httpx.ReadTimeout("slow")
+# (history of earlier attempts, what the call-level value must be when a LATER attempt is refused before sending)
+HISTORIES = {
+    "first attempt": ([], False),
+    "after a 5xx reply": ([status(503)], True),
+    "after a timeout": ([TIMEOUT], None),
+    "after a timeout then a 5xx": ([TIMEOUT, status(503)], None),
+    "after a 5xx then a timeout": ([status(503), TIMEOUT], None),
+}
+
+
+class DeniesAttempt(FakeGate):
+    """Refuses only the n-th check, with the fixed text a real gate refusal has (request_sent False)."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.n = n
+
+    def check(self, path):
+        super().check(path)
+        if sum(1 for e in self.events if e[0] == "check") == self.n:
+            raise ProviderGateUnavailable("the capability is not authorized", request_sent=False)
+
+
+@pytest.mark.parametrize("name", list(HISTORIES))
+def test_a_gate_refusal_reports_the_whole_call(name):
+    earlier, expected = HISTORIES[name]
+    gate = DeniesAttempt(len(earlier) + 1)
+    transport, server, _ = build([*earlier, ok({})], gate=gate)
+    with pytest.raises(ProviderGateUnavailable) as caught:
+        get(transport)
+    assert caught.value.request_sent is expected and len(server.requests) == len(earlier)
+    assert sum(1 for e in gate.events if e[0] == "check") == len(earlier) + 1  # every attempt asked the gate
+
+
+@pytest.mark.parametrize("name", list(HISTORIES))
+def test_a_local_budget_refusal_reports_the_whole_call(name):
+    earlier, expected = HISTORIES[name]
+    policy = HttpPolicy(weight_budget_per_min=max(1, len(earlier)), max_budget_wait_s=0.1, deadline_s=1000.0,
+                        backoff_base_s=0.01)
+    transport, server, _ = build([ok({})] if not earlier else [*earlier, ok({})], policy=policy)
+    if not earlier:
+        get(transport)  # a separate earlier CALL used the budget: it is not part of this call's history
+    before = len(server.requests)
+    with pytest.raises(RateLimited, match="weight budget") as caught:
+        get(transport)
+    assert caught.value.request_sent is expected
+    assert len(server.requests) - before == (0 if not earlier else len(earlier))
+
+
+@pytest.mark.parametrize("name", ["first attempt", "after a 5xx reply", "after a timeout"])
+def test_a_deadline_reached_during_the_budget_wait_reports_the_whole_call(name):
+    earlier, expected = HISTORIES[name]
+    # a one-unit budget: the next attempt waits for the window, and that wait ends exactly at the deadline, so the
+    # attempt is refused inside the transport BEFORE it sends (the pre-send deadline check)
+    policy = HttpPolicy(weight_budget_per_min=1, max_budget_wait_s=100.0, deadline_s=60.0, backoff_base_s=0.5,
+                        jitter=0.0)
+    transport, server, _ = build([ok({})] if not earlier else [*earlier, ok({})], policy=policy)
+    if not earlier:
+        get(transport)
+    before = len(server.requests)
+    with pytest.raises(ProviderUnavailable, match="deadline") as caught:
+        get(transport)
+    assert caught.value.request_sent is expected, (name, caught.value.request_sent)
+    assert len(server.requests) - before == len(earlier)
+
+
+@pytest.mark.parametrize("name, replies, expected", [
+    ("5xx until the retries end", [status(503)] * 4, True),
+    ("timeouts until the retries end", [TIMEOUT] * 4, None),
+    ("a timeout then 5xx until the end", [TIMEOUT, *[status(503)] * 3], None),
+    ("a 5xx then timeouts until the end", [status(503), *[TIMEOUT] * 3], None),
+])
+def test_giving_up_reports_the_whole_call(name, replies, expected):
+    transport, server, _ = build(replies)
+    with pytest.raises(ProviderUnavailable) as caught:
+        get(transport)
+    assert caught.value.request_sent is expected and len(server.requests) == 4
+
+
+@pytest.mark.parametrize("name", list(HISTORIES))
+def test_a_malformed_reply_reports_the_whole_call(name):
+    earlier, _ = HISTORIES[name]
+    expected = None if any(r is TIMEOUT for r in earlier) else True
+    transport, server, _ = build([*earlier, httpx.Response(200, content=b"not json")])
+    with pytest.raises(MalformedResponse) as caught:
+        get(transport)
+    assert caught.value.request_sent is expected and len(server.requests) == len(earlier) + 1
+
+
+@pytest.mark.parametrize("status_code, kind", [(429, RL), (418, BAN), (451, GEO)])
+def test_a_restriction_after_an_uncertain_attempt_is_recorded_first_and_stays_unknown_for_the_call(status_code, kind):
+    gate = FakeGate()
+    transport, server, _ = build([TIMEOUT, status(status_code)], gate=gate)
+    with pytest.raises(ProviderError) as caught:
+        get(transport)
+    kinds = [e[0] for e in gate.events]
+    assert kinds == ["check", "check", "record"]  # both attempts asked, and the record came before the raise
+    assert caught.value.request_sent is None and len(server.requests) == 2
+
+
+def test_a_restriction_after_a_reply_is_a_received_response():
+    transport, _, _ = build([status(503), status(451)], gate=FakeGate())
+    with pytest.raises(GeoRestricted) as caught:
+        get(transport)
+    assert caught.value.request_sent is True
+
+
+def test_an_unconfirmed_marker_on_a_retry_ends_the_call_with_no_further_request_or_wait():
+    gate = DeniesAttempt(2)
+    transport, server, fake = build([TIMEOUT, ok({})], gate=gate)
+    with pytest.raises(ProviderGateUnavailable) as caught:
+        get(transport)
+    assert caught.value.request_sent is None and len(server.requests) == 1
+    assert fake.sleeps == [0.5]  # only the backoff before the refused retry; nothing after the refusal
+
+
+def test_a_later_success_after_an_uncertain_attempt_is_still_a_success():
+    transport, server, _ = build([TIMEOUT, status(503), ok({"serverTime": 1})])
+    assert get(transport).data == {"serverTime": 1} and len(server.requests) == 3
+
+
+def test_the_history_is_per_call_and_never_carried_to_the_next_call():
+    transport, _, _ = build([TIMEOUT, TIMEOUT, TIMEOUT, TIMEOUT, status(451)], gate=FakeGate())
+    with pytest.raises(ProviderUnavailable) as first:
+        get(transport)
+    assert first.value.request_sent is None
+    with pytest.raises(GeoRestricted) as second:
+        get(transport)
+    assert second.value.request_sent is True  # the earlier call's uncertainty is not this call's
+
+
+def test_the_merge_rule_itself():
+    from tradeplat.market_data.providers.http import _SendHistory
+    cases = [(False, False, False, False), (False, False, True, True), (False, False, None, None),
+             (False, True, False, True), (False, True, True, True), (False, True, None, None),
+             (True, False, False, None), (True, False, True, None), (True, False, None, None),
+             (True, True, False, None), (True, True, True, None), (True, True, None, None)]
+    for uncertain, answered, attempt, expected in cases:
+        history = _SendHistory()
+        history.uncertain, history.answered = uncertain, answered
+        assert history.merge(attempt) is expected, (uncertain, answered, attempt)

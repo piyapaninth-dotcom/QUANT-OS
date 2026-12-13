@@ -191,6 +191,24 @@ class WeightBudget:
         raise RateLimited("local weight budget never freed up", retry_after_s=self._window, endpoint=endpoint)
 
 
+class _SendHistory:
+    """What the attempts of ONE get_json call have established. Local to the call; it is never stored on the Transport.
+
+    `uncertain`: some attempt may have been sent and ended without a reply. `answered`: some attempt read a reply.
+    An exception's own `request_sent` describes only the attempt that raised it; `merge` makes it describe the call.
+    """
+    __slots__ = ("answered", "uncertain")
+
+    def __init__(self) -> None:
+        self.uncertain = False
+        self.answered = False
+
+    def merge(self, attempt: bool | None) -> bool | None:
+        if self.uncertain or attempt is None:
+            return None  # uncertainty is never downgraded, and a later reply never erases it
+        return True if attempt or self.answered else False  # a reply was read on at least one attempt, or none was sent
+
+
 class Transport:
     def __init__(
         self,
@@ -269,6 +287,14 @@ class Transport:
     # --- the one public call ---
 
     def get_json(self, path: str, params: Mapping[str, str | int] | None = None) -> JsonResponse:
+        history = _SendHistory()  # per call, never per Transport: request_sent must describe the WHOLE call
+        try:
+            return self._get_json(path, params, history)
+        except ProviderError as exc:  # only provider failures: a programming error or BaseException passes untouched
+            exc.request_sent = history.merge(exc.request_sent)  # in place: same object, type, message, cause, traceback
+            raise
+
+    def _get_json(self, path: str, params: Mapping[str, str | int] | None, history: _SendHistory) -> JsonResponse:
         query = {k: str(v) for k, v in (params or {}).items()}
         weight = self._weight(path, query)
         started = self._clock()
@@ -285,7 +311,7 @@ class Transport:
             try:
                 self._budget.acquire(weight, path, max_wait_s=max(0.0, deadline_at - self._clock()))
             except RateLimited as exc:  # our own budget, raised before THIS attempt sends
-                exc.request_sent = sent  # False on a first attempt; else what the earlier attempts left (None or True)
+                exc.request_sent = False  # this attempt sent nothing; get_json merges the earlier attempts into it
                 raise
             sent_at = self._clock()
             sent = None  # from here a request may be out, even if we never read an answer
@@ -296,8 +322,10 @@ class Transport:
                                         request_sent=True) from exc  # a reply was being read
             except httpx.TransportError as exc:
                 failure = type(exc).__name__
+                history.uncertain = True  # a timeout or cut connection never proves that nothing was sent
             else:
                 sent = True
+                history.answered = True
                 used = _header_int(headers, _USED_WEIGHT_HEADER)
                 if used is not None:
                     self._budget.observe(used)
