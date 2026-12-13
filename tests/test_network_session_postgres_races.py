@@ -361,9 +361,21 @@ def test_pg_a_restriction_is_saved_even_when_authorization_changed_while_the_req
         assert strikes == 1 and (cooldown if status == 429 else ban) is not None
         assert marker(observer) == held  # record never touches ownership
         sent = len(wire.calls)
-        with pytest.raises(CapabilityGateRefused) as later:  # SOURCE: the verifier names the authorization first
-            get(session)
-        assert later.value.code is code and len(wire.calls) == sent
+        if status == 418:  # CI-PROVEN (run 49168746529): the client remembers a ban and refuses before the gate
+            with pytest.raises(ProviderBanned) as local:
+                get(session)
+            assert type(local.value) is ProviderBanned and local.value.request_sent is False
+            assert len(wire.calls) == sent and marker(observer) == held
+            probe = opened(engine)  # a fresh session has no in-process ban, so the gate is consulted
+        else:
+            probe = None
+        with ExitStack() as stack:
+            target, probe_wire = stack.enter_context(probe) if probe else (session, wire)
+            with pytest.raises(CapabilityGateRefused) as later:  # SOURCE: the verifier names the authorization first
+                get(target)  # ASSUMED on PostgreSQL for the fresh 418 session (precedence over the persisted ban)
+            assert type(later.value) is CapabilityGateRefused and later.value.code is code
+            assert later.value.request_sent is False and len(probe_wire.calls) == (sent if probe is None else 0)
+            assert marker(observer) == held  # refused before marker acquisition: ownership untouched
     invariants(observer)
 
 
