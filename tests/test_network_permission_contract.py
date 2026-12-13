@@ -428,7 +428,7 @@ def test_the_module_reads_no_clock_by_construction():
     assert result.observed_at == NOW - timedelta(seconds=10)
 
 
-def test_the_new_module_is_not_a_gate_and_nothing_in_production_imports_it():
+def test_the_permission_module_is_not_a_gate_and_only_the_capability_gate_imports_it():
     users = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tradeplat").rglob("*.py")
                    if p != SOURCE and "network_permission_contract" in p.read_text(encoding="utf-8"))
-    assert users == []
+    assert users == ["tradeplat/market_data/network_request_gate.py"]  # C8e-5c-B: the capability gate, nothing else

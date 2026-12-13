@@ -458,7 +458,8 @@ def test_only_the_repositories_and_their_shared_helper_import_the_pure_contract(
                      "tradeplat/market_data/network_authorization_repository.py",
                      "tradeplat/market_data/network_deployment_repository.py",
                      "tradeplat/market_data/network_permission_contract.py",  # C8e-5b: pure composition, no I/O
-                     "tradeplat/market_data/network_policy_repository.py"]
+                     "tradeplat/market_data/network_policy_repository.py",
+                     "tradeplat/market_data/network_request_gate.py"]  # C8e-5c-B: the capability gate, check path only
 
 
 def test_an_unknown_commit_can_carry_its_reference_for_reconciliation():

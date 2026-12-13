@@ -188,7 +188,7 @@ def test_the_downgrade_documents_that_it_erases_restrictions():
 # --- who touches the table ---
 
 def test_only_the_gate_module_reads_or_writes_provider_state_and_nothing_inserts_rows():
-    allowed = {"db.py", "provider_gate.py"}  # the model, and the one reader/writer (S6a)
+    allowed = {"db.py", "provider_gate.py", "network_request_gate.py"}  # model, legacy gate (S6a), capability gate
     sources = sorted((ROOT / "tradeplat").rglob("*.py"))
     users = [p.name for p in sources if p.name not in allowed
              and ("ProviderStateRow" in p.read_text(encoding="utf-8")

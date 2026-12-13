@@ -585,6 +585,9 @@ def test_only_the_models_file_mentions_the_new_tables_among_production_modules()
         "network_authorization_repository.py": (  # C8e-4c activation writer: reads the facts, inserts one epoch
             "network_authorization", "network_deployment", "network_policy_snapshot", "NetworkAuthorizationRow",
             "NetworkAuthorizationEventRow", "NetworkDeploymentRow", "NetworkPolicySnapshotRow"),
+        "network_request_gate.py": (  # C8e-5c-B check path: reads the highest rows, writes none of these tables
+            "NetworkAuthorizationRow", "NetworkAuthorizationEventRow", "NetworkDeploymentRow",
+            "NetworkPolicySnapshotRow"),
     }
     users = []
     for p in (ROOT / "tradeplat").rglob("*.py"):
@@ -607,9 +610,12 @@ def test_the_migration_has_no_network_credential_or_default_identity_code():
 
 def test_no_authorization_or_gate_code_was_added():
     prod = {p.name for p in (ROOT / "tradeplat" / "market_data").rglob("*.py")}
-    # the one allowed authorization-named module is the pure contract (C8e-2); any gate, factory or other is refused
-    assert not {n for n in prod if "network_gate" in n or "network_factory" in n or "authorization" in n
-                if n not in ("network_authorization_contract.py", "network_authorization_repository.py")}
+    # the authorization-named modules are the pure contract (C8e-2) and the repository (C8e-4c); the ONLY gate module is
+    # the capability request gate (C8e-5c-B, check path only; the legacy provider_gate.py predates this milestone).
+    # Any other gate or factory module is refused by name, whatever it is called, as long as it says gate or factory.
+    allowed = ("network_authorization_contract.py", "network_authorization_repository.py", "network_request_gate.py",
+               "provider_gate.py")
+    assert not {n for n in prod if "gate" in n or "factory" in n or "authorization" in n if n not in allowed}
 
 
 # ---------- PostgreSQL (CI only) ----------
