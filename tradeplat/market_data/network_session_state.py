@@ -139,15 +139,21 @@ def begin_request(state: SessionState) -> tuple[SessionState, Admission]:
     return replace(state, phase=SessionPhase.ACTIVE, busy=True), Admission(True)
 
 
-def complete_request(state: SessionState, outcome: GateOutcome,
-                     break_reason: BreakReason | None = None) -> tuple[SessionState, Completion]:
+def complete_request(state: SessionState, outcome: GateOutcome, break_reason: BreakReason | None = None, *,
+                     response_received: bool = False) -> tuple[SessionState, Completion]:
     """The running request ended. An invalid argument raises and changes nothing. A completion with no running request
-    is refused and changes nothing. A BROKEN session keeps its phase and its FIRST reason."""
+    is refused and changes nothing. A BROKEN session keeps its phase and its FIRST reason.
+
+    `outcome` is what the session will PROPOSE at cleanup; `response_received` says a response was actually read and may
+    be handed to the caller. They are separate: a response can arrive while the outcome stays UNKNOWN (an earlier
+    attempt of the same call may have been delivered). A failed request can never claim a response."""
     if not isinstance(outcome, GateOutcome) or not (break_reason is None or isinstance(break_reason, BreakReason)):
         raise ValueError("a GateOutcome and an optional BreakReason are required")
+    if not isinstance(response_received, bool) or (response_received and outcome is GateOutcome.FAILED):
+        raise ValueError("a response can only be received by a request that did not fail")
     if not state.busy:
         return state, Completion(False, False, _no_claim(state))
-    deliverable = state.phase is SessionPhase.ACTIVE and break_reason is None and outcome is GateOutcome.SUCCESS
+    deliverable = state.phase is SessionPhase.ACTIVE and break_reason is None and response_received
     phase, reason = state.phase, state.broken_reason
     if break_reason is not None and phase is not SessionPhase.BROKEN:
         phase, reason = SessionPhase.BROKEN, break_reason

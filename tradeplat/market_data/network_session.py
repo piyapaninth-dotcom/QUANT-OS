@@ -1,15 +1,34 @@
-"""A scoped session that owns one permission gate and one HTTP client (M2-C8f-C-C-C-B). Foundation only.
+"""A scoped session that owns one permission gate and one HTTP client (M2-C8f-C-C-C-B and -C-C-C-C-B).
 
 What exists: a private builder, an exact agreement check between the compiled policy, the code allowlists and the
-explicit HTTP policy, ownership of exactly one gate and one client, a one-shot cleanup, and a context manager. What does
-not exist, by design: any way to send a request (there is no get_json yet), any way to build a client that can reach the
-network, any way to hand the caller the gate, the client, the seal, the engine or a flag. Only a mock transport is
-accepted, and the client refuses every other transport on its own as well.
+explicit HTTP policy, ownership of exactly one gate and one client, a one-request-at-a-time `get_json`, a one-shot
+cleanup, and a context manager. What does not exist, by design: any way to build a client that can reach the network
+(only a mock transport is accepted, and the client refuses every other transport on its own as well), and any way to
+hand the caller the gate, the client, the seal, the engine or a flag.
+
+Requests. `get_json` has the client's own signature and return type. The state lock is held only around one pure
+transition, never around the client, the gate, the database or a log call. A second request (from another thread, or
+re-entrantly from the same one) is refused at once, never blocked. The client does all validation, gate checks, budget
+accounting, retries, restriction recording and size limits; the session adds none of them. When the call ends, in any
+way, the session reads whether the gate has ended (a plain attribute: lost marker, unknown commit, a failed restriction
+save, an unexpected gate error), then completes the state in ONE transition and uses only the decision of that
+transition: a response is handed over only if the session was still open, otherwise the call raises
+SessionEndedDuringRequest (a reply WAS read, so request_sent is True). A failure re-raises the ORIGINAL exception.
+Temporary refusals (restriction, revocation, database outage) leave the session usable; a gate that has ended, any
+non-provider exception and any BaseException make it BROKEN for good.
+
+Accounting. A returned response proposes UNKNOWN at cleanup, not SUCCESS: the client does not report whether an earlier
+attempt of the same call may have been delivered, so the session cannot call the call clean. A kept marker simply
+expires. (Before any real-network use the client must report that history.) A plain ValueError from the client (an
+unknown path, a forbidden parameter, an invalid weight) also breaks the session, because it cannot be told from an
+internal error; the marker, if one is held, then waits for its expiry.
 
 Closing never waits. Cleanup is claimed exactly once by the pure state machine and runs outside the state lock: close
 the client, then ask the gate to finish with the outcome the state machine proposes (an unused session proposes UNKNOWN
-and the gate answers NOT_HELD). `terminated` means a close was requested; `cleanup_complete` means the cleanup sequence
-ended; `finish_status` is the gate's own report and the only authority on whether a marker was released.
+and the gate answers NOT_HELD). A close during a request only stops new work: the request's own thread runs the
+cleanup after the client call, and after any restriction was recorded, returned. `terminated` means a close was
+requested; `cleanup_complete` means the cleanup sequence ended; `finish_status` is the gate's own report and the only
+authority on whether a marker was released.
 """
 import logging
 import threading
@@ -22,13 +41,19 @@ import httpx
 from tradeplat.market_data.network_factory import BudgetModel, FactoryConfig, PolicyBinding, bind_policy
 from tradeplat.market_data.network_request_gate import CapabilityRequestGate, GateFinishStatus, _mint_binding_seal
 from tradeplat.market_data.network_session_state import (
+    AdmissionRefusal,
+    BreakReason,
     CleanupDecision,
+    Completion,
     SessionPhase,
+    begin_request,
+    classify_exception,
+    complete_request,
     new_state,
     request_close,
 )
-from tradeplat.market_data.providers.base import GateOutcome, ProviderGateUnavailable
-from tradeplat.market_data.providers.http import HttpPolicy, Transport
+from tradeplat.market_data.providers.base import GateOutcome, ProviderError, ProviderGateUnavailable
+from tradeplat.market_data.providers.http import HttpPolicy, JsonResponse, Transport
 
 if TYPE_CHECKING:  # the engine is only handed to the gate; nothing here imports a database library when it runs
     from sqlalchemy import Engine
@@ -37,6 +62,7 @@ log = logging.getLogger(__name__)
 
 _BUILD = object()  # the private construction stamp: no caller can hold it
 _TERMINAL = "the session is closed or broken"
+_BUSY = "a request is already running"
 _ENDED = (SessionPhase.CLOSING, SessionPhase.CLOSED, SessionPhase.BROKEN)
 
 
@@ -49,6 +75,28 @@ class SessionRefused(ProviderGateUnavailable):
 
     def __init__(self, text: str = _TERMINAL) -> None:
         super().__init__(text, request_sent=False)
+
+
+class SessionBusy(SessionRefused):
+    """Another request is running (on another thread, or this one calling again from inside the request)."""
+
+    def __init__(self) -> None:
+        super().__init__(_BUSY)
+
+
+class SessionClosed(SessionRefused):
+    """The session is closing, closed or broken."""
+
+    def __init__(self) -> None:
+        super().__init__(_TERMINAL)
+
+
+class SessionEndedDuringRequest(ProviderError):
+    """A response was read, but the session ended before it could be handed over, so it is withheld. A reply WAS read,
+    so this is never a proven-unsent error."""
+
+    def __init__(self) -> None:
+        super().__init__("the session ended while the request was running: the result was withheld", request_sent=True)
 
 
 def _one(_query: Mapping[str, str]) -> int:
@@ -121,6 +169,36 @@ class NetworkSession:
         with self._lock:
             return self._finish_status
 
+    def get_json(self, path: str, params: Mapping[str, str | int] | None = None) -> JsonResponse:
+        with self._lock:
+            self._state, admission = begin_request(self._state)
+        if not admission.admitted:
+            raise SessionBusy() if admission.refusal is AdmissionRefusal.BUSY else SessionClosed()
+        try:  # the next statement after admission: nothing can leave the request marked busy before this point
+            response = self._transport.get_json(path, params)
+        except BaseException as exc:
+            outcome, reason = classify_exception(exc)
+            self._complete(outcome, reason, received=False)
+            raise  # the very same exception object: nothing is wrapped, swallowed or replaced
+        completion = self._complete(GateOutcome.UNKNOWN, None, received=True)  # see "Accounting" above
+        if completion.result_deliverable:
+            return response
+        raise SessionEndedDuringRequest()
+
+    def _complete(self, outcome: GateOutcome, reason: BreakReason | None, *, received: bool) -> Completion:
+        """The one completion path. The gate is asked whether it ended BEFORE the transition, so a terminal gate is
+        always seen before a result could be handed over; only the returned decision is used afterwards."""
+        if reason is None and self._gate.ended:
+            reason = BreakReason.GATE_ENDED
+        with self._lock:
+            self._state, completion = complete_request(self._state, outcome, reason, response_received=received)
+        if completion.cleanup.claimed:
+            try:  # the last request out ends the session; a failure here must not replace its result or error
+                self._cleanup(completion.cleanup)
+            except Exception as exc:  # noqa: BLE001  (a BaseException is not caught: it propagates, chained)
+                log.warning("session cleanup failed (%s)", type(exc).__name__)
+        return completion
+
     def close(self) -> None:
         """Idempotent and never waits. Idle: end the session now. A request running elsewhere would end it later."""
         with self._lock:
@@ -149,7 +227,7 @@ class NetworkSession:
     def __enter__(self) -> NetworkSession:
         with self._lock:
             if self._state.phase in _ENDED:
-                raise SessionRefused()
+                raise SessionClosed()
         return self
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None,

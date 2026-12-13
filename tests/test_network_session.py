@@ -229,11 +229,10 @@ def test_the_agreement_error_text_is_fixed_and_leaks_nothing():
 
 # ---------- the public surface ----------
 
-def test_the_session_exposes_only_close_the_context_manager_and_three_read_only_properties():
+def test_the_session_exposes_only_get_json_close_the_context_manager_and_three_read_only_properties():
     session = build()
     public = {n for n in dir(session) if not n.startswith("_")}
-    assert public == {"close", "terminated", "cleanup_complete", "finish_status"}
-    assert not hasattr(session, "get_json") and not hasattr(NetworkSession, "get_json")
+    assert public == {"get_json", "close", "terminated", "cleanup_complete", "finish_status"}
     for name in ("terminated", "cleanup_complete", "finish_status"):
         with pytest.raises(AttributeError):
             setattr(session, name, True)
@@ -472,15 +471,17 @@ def test_the_session_module_imports_no_database_library_at_run_time_and_builds_n
     assert not {m for m in runtime if m.startswith(("sqlalchemy", "psycopg", "requests", "urllib", "socket"))}
     code = code_of(SOURCE)
     for needle in ("HTTP" + "Transport", "httpx.Client", "environ", "getenv", "sle" + "ep(", "datetime.now",
-                   "open(", "get_json", "network_capabilities", "network_permission_contract",
+                   "open(", "network_capabilities", "network_permission_contract",
                    "network_authorization_contract", "provider_state", "_network_binding_seal"):
         assert needle not in code, needle
 
 
 def test_the_session_lock_is_only_taken_around_pure_transitions_and_status_writes():
     code = code_of(SOURCE)
-    assert code.count("with self._lock:") == 6  # three properties, close, enter, status publication
-    for call in ("self._transport.close()", "self._gate.finish(", "log.warning("):
+    # three properties, close, enter, status publication, request admission, request completion
+    assert code.count("with self._lock:") == 8
+    for call in ("self._transport.close()", "self._transport.get_json(", "self._gate.finish(", "self._gate.ended",
+                 "log.warning(", "self._cleanup("):
         for block in code.split("with self._lock:")[1:]:
             head = block.split("\n")[1:3]  # the line(s) directly under the lock
             assert not any(call in line for line in head), call

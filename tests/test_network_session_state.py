@@ -27,6 +27,7 @@ from tradeplat.market_data.providers.base import GateOutcome, ProviderError, Pro
 SOURCE = Path(ns.__file__)
 S, F, U = GateOutcome.SUCCESS, GateOutcome.FAILED, GateOutcome.UNKNOWN
 P = SessionPhase
+GOT = {"response_received": True}
 
 
 # ---------- exploring every reachable state ----------
@@ -37,8 +38,11 @@ def moves(state: SessionState):
     yield "begin", s, False, a
     for outcome in GateOutcome:
         for reason in (None, *BreakReason):
-            s, c = complete_request(state, outcome, reason)
-            yield f"complete {outcome.value} {reason}", s, c.cleanup.claimed, c
+            for received in (False, True):
+                if received and outcome is GateOutcome.FAILED:
+                    continue  # a failed request cannot have received a response: that combination raises
+                s, c = complete_request(state, outcome, reason, response_received=received)
+                yield f"complete {outcome.value} {reason} received={received}", s, c.cleanup.claimed, c
     s, d = request_close(state)
     yield "close", s, d.claimed, d
     for reason in BreakReason:
@@ -137,13 +141,13 @@ def test_no_request_is_admitted_after_termination_and_none_while_one_runs():
             assert a.admitted and a.refusal is None and s.busy and s.phase is P.ACTIVE
 
 
-def test_a_successful_result_is_never_deliverable_after_close_or_break():
+def test_a_response_is_deliverable_only_if_one_was_received_and_nothing_ended_the_session_meanwhile():
     for st, label, nxt, _, result in EDGES:
         if label.startswith("complete") and result.accepted:
             if result.result_deliverable:
-                assert st.phase is P.ACTIVE and st.busy and nxt.phase is P.ACTIVE and "SUCCESS" in label
-                assert "None" in label  # no break reason came with it
-            if st.phase in (P.CLOSING, P.BROKEN):
+                assert st.phase is P.ACTIVE and st.busy and nxt.phase is P.ACTIVE and "FAILED" not in label
+                assert "None" in label and "received=True" in label  # no break reason, and a response was read
+            if st.phase in (P.CLOSING, P.BROKEN) or "received=False" in label:
                 assert not result.result_deliverable
 
 
@@ -179,8 +183,9 @@ def run(*steps):
         kind = step[0]
         if kind == "begin":
             state, r = begin_request(state)
-        elif kind == "done":
-            state, r = complete_request(state, *step[1:])
+        elif kind == "done":  # an optional trailing dict carries keyword arguments
+            state, r = complete_request(state, *[a for a in step[1:] if not isinstance(a, dict)],
+                                        **{k: v for a in step[1:] if isinstance(a, dict) for k, v in a.items()})
         elif kind == "close":
             state, r = request_close(state)
         else:
@@ -210,11 +215,36 @@ def test_a_repeated_close_never_claims_twice():
 
 
 def test_a_request_that_completes_while_open_stays_open_and_delivers():
-    st2, res = run(("begin",), ("done", S))
+    st2, res = run(("begin",), ("done", S, None, GOT))
     assert st2.phase is P.ACTIVE and not st2.busy and not st2.cleanup_claimed
     assert res[1].accepted and res[1].result_deliverable and not res[1].cleanup.claimed
-    st3, res3 = run(("begin",), ("done", S), ("begin",), ("done", S))
+    st3, res3 = run(("begin",), ("done", S, None, GOT), ("begin",), ("done", S, None, GOT))
     assert st3.aggregate is S and res3[3].result_deliverable
+
+
+def test_delivery_and_the_proposed_outcome_are_separate_a_response_can_arrive_with_an_unknown_outcome():
+    state, (_, done) = run(("begin",), ("done", U, None, GOT))
+    assert done.result_deliverable and state.aggregate is U and state.phase is P.ACTIVE and not state.cleanup_claimed
+    closed, (_, close, done) = run(("begin",), ("close",), ("done", U, None, GOT))
+    assert not done.result_deliverable and done.cleanup == CleanupDecision(True, False, U, False, U)  # close won
+    broken, (_, __, done) = run(("begin",), ("break", BreakReason.GATE_ENDED), ("done", U, None, GOT))
+    assert not done.result_deliverable and done.cleanup.release_forbidden and broken.phase is P.BROKEN
+    _, (_, done) = run(("begin",), ("done", U, BreakReason.GATE_ENDED, GOT))
+    assert not done.result_deliverable  # a response was read but the gate ended with it: withheld
+    for outcome in (S, U):
+        _, (_, done) = run(("begin",), ("done", outcome))  # no response was received: never deliverable
+        assert not done.result_deliverable
+
+
+def test_a_failed_request_cannot_claim_a_response_and_the_flag_must_be_a_bool():
+    busy, _ = begin_request(new_state())
+    for bad in (None, 1, "yes", 0):
+        with pytest.raises(ValueError):
+            complete_request(busy, S, None, response_received=bad)  # type: ignore[arg-type]
+    for reason in (None, BreakReason.CANCELLED):
+        with pytest.raises(ValueError):
+            complete_request(busy, F, reason, response_received=True)
+    assert busy.busy and busy.aggregate is None
 
 
 def test_broken_while_idle_claims_cleanup_and_forbids_release():
