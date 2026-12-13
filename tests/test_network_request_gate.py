@@ -583,9 +583,10 @@ def test_pure_verification_alone_is_never_permission(monkeypatch):
 
 # ---------- the surface and the isolation of the module ----------
 
-def test_the_gate_exposes_the_three_protocol_methods_and_two_read_only_properties():
+def test_the_gate_exposes_the_three_protocol_methods_and_four_read_only_properties():
     public = {n for n in dir(CapabilityRequestGate) if not n.startswith("_")}
-    assert public == {"check", "record", "finish", "ended", "finish_status"}
+    # capability and policy_hash: read-only identity evidence added in C8f-C-B, no I/O and no state
+    assert public == {"check", "record", "finish", "ended", "finish_status", "capability", "policy_hash"}
     gate = build()
     assert isinstance(gate, RequestGate)  # structural only: it is not trusted and authorizes nothing by itself
     assert not [n for n in vars(gate) if "session" in n.lower() or "connection" in n.lower()]

@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from tradeplat.core.logging import redact
+from tradeplat.market_data._network_binding_seal import CapabilityBindingSeal
 from tradeplat.market_data.providers.base import (
     GeoRestricted,
     MalformedResponse,
@@ -204,14 +205,18 @@ class Transport:
         sleep: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,  # noqa: S311  (backoff jitter, not security)
         body_decoder: Callable[[bytes], Any] = parse_json,  # HTTP 200 only; must raise ValueError on a bad body
+        _binding_seal: CapabilityBindingSeal | None = None,  # private (C8f-C-B): checked below, lifts nothing
     ) -> None:
         self.base_url = validate_base_url(base_url, allowed_hosts)  # a bad URL is reported first
         if not isinstance(http_transport, httpx.MockTransport):
+            # A seal does NOT change this (C8f-C-B): a real transport is refused with or without a seal.
             # D-020: no gate that exists today can be proven to be the real one (a test double has the same three
             # methods), so a transport that can reach the network is refused, gate or not, until the PostgreSQL gate
             # and its trust rule exist (S6). shortcut: a MockTransport subclass is trusted test code, not a sandbox.
             raise ProviderGateUnavailable("real-network transports are disabled until the PostgreSQL gate exists",
                                           request_sent=False)
+        if _binding_seal is not None:  # only after the mock-only refusal above: a seal never changes that rule
+            self._check_binding_seal(_binding_seal, gate, endpoints, policy)
         if gate is not None and not isinstance(gate, RequestGate):
             raise TypeError("gate must provide check, record and finish")
         if not callable(body_decoder):
@@ -236,6 +241,20 @@ class Transport:
             headers={"Accept": "application/json", "User-Agent": "quant-os-market-data/1"},
             limits=httpx.Limits(max_connections=2, max_keepalive_connections=2),
         )
+
+    def _check_binding_seal(self, seal: object, gate: object, endpoints: Mapping[str, WeightFn],
+                         policy: HttpPolicy | None) -> None:
+        """Exact agreement between a minted seal and what this transport is being built with. Fixed text only."""
+        try:  # a malformed seal or a gate whose accessors misbehave gets the same fixed refusal, never a raw error
+            ok = (type(seal) is CapabilityBindingSeal and gate is seal.gate  # the very gate it was minted for
+                  and urlsplit(self.base_url).hostname == seal.host
+                  and tuple(sorted(endpoints)) == seal.endpoints and policy == seal.http_policy
+                  and getattr(gate, "capability", None) == seal.capability  # read-only identity accessors
+                  and getattr(gate, "policy_hash", None) == seal.policy_hash)
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok:
+            raise ProviderGateUnavailable("the binding seal does not match this client", request_sent=False)
 
     def close(self) -> None:
         self._client.close()

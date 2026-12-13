@@ -25,7 +25,7 @@ import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
@@ -38,6 +38,7 @@ from tradeplat.db import (
     ProviderStateRow,
     as_utc,
 )
+from tradeplat.market_data._network_binding_seal import _SEAL, CapabilityBindingSeal
 from tradeplat.market_data._network_repository_txn import db_now, short_txn
 from tradeplat.market_data.network_authorization_contract import (
     AuthorizationOperationError,
@@ -249,6 +250,10 @@ def _valid_holder(value: object) -> str:
     raise ContractError("holder_id must be a canonical lowercase non-nil UUID")
 
 
+if TYPE_CHECKING:
+    from tradeplat.market_data.network_factory import PolicyBinding
+
+
 class CapabilityRequestGate:
     """One capability, one session. Only `check` exists in this slice. See the module docstring."""
 
@@ -288,6 +293,16 @@ class CapabilityRequestGate:
         # One lock serializes the whole of check(), record() and finish(), database work included. The row lock in
         # PostgreSQL does not protect these fields. No public method calls another, so it is never re-entered.
         self._lock = threading.Lock()
+
+    @property
+    def capability(self) -> str:
+        """Read-only identity evidence (C8f-C-B): which capability this gate serves. No I/O, no state."""
+        return self._capability.value
+
+    @property
+    def policy_hash(self) -> str:
+        """Read-only identity evidence: the hash of the compiled policy this gate was built with."""
+        return self._hash
 
     @property
     def ended(self) -> bool:
@@ -447,3 +462,18 @@ class CapabilityRequestGate:
             row.updated_at = now  # nothing else is written: strikes, bans and history stay as they are
             return new.in_flight_epoch
 
+
+def _mint_binding_seal(gate: object, binding: PolicyBinding,
+                              http_policy: Any) -> CapabilityBindingSeal:
+    """The ONLY place a binding seal is made (C8f-C-B). It needs the exact gate class, which no other module may
+    import. It lifts nothing: the HTTP client still refuses every transport that is not a mock.
+    The gate's marker lifetime must come from the client's deadline, or the send-by guard is meaningless."""
+    if type(gate) is not CapabilityRequestGate:  # exact type: a subclass, a fake or the legacy gate is refused
+        raise ContractError("an exact CapabilityRequestGate is required")
+    if binding.capability.value != gate.capability or binding.policy_hash != gate.policy_hash:
+        raise ContractError("the binding does not describe this gate")
+    if gate._ttl != timedelta(seconds=math.ceil(http_policy.deadline_s) + MARKER_MARGIN_S):
+        raise ContractError("the gate and the client must use the same deadline")
+    return CapabilityBindingSeal(capability=gate.capability, policy_hash=gate.policy_hash, host=binding.host,
+                                     endpoints=tuple(sorted(binding.endpoints)), http_policy=http_policy, gate=gate,
+                                     seal=_SEAL)
