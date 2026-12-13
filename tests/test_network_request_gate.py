@@ -627,7 +627,7 @@ def test_no_production_module_imports_the_gate():
     users = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tradeplat").rglob("*.py")
                    if p != SOURCE and "network_request_gate" in p.read_text(encoding="utf-8"))
     scripts = [p.name for p in (ROOT / "scripts").rglob("*.py") if "network_request_gate" in p.read_text("utf-8")]
-    assert users == [] and scripts == []
+    assert users == ["tradeplat/market_data/network_session.py"] and scripts == []  # C8f-C-C-C-B: one session
 
 
 def test_this_module_neither_sleeps_nor_touches_the_network():

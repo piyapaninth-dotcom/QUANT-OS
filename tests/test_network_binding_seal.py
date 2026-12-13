@@ -233,7 +233,7 @@ def test_only_the_gate_module_and_the_client_reference_the_seal():
                      "tradeplat/market_data/providers/http.py"]
     for p in PROD.rglob("*.py"):
         if "_mint_binding_seal" in p.read_text(encoding="utf-8"):
-            assert p.name == "network_request_gate.py", p
+            assert p.name in ("network_request_gate.py", "network_session.py"), p  # C8f-C-C-C-B: the one scoped session
 
 
 def test_the_seal_module_imports_nothing_at_run_time_but_the_standard_library():
@@ -261,7 +261,7 @@ def test_providers_import_no_database_and_the_gate_module_is_still_imported_by_n
         assert "sqlalchemy" not in text and "network_request_gate" not in text, p
     importers = [p for p in PROD.rglob("*.py")
                  if p != Path(gate_mod.__file__) and "network_request_gate" in p.read_text("utf-8")]
-    assert importers == []
+    assert [p.name for p in importers] == ["network_session.py"]  # C8f-C-C-C-B: the one scoped session, nothing else
 
 
 def test_this_file_does_not_sleep_or_touch_the_network():
@@ -341,7 +341,7 @@ def test_no_production_code_mints_a_seal_and_minting_has_no_effect_on_the_gate()
     for p in PROD.rglob("*.py"):
         text = p.read_text(encoding="utf-8")
         calls = text.count("_mint_binding_seal(") - text.count("def _mint_binding_seal(")
-        assert calls == 0, p
+        assert calls == (1 if p.name == "network_session.py" else 0), p  # C8f-C-C-C-B: exactly one call, in the session
     for p in (ROOT / "scripts").rglob("*.py"):
         assert "_mint_binding_seal" not in p.read_text(encoding="utf-8"), p
     gate = build()
