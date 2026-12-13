@@ -282,13 +282,18 @@ class Transport:
             attempt += 1
             self._refuse_while_banned(path)  # re-checked on every attempt, never only at the start
             self._check_gate(path)  # on every attempt too: a retry is a new request
-            self._budget.acquire(weight, path, max_wait_s=max(0.0, deadline_at - self._clock()))
+            try:
+                self._budget.acquire(weight, path, max_wait_s=max(0.0, deadline_at - self._clock()))
+            except RateLimited as exc:  # our own budget, raised before THIS attempt sends
+                exc.request_sent = sent  # False on a first attempt; else what the earlier attempts left (None or True)
+                raise
             sent_at = self._clock()
             sent = None  # from here a request may be out, even if we never read an answer
             try:
                 status, headers, body = self._fetch(path, query, deadline_at)
             except httpx.DecodingError as exc:
-                raise MalformedResponse("response body could not be decoded", endpoint=path) from exc
+                raise MalformedResponse("response body could not be decoded", endpoint=path,
+                                        request_sent=True) from exc  # a reply was being read
             except httpx.TransportError as exc:
                 failure = type(exc).__name__
             else:
@@ -395,13 +400,14 @@ class Transport:
             # because int() refuses very long digit strings.
             digits = declared.lstrip("0") or "0"
             if re.fullmatch(r"[0-9]+", declared) and (len(digits) > len(str(limit)) or int(digits) > limit):
-                raise MalformedResponse(f"response declares {digits[:20]} bytes (limit {limit})", endpoint=path)
+                raise MalformedResponse(f"response declares {digits[:20]} bytes (limit {limit})", endpoint=path,
+                                        request_sent=True)
             chunks: list[bytes] = []
             total = 0
             for chunk in response.iter_bytes():  # decoded bytes: a compression bomb is stopped here too
                 total += len(chunk)
                 if total > limit:
-                    raise MalformedResponse(f"response is larger than {limit} bytes", endpoint=path)
+                    raise MalformedResponse(f"response is larger than {limit} bytes", endpoint=path, request_sent=True)
                 chunks.append(chunk)
                 if self._clock() >= deadline_at:  # a slow trickle of bytes must not outlast the deadline either
                     raise ProviderUnavailable(f"deadline of {self.policy.deadline_s:g}s reached", endpoint=path)
@@ -414,7 +420,7 @@ class Transport:
             return self._body_decoder(body)
         except (ValueError, RecursionError) as exc:  # includes JSON errors, bad UTF-8 and refused floats
             raise MalformedResponse(f"not valid JSON of the documented kind ({type(exc).__name__}: {exc})"[:200],
-                                    endpoint=path) from exc
+                                    endpoint=path, request_sent=True) from exc
 
     def _backoff(self, attempt: int) -> float:
         delay = float(min(self.policy.backoff_cap_s, self.policy.backoff_base_s * 2.0 ** (attempt - 1)))

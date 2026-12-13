@@ -738,3 +738,71 @@ def test_retry_after_classification_was_already_ascii_only():
     for value in UNICODE_WEIGHTS:
         assert classify_retry_after(value).kind is RetryAfterKind.UNREADABLE
     assert classify_retry_after("30").seconds == 30
+
+
+# --- send-state metadata (M2-C8f-C-C-B0): request_sent says only what the transport can establish ---
+
+def sent_flag(transport, **kw):
+    with pytest.raises(ProviderError) as caught:
+        get(transport, **kw)
+    return caught.value.request_sent
+
+
+def test_a_reply_that_cannot_be_decoded_is_marked_as_received():
+    broken = httpx.Response(200, content=iter([b"not gzip at all"]), headers={"content-encoding": "gzip"})
+    transport, _, _ = build([broken])
+    with pytest.raises(MalformedResponse, match="could not be decoded") as caught:
+        get(transport)
+    assert caught.value.request_sent is True
+
+
+def test_an_oversize_declared_or_streamed_or_invalid_body_is_marked_as_received():
+    declared = httpx.Response(200, content=b"{}", headers={"content-length": "999999999"})
+    streamed = httpx.Response(200, content=iter([b"x" * 500] * 10))  # no content-length: stopped mid-stream
+    invalid = httpx.Response(200, content=b"not json")
+    for reply in (declared, streamed, invalid):
+        transport, server, _ = build([reply], policy=HttpPolicy(max_body_bytes=1000))
+        assert sent_flag(transport) is True
+        assert len(server.requests) == 1  # and still never retried
+
+
+def test_a_local_budget_refusal_before_any_send_is_marked_unsent():
+    transport, server, fake = build([ok({})] * 2, policy=HttpPolicy(weight_budget_per_min=1, max_budget_wait_s=5))
+    get(transport)
+    with pytest.raises(RateLimited, match="weight budget") as caught:
+        get(transport)
+    assert caught.value.request_sent is False and caught.value.proven_unsent
+    assert fake.sleeps == [] and len(server.requests) == 1
+
+
+def test_a_budget_deadline_refusal_before_any_send_is_marked_unsent():
+    policy = HttpPolicy(weight_budget_per_min=1, max_budget_wait_s=100, deadline_s=2.0)
+    transport, server, _ = build([ok({})] * 2, policy=policy)
+    get(transport)
+    assert sent_flag(transport) is False  # the wait would pass the deadline, so it is refused before sending
+    assert len(server.requests) == 1
+
+
+def test_a_budget_refusal_after_an_uncertain_earlier_attempt_is_not_claimed_unsent():
+    policy = HttpPolicy(weight_budget_per_min=1, max_budget_wait_s=0.1, deadline_s=1000, backoff_base_s=0.01,
+                        max_retries=3)
+    transport, server, _ = build([httpx.ReadTimeout("t"), ok({})], policy=policy)
+    with pytest.raises(RateLimited) as caught:  # the retry cannot be afforded; the first attempt may be out
+        get(transport)
+    assert caught.value.request_sent is None and not caught.value.proven_unsent
+    assert len(server.requests) == 1
+
+
+def test_connection_failures_and_timeouts_stay_uncertain():
+    for failure in (httpx.ConnectError("c"), httpx.ReadTimeout("t"), httpx.RemoteProtocolError("p")):
+        transport, _, _ = build([failure] * 10)
+        assert sent_flag(transport) is None
+
+
+def test_metadata_changes_leave_messages_and_behavior_unchanged():
+    transport, server, _ = build([httpx.Response(200, content=b"not json")])
+    with pytest.raises(MalformedResponse) as caught:
+        get(transport)
+    assert str(caught.value).startswith(f"{TIME}: not valid JSON of the documented kind (")
+    assert caught.value.__cause__ is not None and len(server.requests) == 1
+    assert "http" not in str(caught.value).lower().replace("json", "")
