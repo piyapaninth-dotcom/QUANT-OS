@@ -583,12 +583,11 @@ def test_pure_verification_alone_is_never_permission(monkeypatch):
 
 # ---------- the surface and the isolation of the module ----------
 
-def test_the_gate_exposes_only_check_record_and_ended_and_is_not_yet_a_complete_request_gate():
+def test_the_gate_exposes_the_three_protocol_methods_and_two_read_only_properties():
     public = {n for n in dir(CapabilityRequestGate) if not n.startswith("_")}
-    assert public == {"check", "record", "ended"}
+    assert public == {"check", "record", "finish", "ended", "finish_status"}
     gate = build()
-    assert not isinstance(gate, RequestGate)  # finish comes in a later slice
-    assert not hasattr(gate, "finish")
+    assert isinstance(gate, RequestGate)  # structural only: it is not trusted and authorizes nothing by itself
     assert not [n for n in vars(gate) if "session" in n.lower() or "connection" in n.lower()]
 
 
@@ -609,13 +608,14 @@ def test_the_module_is_isolated_from_the_network_the_transport_and_the_legacy_ga
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0 and node.module
             imported.add(node.module)
-    assert not imported & {"ht" + "tpx", "soc" + "ket", "req" + "uests", "url" + "lib", "asyncio", "threading", "time",
-                           "os", "random"}
+    assert not imported & {"ht" + "tpx", "soc" + "ket", "req" + "uests", "url" + "lib", "asyncio", "time", "os",
+                           "random"}
     assert not [m for m in imported if "providers.http" in m or "provider_gate" in m or "lease" in m]
     for needle in ("provider_gate", "Transport", "ht" + "tpx", "soc" + "ket", "url" + "lib", "os.environ", "getenv",
                    "sle" + "ep", "trading", "api_key", "password"):
         assert needle not in source, needle
     calls = {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+    assert "threading" in imported and "Thread" not in source and "Timer" not in source  # one Lock, no threads
     assert not calls & {"now", "utcnow", "today", "time", "monotonic", "sleep", "connect", "begin", "execute",
                         "commit", "rollback"}
     public = {n for n in dir(gate_mod) if not n.startswith("_")}

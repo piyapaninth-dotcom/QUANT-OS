@@ -18,10 +18,13 @@ NOT guaranteed: the check and the HTTP send are not atomic (a revocation after t
 that is already allowed), and a restored older database copy rewinds authorizations, revocations, restrictions
 and markers.
 """
+import logging
 import math
+import threading
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import Engine, select
@@ -76,7 +79,9 @@ from tradeplat.market_data.provider_state import (
     effective_restriction,
     record_restriction,
 )
+from tradeplat.market_data.provider_state import finish as apply_finish
 from tradeplat.market_data.providers.base import (
+    GateOutcome,
     ProviderError,
     ProviderGateUnavailable,
     RestrictionKind,
@@ -89,6 +94,20 @@ from tradeplat.market_data.providers.base import (
 MARKER_MARGIN_S = 30
 MAX_DEADLINE_S = 3_600
 _REVOKE = "REVOKE"
+log = logging.getLogger(__name__)
+
+
+class GateFinishStatus(StrEnum):
+    """What finish() really achieved, read back from `finish_status`. Only RELEASED means a committed release. The
+    values mean what the same names mean in the older gate; SKIPPED_BROKEN is new (no cleanup was tried)."""
+    NOT_FINISHED = "NOT_FINISHED"
+    NOT_HELD = "NOT_HELD"  # this session never held the marker: nothing to release
+    KEPT_UNKNOWN = "KEPT_UNKNOWN"  # the outcome was UNKNOWN: the marker stays until it expires, on purpose
+    NOT_OWNED = "NOT_OWNED"  # the marker was no longer this session's (or had expired): nothing was changed
+    RELEASED = "RELEASED"  # the marker was cleared (and strikes reset for SUCCESS with nothing active), COMMITTED
+    FAILED = "FAILED"  # the database failed or its answer is unknown: the marker may stay until it expires
+    SKIPPED_BROKEN = "SKIPPED_BROKEN"  # the session was broken: no release was tried, the marker expires by itself
+
 _STATUS_OF = {RestrictionKind.RATE_LIMIT: 429, RestrictionKind.BAN: 418, RestrictionKind.GEO: 451}
 _MAX_RETRY_AFTER_S = 999_999_999  # nine ASCII digits: what classify_retry_after accepts as VALID
 # The columns a restriction record may write, besides updated_at. The marker columns are never in this list.
@@ -264,12 +283,25 @@ class CapabilityRequestGate:
         self._epoch: int | None = None  # set only after a marker acquisition was committed
         self._ended = False  # no further check: a lost marker, a broken or a finished session
         self._broken = False  # a failure that makes this session unusable for everything, record() included
+        self._finished = False  # finish() has run: terminal, and record() is refused too
+        self._finish_status = GateFinishStatus.NOT_FINISHED
+        # One lock serializes the whole of check(), record() and finish(), database work included. The row lock in
+        # PostgreSQL does not protect these fields. No public method calls another, so it is never re-entered.
+        self._lock = threading.Lock()
 
     @property
     def ended(self) -> bool:
         return self._ended
 
+    @property
+    def finish_status(self) -> GateFinishStatus:
+        return self._finish_status
+
     def check(self, path: str) -> None:
+        with self._lock:
+            self._check(path)
+
+    def _check(self, path: str) -> None:
         if self._ended:
             raise _unsent(SessionLost("this gate session has ended: build a new one", request_sent=False), path)
         try:
@@ -309,8 +341,12 @@ class CapabilityRequestGate:
         deployment or policy, needs no marker, and works after a lost marker, an expiry or a revocation, so an observed
         429, 418 or 451 is never dropped. It only extends the stored restriction and never touches the marker. Any
         failure breaks this session for good: it never retries, and the caller must not send again."""
-        if self._broken:
-            raise ProviderGateUnavailable("this gate session is broken: a restriction cannot be recorded",
+        with self._lock:
+            self._record(kind, http_status, retry_after)
+
+    def _record(self, kind: RestrictionKind, http_status: int, retry_after: RetryAfter) -> None:
+        if self._finished or self._broken:
+            raise ProviderGateUnavailable("this gate session is finished or broken: a restriction cannot be recorded",
                                           request_sent=True)
         try:
             if (not isinstance(kind, RestrictionKind) or isinstance(http_status, bool)
@@ -333,6 +369,48 @@ class CapabilityRequestGate:
         except Exception:  # invalid input or a bug: never disguised as a provider restriction
             self._ended = self._broken = True
             raise
+
+    def finish(self, outcome: GateOutcome) -> None:
+        """End this session. SUCCESS and FAILED release the marker only if it is still this session's and live (and
+        SUCCESS resets strikes only when nothing is active); UNKNOWN keeps it until it expires. Cleanup never raises
+        (it is meant for a finally block and must not hide the caller's own error) and is never retried: read the
+        result from `finish_status`. Call it only after the last request and its record() have completed: once it has
+        run, check() and record() are refused. An invalid argument changes nothing and may be corrected and retried."""
+        if not isinstance(outcome, GateOutcome):
+            raise ValueError("finish needs a GateOutcome")
+        with self._lock:
+            if self._finished:
+                return  # idempotent: the first result stands
+            self._finished = self._ended = True
+            if self._broken:
+                self._finish_status = GateFinishStatus.SKIPPED_BROKEN
+            elif self._epoch is None:
+                self._finish_status = GateFinishStatus.NOT_HELD
+            elif outcome is GateOutcome.UNKNOWN:
+                self._finish_status = GateFinishStatus.KEPT_UNKNOWN
+            else:
+                try:
+                    released = self._release(self._epoch, outcome)
+                except Exception as exc:  # noqa: BLE001  (cleanup must not replace the caller's own exception)
+                    log.warning("capability gate finish FAILED (%s): the marker was not confirmed released and "
+                                "stays until it expires", type(exc).__name__)
+                    self._finish_status = GateFinishStatus.FAILED
+                else:
+                    self._finish_status = GateFinishStatus.RELEASED if released else GateFinishStatus.NOT_OWNED
+
+    def _release(self, epoch: int, outcome: GateOutcome) -> bool:
+        with short_txn(self._engine) as s:
+            row = _lock_provider_row(s, self._key)
+            now = db_now(s)  # after the lock, from the database
+            old = _full_state(row)
+            new = apply_finish(old, self._holder, epoch, outcome, now)
+            if new == old:
+                return False  # not ours, expired or replaced: nothing is written, not even updated_at
+            row.in_flight_holder, row.in_flight_until = new.in_flight_holder, new.in_flight_until
+            if new.strikes != old.strikes:
+                row.strikes = new.strikes
+            row.updated_at = now
+            return True
 
     def _save_restriction(self, kind: RestrictionKind, http_status: int, retry_after: RetryAfter) -> None:
         with short_txn(self._engine) as s:
