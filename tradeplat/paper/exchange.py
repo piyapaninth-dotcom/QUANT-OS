@@ -1,0 +1,282 @@
+"""In-memory paper exchange (M5): orders, fills, positions, ledger. Spot, long-only, no network, no real money.
+
+Entries can only be created through `submit_entry`, which runs the risk engine first (never bypassable). Persistence
+and the HTTP API are a later slice. Documented limits: OHLCV fill model (see fills.py); every fill pays the taker fee
+(conservative: the config has no maker rate); partial fills are capped by `participation` x bar volume; minimum
+notional is checked on the order, not on each partial fill.
+"""
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+
+from tradeplat.core.config import RiskConfig, TradingMode
+from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, Position, RiskDecision, TradeProposal
+from tradeplat.paper.fills import Bar, OrderType, Side, apply_fill, fill_price, floor_qty
+from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
+from tradeplat.trading.risk import evaluate
+
+ZERO = Decimal(0)
+
+
+class Status(StrEnum):
+    OPEN = "OPEN"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    CANCELED = "CANCELED"
+    EXPIRED = "EXPIRED"
+
+
+LIVE = (Status.OPEN, Status.PARTIALLY_FILLED)
+# Within one bar the intra-bar order is unknown: stops are served first, so SL beats TP when both are hit.
+PRIORITY = {OrderType.STOP_LOSS: 0, OrderType.MARKET: 1, OrderType.TAKE_PROFIT: 2, OrderType.LIMIT: 3}
+
+
+@dataclass
+class Order:
+    order_id: str
+    symbol: str
+    side: Side
+    kind: OrderType
+    qty: Decimal
+    price: Decimal | None
+    step_size: Decimal
+    created_at: datetime
+    active_from: datetime | None  # None = not yet armed (protective order whose entry has not filled)
+    expires_at: datetime | None = None
+    parent_id: str | None = None
+    reserved_cash: Decimal = ZERO
+    filled_qty: Decimal = ZERO
+    status: Status = Status.OPEN
+
+    @property
+    def remaining(self) -> Decimal:
+        return self.qty - self.filled_qty
+
+
+@dataclass(frozen=True)
+class Fill:
+    fill_id: str
+    order_id: str
+    symbol: str
+    side: Side
+    qty: Decimal
+    price: Decimal
+    fee: Decimal
+    at: datetime
+
+
+@dataclass(frozen=True)
+class RiskEvent:
+    trade_id: str
+    at: datetime
+    violations: tuple[str, ...]
+
+
+@dataclass
+class Pos:
+    qty: Decimal = ZERO
+    cost: Decimal = ZERO
+
+
+@dataclass
+class PaperExchange:
+    cfg: RiskConfig
+    initial_cash: Decimal
+    now: datetime
+    participation: Decimal = Decimal("0.1")  # max share of a bar's volume the simulated account can take
+    mode: TradingMode = TradingMode.PAPER
+    ledger: Ledger = field(default_factory=Ledger)
+    orders: dict[str, Order] = field(default_factory=dict)
+    fills: list[Fill] = field(default_factory=list)
+    positions: dict[str, Pos] = field(default_factory=dict)
+    risk_events: list[RiskEvent] = field(default_factory=list)
+    halted: bool = False
+    _seen_trades: set[str] = field(default_factory=set)
+    _bars: set[str] = field(default_factory=set)
+    _peak: Decimal = ZERO
+
+    def __post_init__(self) -> None:
+        if self.initial_cash <= 0:
+            raise ValueError("initial_cash must be positive")
+        self.ledger.post(Entry("deposit:initial", self.now, "initial balance",
+                               (Line(CASH, debit=self.initial_cash), Line(CAPITAL, credit=self.initial_cash))))
+        self._peak = self.initial_cash
+
+    # ---- state -----------------------------------------------------------------------------------------------
+    @property
+    def cash(self) -> Decimal:
+        return self.ledger.balance(CASH)
+
+    def halt(self) -> None:
+        self.halted = True
+
+    def resume(self) -> None:
+        self.halted = False
+
+    def _reserved(self) -> Decimal:
+        return sum((o.reserved_cash * o.remaining / o.qty for o in self.orders.values()
+                    if o.side is Side.BUY and o.status in LIVE), ZERO)
+
+    def portfolio_snapshot(self, marks: dict[str, Decimal], now: datetime) -> PortfolioSnapshot:
+        positions = []
+        for sym, p in self.positions.items():
+            if p.qty > 0:
+                if sym not in marks:
+                    raise ValueError(f"no mark price for held symbol {sym}")
+                value = p.qty * marks[sym]
+                positions.append(Position(symbol=sym, notional=value, unrealized_pnl=value - p.cost))
+        equity = self.cash + sum((x.notional for x in positions), ZERO)
+        self._peak = max(self._peak, equity)
+        day = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        week = day - timedelta(days=day.weekday())
+        return PortfolioSnapshot(
+            equity=equity, available_cash=max(self.cash - self._reserved(), ZERO), peak_equity=self._peak,
+            realized_pnl_today=self.ledger.realized_net_since(day),
+            realized_pnl_week=self.ledger.realized_net_since(week), positions=positions,
+            seen_trade_ids=set(self._seen_trades))
+
+    # ---- orders ----------------------------------------------------------------------------------------------
+    def submit_entry(self, p: TradeProposal, mkt: MarketSnapshot, *, kind: OrderType, now: datetime,
+                     marks: dict[str, Decimal], expires_at: datetime | None = None
+                     ) -> tuple[RiskDecision, Order | None]:
+        """Risk-check a long entry; if approved, create the entry order plus its stop-loss/take-profit orders."""
+        if kind not in (OrderType.MARKET, OrderType.LIMIT):
+            raise ValueError("an entry is a MARKET or LIMIT order")
+        decision = evaluate(p, self.portfolio_snapshot(marks, now), mkt, self.cfg,
+                            mode=self.mode, kill_switch=self.halted, now=now)
+        violations = list(decision.violations)
+        if any(o.symbol == p.symbol and o.side is Side.BUY and o.status in LIVE for o in self.orders.values()):
+            violations.append("entry_order_already_pending")
+        if violations:
+            self.risk_events.append(RiskEvent(p.trade_id, now, tuple(violations)))
+            return decision.model_copy(update={"approved": False, "violations": violations}), None
+        self._seen_trades.add(p.trade_id)
+        step = mkt.rules.step_size
+        entry = Order(f"{p.trade_id}:entry", p.symbol, Side.BUY, kind, p.proposed_position_size,
+                      p.proposed_entry if kind is OrderType.LIMIT else None, step, now, now, expires_at,
+                      reserved_cash=decision.cash_required)
+        self.orders[entry.order_id] = entry
+        for suffix, k, level in (("sl", OrderType.STOP_LOSS, p.proposed_stop_loss),
+                                 ("tp", OrderType.TAKE_PROFIT, p.proposed_take_profit)):
+            self.orders[f"{p.trade_id}:{suffix}"] = Order(
+                f"{p.trade_id}:{suffix}", p.symbol, Side.SELL, k, p.proposed_position_size, level, step, now, None,
+                parent_id=entry.order_id)
+        return decision, entry
+
+    def cancel(self, order_id: str) -> None:
+        o = self.orders[order_id]
+        if o.status in LIVE:
+            o.status = Status.CANCELED
+        if o.side is Side.BUY and o.filled_qty == 0:  # nothing bought: its protective orders have nothing to protect
+            self._cancel_children(o.order_id)
+
+    def close_position(self, symbol: str, now: datetime, step_size: Decimal) -> Order:
+        """Market-sell the whole position next bar; protective orders are cancelled so they cannot double-sell."""
+        pos = self.positions.get(symbol)
+        if pos is None or pos.qty <= 0:
+            raise ValueError(f"no position in {symbol}")
+        for o in self.orders.values():
+            if o.symbol == symbol and o.side is Side.SELL and o.status in LIVE:
+                o.status = Status.CANCELED
+        order = Order(f"close:{symbol}:{now.isoformat()}", symbol, Side.SELL, OrderType.MARKET, pos.qty, None,
+                      step_size, now, now)
+        self.orders[order.order_id] = order
+        return order
+
+    def _cancel_children(self, parent_id: str) -> None:
+        for o in self.orders.values():
+            if o.parent_id == parent_id and o.status in LIVE:
+                o.status = Status.CANCELED
+
+    # ---- simulation ------------------------------------------------------------------------------------------
+    def on_bar(self, bar: Bar) -> list[Fill]:
+        """Apply one CLOSED bar. Replaying the same bar changes nothing."""
+        if not bar.closed:
+            raise ValueError("an open candle cannot fill orders")
+        if bar.key in self._bars:
+            return []
+        self._bars.add(bar.key)
+        capacity = bar.volume * self.participation
+        out: list[Fill] = []
+        todo = sorted((o for o in self.orders.values() if o.symbol == bar.symbol and o.status in LIVE),
+                      key=lambda o: (PRIORITY[o.kind], o.created_at, o.order_id))
+        for o in todo:
+            if o.status not in LIVE or o.active_from is None or o.active_from > bar.open_time:
+                continue
+            if o.expires_at is not None and bar.open_time >= o.expires_at:
+                o.status = Status.EXPIRED
+                if o.side is Side.BUY and o.filled_qty == 0:
+                    self._cancel_children(o.order_id)
+                continue
+            price = fill_price(o.side, o.kind, o.price, bar, self.cfg.slippage_bps)
+            if price is None:
+                continue
+            pos = self.positions.setdefault(o.symbol, Pos())
+            qty = floor_qty(min(o.remaining, capacity, pos.qty if o.side is Side.SELL else o.remaining), o.step_size)
+            if qty <= 0:
+                continue
+            f = self._apply(o, qty, price, bar)
+            if f is not None:
+                capacity -= qty
+                out.append(f)
+        return out
+
+    def _apply(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> Fill | None:
+        fee = qty * price * self.cfg.taker_fee_rate
+        fill_id = f"{o.order_id}:{bar.key}"
+        pos = self.positions[o.symbol]
+        gross = qty * price
+        lines: tuple[Line, ...]
+        if o.side is Side.BUY:
+            if gross + fee > self.cash:  # reservation should prevent this; fail safe, never overdraw
+                o.status = Status.CANCELED
+                self._cancel_children(o.order_id)
+                return None
+            lines = (Line(asset(o.symbol), debit=gross), Line(FEES, debit=fee), Line(CASH, credit=gross + fee))
+        else:
+            _, _, removed = apply_fill(pos.qty, pos.cost, Side.SELL, qty, price)
+            pnl = gross - removed
+            lines = (Line(CASH, debit=gross - fee), Line(FEES, debit=fee), Line(asset(o.symbol), credit=removed),
+                     Line(REALIZED, debit=-pnl if pnl < 0 else ZERO, credit=pnl if pnl > 0 else ZERO))
+            lines = tuple(x for x in lines if x.debit or x.credit)
+        if not self.ledger.post(Entry(fill_id, bar.close_time, f"{o.side} {qty} {o.symbol} @ {price}", lines)):
+            return None  # this fill was already applied
+        pos.qty, pos.cost, _ = apply_fill(pos.qty, pos.cost, o.side, qty, price)
+        o.filled_qty += qty
+        o.status = Status.FILLED if o.remaining <= 0 or o.remaining < o.step_size else Status.PARTIALLY_FILLED
+        fill = Fill(fill_id, o.order_id, o.symbol, o.side, qty, price, fee, bar.close_time)
+        self.fills.append(fill)
+        if o.side is Side.BUY:
+            for c in self.orders.values():  # arm protective orders from the NEXT bar (intra-bar order is unknown)
+                if c.parent_id == o.order_id and c.active_from is None:
+                    c.active_from = bar.close_time
+            if o.status is Status.FILLED:
+                o.reserved_cash = ZERO
+        elif pos.qty == 0:  # flat: cancel the sibling exit and any unfilled entry remainder
+            for c in self.orders.values():
+                if c.symbol == o.symbol and c.status in LIVE and c.order_id != o.order_id:
+                    c.status = Status.CANCELED
+        return fill
+
+    # ---- audit -----------------------------------------------------------------------------------------------
+    def reconcile(self) -> list[str]:
+        """Replay every fill from scratch and compare with live positions and ledger balances. Empty list = clean."""
+        problems: list[str] = []
+        if not self.ledger.is_balanced():
+            problems.append("ledger does not balance")
+        replay: dict[str, Pos] = {}
+        cash = self.initial_cash
+        for f in self.fills:
+            p = replay.setdefault(f.symbol, Pos())
+            p.qty, p.cost, _ = apply_fill(p.qty, p.cost, f.side, f.qty, f.price)
+            cash += -(f.qty * f.price + f.fee) if f.side is Side.BUY else f.qty * f.price - f.fee
+        if cash != self.cash:
+            problems.append(f"cash: fills say {cash}, ledger says {self.cash}")
+        for sym in set(replay) | set(self.positions):
+            r, live = replay.get(sym, Pos()), self.positions.get(sym, Pos())
+            if (r.qty, r.cost) != (live.qty, live.cost):
+                problems.append(f"{sym}: fills say {r.qty}/{r.cost}, position says {live.qty}/{live.cost}")
+            if self.ledger.balance(asset(sym)) != live.cost:
+                problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
+        return problems
