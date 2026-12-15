@@ -5,15 +5,17 @@ an exact Fraction, rounded with integer arithmetic, and converted back exactly. 
 Rounding is always against the trader: buys round up, sells round down, fees round up. The fee quantum equals the
 quote quantum, so every cash leg is a multiple of it and every journal entry balances by exact add and subtract.
 """
+import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from math import ceil, floor
 
-from tradeplat.core.decimals import fits_exact_decimal
+from tradeplat.core.decimals import canonical_text, fits_exact_decimal
 from tradeplat.paper.fills import Side
 
 BPS = Fraction(10_000)
+RULES = "round-against-trader/v1"  # buys up, sells down, fees up, quote-only taker fee
 MAX_UNITS_DIGITS = 28  # ledger sums use Python's default 28-digit context: bounded balances keep them exact
 
 
@@ -72,6 +74,13 @@ class NumericPolicy:
             raise NumericError("max_balance must cover max_initial_cash and max_notional")
         if exact(self.max_balance) / q >= 10**MAX_UNITS_DIGITS:
             raise NumericError("max_balance is too large for exact 28-digit ledger sums")
+
+    @property
+    def fingerprint(self) -> str:
+        """Stable identity of everything that changes accounting results. Bump RULES when a rounding rule changes."""
+        text = "|".join((RULES, *(canonical_text(x) for x in (self.quote_quantum, self.max_initial_cash,
+                                                              self.max_notional, self.max_balance))))
+        return hashlib.sha256(text.encode()).hexdigest()
 
     @property
     def _q(self) -> Fraction:

@@ -5,7 +5,7 @@ and the HTTP API are a later slice. Documented limits: OHLCV fill model (see fil
 (conservative: the config has no maker rate); partial fills are capped by `participation` x bar volume; minimum
 notional is checked on the order, not on each partial fill.
 """
-from copy import deepcopy
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -99,6 +99,7 @@ class PaperExchange:
     _seen_trades: set[str] = field(default_factory=set)
     _bars: set[str] = field(default_factory=set)
     _peak: Decimal = ZERO
+    _policy_fp: str = ""  # policy identity at creation; reconcile refuses a different one
     _rules: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)  # symbol -> (tick, step)
 
     def __post_init__(self) -> None:
@@ -106,6 +107,7 @@ class PaperExchange:
         self.ledger.post(Entry("deposit:initial", self.now, "initial balance",
                                (Line(CASH, debit=self.initial_cash), Line(CAPITAL, credit=self.initial_cash))))
         self._peak = self.initial_cash
+        self._policy_fp = self.policy.fingerprint
 
     # ---- state -----------------------------------------------------------------------------------------------
     @property
@@ -206,17 +208,36 @@ class PaperExchange:
             raise ValueError("an open candle cannot fill orders")
         if bar.key in self._bars:
             return []
-        before = deepcopy((self.ledger, self.orders, self.fills, self.positions))
+        restore = self._snapshot()
         self._bars.add(bar.key)
         try:
             return self._run_bar(bar)
         except BaseException as exc:
             # whole-bar rollback: a failure after fill A and before fill B must not leave A applied
-            self.ledger, self.orders, self.fills, self.positions = before
+            restore()
             self._bars.discard(bar.key)
             if isinstance(exc, NumericError):
                 self.halted = True  # fail closed: no new entries until an operator resumes
             raise
+
+    def _snapshot(self) -> Callable[[], None]:
+        """Capture everything a bar can change and return an undo. Restores IN PLACE, so Order/Pos objects that callers
+        hold stay the live objects (no swapping for copies). Only on_bar mutates these between snapshot and undo."""
+        orders = [(o, dict(vars(o))) for o in self.orders.values()]
+        positions = {k: (v, v.qty, v.cost) for k, v in self.positions.items()}
+        n_entries, n_fills = len(self.ledger.entries), len(self.fills)
+
+        def undo() -> None:
+            for o, state in orders:
+                vars(o).update(state)
+            self.positions.clear()
+            for k, (v, qty, cost) in positions.items():
+                v.qty, v.cost = qty, cost
+                self.positions[k] = v
+            for e in self.ledger.entries[n_entries:]:
+                del self.ledger._by_id[e.entry_id]
+            del self.ledger.entries[n_entries:], self.fills[n_fills:]
+        return undo
 
     def _run_bar(self, bar: Bar) -> list[Fill]:
         capacity = bar.volume * self.participation
@@ -293,6 +314,8 @@ class PaperExchange:
     def reconcile(self) -> list[str]:
         """Replay every fill from scratch and compare with live positions and ledger balances. Empty list = clean."""
         problems: list[str] = []
+        if self.policy.fingerprint != self._policy_fp:
+            return ["numeric policy differs from the one the fills were made under"]
         if not self.ledger.is_balanced():
             problems.append("ledger does not balance")
         replay: dict[str, Pos] = {}

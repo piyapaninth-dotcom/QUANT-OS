@@ -155,3 +155,85 @@ def test_failure_after_ledger_post_rolls_back_whole_bar_and_retry_applies_once(c
     monkeypatch.setattr(mod, "Fill", real)
     assert len(ex.on_bar(bar)) == 1 and len(ex.fills) == 1 and ex.on_bar(bar) == []
     assert ex.ledger.is_balanced() and ex.reconcile() == []
+
+
+def test_reconcile_flags_a_different_numeric_policy(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    over = dict(proposed_entry="100000.12345678", proposed_stop_loss="99000.12345678",
+                proposed_take_profit="103000.12345678", proposed_position_size="0.00123457")
+    ex.submit_entry(TradeProposal(**proposal_dict(**over)), _market(), kind=OrderType.MARKET, now=NOW, marks={})
+    ex.on_bar(_bar(0, "100000.12345678", "101000", "99900", "100800"))
+    assert ex.fills and ex.reconcile() == []
+    ex.policy = NumericPolicy(D("1e-2"), D("1e9"), D("1e9"), D("1e12"))  # coarser quantum: replay must disagree
+    assert ex.reconcile() != []
+
+
+def _setup(cfg, policy=POL):
+    ex = PaperExchange(cfg, D(10_000), NOW, policy)
+    _, order = ex.submit_entry(TradeProposal(**proposal_dict()), _market("0.001", "0.1"), kind=OrderType.LIMIT,
+                               now=NOW, marks={})
+    return ex, order
+
+
+def test_policy_identity_is_checked_even_when_amounts_agree(cfg):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))  # round amounts: identical under a coarser quantum
+    ex.policy = NumericPolicy(D("1e-2"), D("1e9"), D("1e9"), D("1e12"))
+    assert ex.reconcile() == ["numeric policy differs from the one the fills were made under"]
+    assert POL.fingerprint == NumericPolicy(D("1e-8"), D("1e9"), D("1e9"), D("1e12")).fingerprint
+    assert POL.fingerprint != ex.policy.fingerprint
+
+
+def test_rollback_keeps_caller_references_live_and_restores_every_field(cfg, monkeypatch):
+    import tradeplat.paper.exchange as mod
+
+    ex, order = _setup(cfg)
+    pos = ex.positions.setdefault("BTCUSDT", mod.Pos())
+    state = (dict(vars(order)), (pos.qty, pos.cost), len(ex.ledger.entries), list(ex._bars), list(ex.risk_events),
+             ex.halted)
+    monkeypatch.setattr(mod, "Fill", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
+    with pytest.raises(RuntimeError):
+        ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    assert ex.orders[order.order_id] is order and ex.positions["BTCUSDT"] is pos  # live handles, not copies
+    assert (dict(vars(order)), (pos.qty, pos.cost), len(ex.ledger.entries), list(ex._bars), list(ex.risk_events),
+            ex.halted) == state
+
+
+def test_cumulative_balance_overflow_refuses_without_mutation(cfg):
+    tight = NumericPolicy(D("1e-8"), D("10000"), D("10000"), D("10020"))  # the take-profit would lift cash past 10020
+    ex, order = _setup(cfg, tight)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    state = (ex.cash, len(ex.ledger.entries), len(ex.fills), sum(q.qty for q in ex.positions.values()))
+    with pytest.raises(NumericError):
+        ex.on_bar(_bar(1, "104000", "104500", "103500", "104200"))
+    assert (ex.cash, len(ex.ledger.entries), len(ex.fills), sum(q.qty for q in ex.positions.values())) == state
+    assert ex.halted and ex.reconcile() == []
+
+
+def test_ambient_rounding_mode_and_traps_do_not_change_results(cfg):
+    import decimal
+
+    def run(rounding):
+        ex, _ = _setup(cfg)  # the M4 risk engine divides inexactly, so only the exchange's own bar work is trapped
+        with localcontext() as c:
+            if rounding:
+                c.rounding, c.traps[decimal.Inexact], c.traps[decimal.Rounded] = rounding, True, True
+            ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+            ex.on_bar(_bar(1, "104000", "104500", "103500", "104200"))
+            return [(f.price, f.qty, f.fee) for f in ex.fills], ex.cash, ex.reconcile()
+
+    base = run(None)
+    for rounding in (decimal.ROUND_UP, decimal.ROUND_DOWN, decimal.ROUND_CEILING, decimal.ROUND_FLOOR):
+        assert run(rounding) == base
+
+
+def test_a_bar_never_produces_more_than_one_fill_per_symbol(cfg):
+    rng = random.Random(11)  # noqa: S311
+    for _ in range(300):
+        ex, _ = _setup(cfg)
+        for i in range(6):
+            o = rng.uniform(98_000, 105_000)
+            hi, lo = o + rng.uniform(0, 4_000), o - rng.uniform(0, 4_000)
+            fills = ex.on_bar(_bar(i, f"{o:.2f}", f"{hi:.2f}", f"{lo:.2f}", f"{(hi + lo) / 2:.2f}",
+                                   v=str(rng.choice([0.02, 0.05, 0.4, 100]))))
+            assert len(fills) <= 1
