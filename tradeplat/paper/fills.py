@@ -67,15 +67,3 @@ def fill_price(side: Side, kind: OrderType, level: Decimal | None, bar: Bar, sli
 
 def floor_qty(qty: Decimal, step: Decimal) -> Decimal:
     return (qty / step).to_integral_value(ROUND_DOWN) * step
-
-
-def apply_fill(pos_qty: Decimal, pos_cost: Decimal, side: Side, qty: Decimal, price: Decimal
-               ) -> tuple[Decimal, Decimal, Decimal]:
-    """Average-cost accounting. Returns (new qty, new cost, cost removed). Closing everything removes the whole
-    remaining cost, so no rounding dust is left behind."""
-    if side is Side.BUY:
-        return pos_qty + qty, pos_cost + qty * price, Decimal(0)
-    if qty > pos_qty:
-        raise ValueError("sell exceeds position (no shorting)")
-    removed = pos_cost if qty == pos_qty else (pos_cost * qty / pos_qty).quantize(Decimal("1e-12"))
-    return pos_qty - qty, pos_cost - removed, removed

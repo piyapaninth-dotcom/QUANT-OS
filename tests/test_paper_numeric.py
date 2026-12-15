@@ -1,0 +1,157 @@
+import random
+from datetime import timedelta
+from decimal import Decimal as D
+from decimal import localcontext
+from fractions import Fraction
+
+import pytest
+
+from tests.conftest import NOW, proposal_dict
+from tradeplat.core.decimals import fits_exact_decimal
+from tradeplat.core.schemas import MarketSnapshot, SymbolRules, TradeProposal
+from tradeplat.paper.exchange import PaperExchange
+from tradeplat.paper.fills import Bar, OrderType, Side
+from tradeplat.paper.numeric import NumericError, NumericPolicy, require_multiple, to_decimal
+
+H = timedelta(hours=1)
+POL = NumericPolicy(D("1e-8"), D("1e9"), D("1e9"), D("1e12"))  # test-only values
+FEE, SLIP, TICK = D("0.001"), D("5"), D("1e-8")
+
+
+def test_vectors_v1_to_v3_hand_checked():
+    px = POL.fill_price(Side.BUY, D("100000.12345678"), SLIP, TICK, True)
+    g = POL.gross(Side.BUY, D("0.00123457"), px)  # exact 123.5188809922468907 rounds UP
+    fee = POL.fee(g, FEE)
+    assert (px, g, fee) == (D("100050.12351851"), D("123.51888100"), D("0.12351889"))
+    px2 = POL.fill_price(Side.SELL, D("101000.5"), SLIP, TICK, True)
+    g2 = POL.gross(Side.SELL, D("0.0005"), px2)  # exact 50.474999875 rounds DOWN
+    r2 = POL.removed_cost(g, D("0.0005"), D("0.00123457"))  # exact 50.0250617623950... rounds UP
+    assert (px2, g2, r2, g2 - r2) == (D("100949.99975"), D("50.47499987"), D("50.02506177"), D("0.44993810"))
+    cost = g - r2
+    px3 = POL.fill_price(Side.SELL, D("99000.25"), SLIP, TICK, True)
+    g3 = POL.gross(Side.SELL, D("0.00073457"), px3)
+    assert POL.removed_cost(cost, D("0.00073457"), D("0.00073457")) == cost == D("73.49381923")
+    assert g3 - cost == D("-0.80756690")
+
+
+def test_non_power_of_ten_increments_and_no_floats():
+    require_multiple(D("100.25"), D("0.25"), "price")
+    require_multiple(D("0.0015"), D("0.0005"), "qty")
+    for x, unit in ((D("100.30"), D("0.25")), (D("0.0012"), D("0.0005"))):
+        with pytest.raises(NumericError):
+            require_multiple(x, unit, "x")
+    # slipped buy price rounds UP to the next 0.25, a sell DOWN: 100 x 1.0005 = 100.05 -> 100.25; 100 x 0.9995 -> 99.75
+    assert POL.fill_price(Side.BUY, D("100"), SLIP, D("0.25"), True) == D("100.25")
+    assert POL.fill_price(Side.SELL, D("100"), SLIP, D("0.25"), True) == D("99.75")
+    for bad in (1.5, "1", None, True):
+        with pytest.raises(NumericError):
+            POL.gross(Side.BUY, bad, D(1))  # type: ignore[arg-type]
+    for bad in (D("NaN"), D("Infinity")):
+        with pytest.raises(NumericError):
+            POL.fee(bad, FEE)
+
+
+def test_overflow_is_refused_not_rounded():
+    with pytest.raises(NumericError):
+        POL.gross(Side.BUY, D("1000000"), D("1000.00000001"))  # 1000000.00000001 x 1000 > max_notional 1e9
+    assert POL.gross(Side.BUY, D("1000000"), D("1000")) == D("1000000000")  # exactly the maximum is allowed
+    with pytest.raises(NumericError):
+        POL.check_initial_cash(D("1000000000.00000001"))
+    for bad in (D("1e-19"), D("0.5"), D("5e-9")):
+        with pytest.raises(NumericError):
+            NumericPolicy(bad, D(1), D(1), D(1))
+    with pytest.raises(NumericError):
+        NumericPolicy(D("1e-8"), D(1), D(1), D("1e21"))  # beyond the 20 integer digits / 28-digit ledger sums
+
+
+def test_conversion_is_exact_and_context_independent():
+    assert to_decimal(Fraction(1, 8)) == D("0.125") and to_decimal(Fraction(-7, 5)) == D("-1.4")
+    with pytest.raises(NumericError):
+        to_decimal(Fraction(1, 3))
+    results = []
+    for prec in (5, 28, 60):
+        with localcontext() as c:
+            c.prec = prec
+            px = POL.fill_price(Side.BUY, D("100000.12345678"), SLIP, TICK, True)
+            g = POL.gross(Side.BUY, D("0.00123457"), px)
+            results.append((px, g, POL.fee(g, FEE), POL.removed_cost(g, D("0.0005"), D("0.00123457"))))
+    assert results[0] == results[1] == results[2]
+    assert all(str(v) == str(results[0][i]) for r in results for i, v in enumerate(r))  # same bytes too
+
+
+def test_cost_removal_conserves_lifetime_cost_for_adversarial_splits():
+    rnd = random.Random(7)  # noqa: S311 - deterministic test data, not security
+    for _ in range(2000):
+        n = rnd.randint(1, 10**9)
+        qty, cost = D(n) * D("1e-8"), D(rnd.randint(1, 10**14)) * D("1e-8")
+        cuts = sorted({rnd.randint(1, n) for _ in range(rnd.randint(0, 5))} | {n})
+        left_q, left_c, removed_sum, prev = qty, cost, D(0), 0
+        for c in cuts:
+            sold = D(c - prev) * D("1e-8")
+            prev = c
+            r = POL.removed_cost(left_c, sold, left_q)
+            assert 0 <= r <= left_c
+            left_q, left_c, removed_sum = left_q - sold, left_c - r, removed_sum + r
+        assert left_q == 0 and left_c == 0 and removed_sum == cost
+
+
+def _bar(i, o, h, lo, c, v="100"):
+    t = NOW + i * H
+    return Bar("BTCUSDT", "1h", t, t + H, D(o), D(h), D(lo), D(c), D(v), True)
+
+
+def _market(step="0.00000001", tick="0.00000001"):
+    return MarketSnapshot(symbol="BTCUSDT", bid=D("99999.9"), ask=D("100000.0"), quote_volume_24h=D("1e10"),
+                          rules=SymbolRules(tick_size=D(tick), step_size=D(step), min_qty=D(step), max_qty=D(1000),
+                                            min_notional=D(10)))
+
+
+def test_eight_decimal_lifecycle_posts_only_representable_amounts(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    over = dict(proposed_entry="100000.12345678", proposed_stop_loss="99000.12345678",
+                proposed_take_profit="103000.12345678", proposed_position_size="0.00123457")
+    d, o = ex.submit_entry(TradeProposal(**proposal_dict(**over)), _market(), kind=OrderType.MARKET, now=NOW,
+                           marks={})
+    assert d.approved and o is not None
+    ex.on_bar(_bar(0, "100000.12345678", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "101000", "101500", "98000", "99000"))  # stop-loss
+    amounts = [x.debit or x.credit for e in ex.ledger.entries for x in e.lines]
+    assert all(fits_exact_decimal(a) and a == a.quantize(D("1e-8")) for a in amounts)
+    assert ex.ledger.is_balanced() and ex.reconcile() == [] and ex.positions["BTCUSDT"].cost == 0
+
+
+def test_numeric_overflow_leaves_no_half_applied_fill_and_halts(cfg):
+    tiny = NumericPolicy(D("1e-8"), D("1e9"), D("100"), D("1e12"))  # max fill value 100: the entry fill is too big
+    ex = PaperExchange(cfg, D(10_000), NOW, tiny)
+    ex.submit_entry(TradeProposal(**proposal_dict()), _market("0.001", "0.1"), kind=OrderType.LIMIT, now=NOW,
+                    marks={})
+    before = (ex.cash, len(ex.ledger.entries), dict(ex.positions))
+    with pytest.raises(NumericError):
+        ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    assert (ex.cash, len(ex.ledger.entries)) == before[:2] and not ex.fills and ex.halted
+    entry = ex.orders["t-00000001:entry"]
+    assert entry.filled_qty == 0 and sum(q.qty for q in ex.positions.values()) == 0
+
+
+def test_failure_after_ledger_post_rolls_back_whole_bar_and_retry_applies_once(cfg, monkeypatch):
+    import tradeplat.paper.exchange as mod
+
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    ex.submit_entry(TradeProposal(**proposal_dict()), _market("0.001", "0.1"), kind=OrderType.LIMIT, now=NOW, marks={})
+    held = lambda: sum(q.qty for q in ex.positions.values())  # noqa: E731
+    snap = (ex.cash, len(ex.ledger.entries), held(), ex.orders["t-00000001:entry"].filled_qty)
+    real = mod.Fill
+
+    def boom(*a, **k):  # runs after ledger.post and the position update: the worst boundary
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(mod, "Fill", boom)
+    bar = _bar(0, "100500", "101000", "99900", "100800")
+    with pytest.raises(RuntimeError):
+        ex.on_bar(bar)
+    assert (ex.cash, len(ex.ledger.entries), sum(q.qty for q in ex.positions.values()),
+            ex.orders["t-00000001:entry"].filled_qty) == snap
+    assert not ex.fills and not ex.halted  # a programming error is not a numeric halt
+    monkeypatch.setattr(mod, "Fill", real)
+    assert len(ex.on_bar(bar)) == 1 and len(ex.fills) == 1 and ex.on_bar(bar) == []
+    assert ex.ledger.is_balanced() and ex.reconcile() == []

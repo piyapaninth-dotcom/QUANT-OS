@@ -8,6 +8,7 @@ from tradeplat.core.schemas import TradeProposal
 from tradeplat.paper.exchange import PaperExchange, Status
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price
 from tradeplat.paper.ledger import CAPITAL, CASH, Entry, Ledger, LedgerError, Line
+from tradeplat.paper.numeric import NumericPolicy
 
 H = timedelta(hours=1)
 
@@ -17,9 +18,13 @@ def bar(i, o, h, lo, c, vol="100", closed=True):
     return Bar("BTCUSDT", "1h", t, t + H, D(o), D(h), D(lo), D(c), D(vol), closed)
 
 
+# Test-only values: the real precision and limits are owner decisions and live in configuration.
+POLICY = NumericPolicy(D("1e-8"), D("1e9"), D("1e9"), D("1e12"))
+
+
 @pytest.fixture
 def ex(cfg):
-    return PaperExchange(cfg, D(10_000), NOW)
+    return PaperExchange(cfg, D(10_000), NOW, POLICY)
 
 
 def enter(ex, market, kind=OrderType.LIMIT, **over):
