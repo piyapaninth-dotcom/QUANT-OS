@@ -172,12 +172,17 @@ class PaperExchange:
             self._cancel_children(o.order_id)
 
     def close_position(self, symbol: str, now: datetime, step_size: Decimal) -> Order:
-        """Market-sell the whole position next bar; protective orders are cancelled so they cannot double-sell."""
+        """Market-sell the whole position next bar. Every live order for the symbol (entry remainders and protective
+        exits) is cancelled first, so nothing can add to the position or double-sell it. Calling it again while a
+        manual close is still live returns that same order."""
         pos = self.positions.get(symbol)
         if pos is None or pos.qty <= 0:
             raise ValueError(f"no position in {symbol}")
         for o in self.orders.values():
-            if o.symbol == symbol and o.side is Side.SELL and o.status in LIVE:
+            if o.symbol == symbol and o.side is Side.SELL and o.kind is OrderType.MARKET and o.status in LIVE:
+                return o
+        for o in self.orders.values():
+            if o.symbol == symbol and o.status in LIVE:
                 o.status = Status.CANCELED
         order = Order(f"close:{symbol}:{now.isoformat()}", symbol, Side.SELL, OrderType.MARKET, pos.qty, None,
                       step_size, now, now)

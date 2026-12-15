@@ -167,3 +167,76 @@ def test_fill_price_rules():
     assert fill_price(Side.SELL, OrderType.TAKE_PROFIT, D("110"), b, D(5)) is None
     with pytest.raises(ValueError):
         fill_price(Side.SELL, OrderType.LIMIT, D("95"), b, D(5))
+
+
+def _half_filled_entry(ex, market):
+    _, entry = enter(ex, market)
+    ex.on_bar(bar(0, "100500", "101000", "99900", "100800", vol="0.05"))  # capacity 0.005 of 0.010 at 100000
+    assert entry.filled_qty == D("0.005") and entry.status is Status.PARTIALLY_FILLED
+    return entry
+
+
+def test_close_cancels_entry_remainder_and_exits_in_hand_computed_steps(ex, market):
+    entry = _half_filled_entry(ex, market)
+    close = ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    assert entry.status is Status.CANCELED
+    assert all(o.status is Status.CANCELED for o in ex.orders.values() if o.parent_id)
+    (a,) = ex.on_bar(bar(1, "100800", "101000", "99900", "100900", vol="0.03"))  # capacity 0.003; limit would fill
+    assert (a.side, a.qty, a.price) == (Side.SELL, D("0.003"), D("100749.6"))  # 100800 less 5 bps
+    assert close.status is Status.PARTIALLY_FILLED and ex.positions["BTCUSDT"].qty == D("0.002")
+    assert ex.positions["BTCUSDT"].cost == D("200")  # 500 cost, 3/5 removed
+    (b,) = ex.on_bar(bar(2, "100000", "100500", "99000", "100200"))  # entry level traded through: must not buy
+    assert (b.side, b.qty, b.price) == (Side.SELL, D("0.002"), D("99950"))
+    assert close.status is Status.FILLED and ex.positions["BTCUSDT"].qty == 0 and entry.filled_qty == D("0.005")
+    # realized (2.2488 - 0.1) - fees (0.5 + 0.3022488 + 0.1999) = 1.1466512
+    assert ex.cash == D("10001.1466512") and ex.ledger.is_balanced() and ex.reconcile() == []
+
+
+def test_close_twice_returns_the_same_live_order(ex, market):
+    _half_filled_entry(ex, market)
+    first = ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    assert ex.close_position("BTCUSDT", NOW + 2 * H, D("0.001")) is first
+    assert sum(o.kind is OrderType.MARKET and o.side is Side.SELL for o in ex.orders.values()) == 1
+
+
+def test_close_when_flat_is_refused(ex, market):
+    with pytest.raises(ValueError, match="no position"):
+        ex.close_position("BTCUSDT", NOW, D("0.001"))
+    enter(ex, market)
+    ex.on_bar(bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(bar(1, "101000", "103500", "100900", "103200"))  # take-profit closes it
+    with pytest.raises(ValueError, match="no position"):
+        ex.close_position("BTCUSDT", NOW + 2 * H, D("0.001"))
+
+
+def test_close_works_while_halted_and_old_stop_cannot_fire(ex, market):
+    _half_filled_entry(ex, market)
+    ex.halt()
+    ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    fills = ex.on_bar(bar(1, "101000", "101500", "98000", "99000"))  # would have hit the stop at 99000
+    assert [(f.side, f.price) for f in fills] == [(Side.SELL, D("101000") * (1 - D("0.0005")))]
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.reconcile() == []
+
+
+def test_cancelled_manual_close_leaves_position_open(ex, market):
+    _half_filled_entry(ex, market)
+    close = ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    ex.cancel(close.order_id)
+    assert close.status is Status.CANCELED and ex.on_bar(bar(1, "100800", "101000", "100500", "100900")) == []
+    assert ex.positions["BTCUSDT"].qty == D("0.005")
+
+
+def test_no_competing_order_can_join_a_live_manual_close(ex, market):
+    # Public-API sequence: while a manual close is live the position is non-zero, so submit_entry is refused by
+    # the risk engine (symbol_already_held) and no BUY or protective SELL can appear next to the close.
+    _half_filled_entry(ex, market)
+    close = ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    ex.on_bar(bar(1, "100800", "101000", "99900", "100900", vol="0.03"))  # partial close: position 0.002 remains
+    marks = {"BTCUSDT": D("100000")}
+    d, o = ex.submit_entry(TradeProposal(**proposal_dict(trade_id="t-00000002")), market, kind=OrderType.LIMIT,
+                           now=NOW + 2 * H, marks=marks)
+    assert o is None and "symbol_already_held" in d.violations
+    live = [x for x in ex.orders.values() if x.status in (Status.OPEN, Status.PARTIALLY_FILLED)]
+    assert live == [close] and ex.close_position("BTCUSDT", NOW + 2 * H, D("0.001")) is close
+    ex.on_bar(bar(2, "100000", "100500", "99000", "100200"))
+    assert ex.positions["BTCUSDT"].qty == 0 and len(ex.fills) == 3 and ex.reconcile() == []
