@@ -13,6 +13,7 @@ from enum import StrEnum
 
 from tradeplat.core.config import RiskConfig, TradingMode
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, Position, RiskDecision, TradeProposal
+from tradeplat.paper.events import EventType, RiskEvent, forget_after, record
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
 from tradeplat.paper.numeric import NumericError, NumericPolicy
@@ -75,15 +76,6 @@ class Fill:
     at: datetime
 
 
-@dataclass(frozen=True)
-class RiskEvent:
-    trade_id: str
-    at: datetime
-    violations: tuple[str, ...]
-    stage: str = "submission"  # "execution" = an entry fill refused at fill time
-    bar_key: str | None = None
-
-
 @dataclass
 class Pos:
     qty: Decimal = ZERO
@@ -103,6 +95,7 @@ class PaperExchange:
     fills: list[Fill] = field(default_factory=list)
     positions: dict[str, Pos] = field(default_factory=dict)
     risk_events: list[RiskEvent] = field(default_factory=list)
+    _event_ids: dict[str, str] = field(default_factory=dict)  # event_id -> content fingerprint
     halted: bool = False
     _seen_trades: set[str] = field(default_factory=set)
     _bars: set[str] = field(default_factory=set)
@@ -259,7 +252,8 @@ class PaperExchange:
                 self.positions[k] = v
             for e in self.ledger.entries[n_entries:]:
                 del self.ledger._by_id[e.entry_id]
-            del self.ledger.entries[n_entries:], self.fills[n_fills:], self.risk_events[n_events:]
+            del self.ledger.entries[n_entries:], self.fills[n_fills:]
+            forget_after(self.risk_events, self._event_ids, n_events)
         return undo
 
     def _run_bar(self, bar: Bar) -> list[Fill]:
@@ -287,8 +281,9 @@ class PaperExchange:
             if qty <= 0:
                 continue
             if o.side is Side.BUY and (refused := self._entry_violations(o, qty, price, bar)):
-                self.risk_events.append(
-                    RiskEvent(o.order_id, bar.close_time, tuple(sorted(refused)), "execution", bar.key))
+                record(self.risk_events, self._event_ids, RiskEvent(
+                    o.order_id, bar.close_time, tuple(sorted(refused)), "execution", bar.key,
+                    EventType.ENTRY_REFUSED_AT_FILL))
                 self.cancel(o.order_id)  # the unfilled remainder is dropped for good; a new entry needs a new proposal
                 continue
             f = self._apply(o, qty, price, bar)
@@ -310,8 +305,9 @@ class PaperExchange:
         got = sum((self.policy.gross(f.side, f.qty, f.price) - f.fee for f in self.fills
                    if f.order_id in kids and f.side is Side.SELL), ZERO)
         if paid - got > self.cash * self.cfg.max_risk_per_trade_pct / Decimal(100):
-            self.risk_events.append(RiskEvent(stop.parent_id, bar.close_time, ("stop_gap_loss_exceeds_budget",),
-                                              "execution", bar.key))
+            record(self.risk_events, self._event_ids, RiskEvent(
+                stop.parent_id, bar.close_time, ("stop_gap_loss_exceeds_budget",), "execution", bar.key,
+                EventType.STOP_GAP_LOSS))
 
     def _entry_violations(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> list[str]:
         """Re-run the shared M4 portfolio rules for THIS fill: actual rounded price, the combined resulting position,

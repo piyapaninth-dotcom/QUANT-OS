@@ -190,12 +190,14 @@ def test_rollback_keeps_caller_references_live_and_restores_every_field(cfg, mon
     ex, order = _setup(cfg)
     pos = ex.positions.setdefault("BTCUSDT", mod.Pos())
     state = (dict(vars(order)), (pos.qty, pos.cost), len(ex.ledger.entries), list(ex._bars), list(ex.risk_events),
+             dict(ex._event_ids),
              ex.halted)
     monkeypatch.setattr(mod, "Fill", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
     with pytest.raises(RuntimeError):
         ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
     assert ex.orders[order.order_id] is order and ex.positions["BTCUSDT"] is pos  # live handles, not copies
     assert (dict(vars(order)), (pos.qty, pos.cost), len(ex.ledger.entries), list(ex._bars), list(ex.risk_events),
+             dict(ex._event_ids),
             ex.halted) == state
 
 
@@ -319,9 +321,22 @@ def test_failure_after_a_refusal_rolls_the_risk_event_back_too(cfg, monkeypatch)
     with pytest.raises(RuntimeError):
         ex.on_bar(bar)
     assert ex.risk_events == [] and order.status.value == "OPEN"
+    assert ex._event_ids == {}  # the event WAS recorded before the failure; list and index both went back
     monkeypatch.setattr(ex, "cancel", real_cancel)
     ex.on_bar(bar)
     assert len(ex.risk_events) == 1 and order.status.value == "CANCELED"
+    assert ex._event_ids == {ex.risk_events[0].event_id: ex.risk_events[0].fingerprint}
+
+
+def test_submission_rejection_is_still_outside_the_registry_until_g1_b_c(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    bad = TradeProposal(**proposal_dict(proposed_position_size="5"))
+    decision, order = ex.submit_entry(bad, _market("0.001", "0.1"), kind=OrderType.LIMIT, now=NOW, marks={})
+    assert order is None and not decision.approved
+    assert len(ex.risk_events) == 1 and ex._event_ids == {}  # transitional: direct append, no identity yet
+    from tradeplat.paper.events import RiskEvent as moved
+    from tradeplat.paper.exchange import RiskEvent as old_path
+    assert old_path is moved  # the old import path still works
 
 
 def _partial_then_gap(cfg, size, open1, vol0="0.1"):
