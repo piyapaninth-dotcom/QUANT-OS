@@ -334,7 +334,7 @@ def test_a_stop_still_fills_when_the_buy_remainder_cannot_be_cancelled(cfg, monk
     assert HALT not in _kinds(ex)  # no event claims a cancellation that did not happen
     assert [(f.kind, f.subject_id, f.message) for f in ex.reporting_failures] == [
         ("diagnostic", entry.order_id, "cancel_failed:RuntimeError")]
-    assert any("report failed (diagnostic)" in p for p in ex.reconcile())  # visible in reconciliation
+    assert any("reporting: diagnostic" in p for p in ex.reconcile())  # visible in reconciliation
     assert not ex.integrity_blocked
 
 

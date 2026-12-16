@@ -181,7 +181,7 @@ def test_policy_identity_is_checked_even_when_amounts_agree(cfg):
     ex, _ = _setup(cfg)
     ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))  # round amounts: identical under a coarser quantum
     ex.policy = NumericPolicy(D("1e-2"), D("1e9"), D("1e9"), D("1e12"))
-    assert ex.reconcile() == ["numeric policy differs from the one the fills were made under"]
+    assert ex.reconcile() == ["numeric: policy_mismatch"]
     assert POL.fingerprint == NumericPolicy(D("1e-8"), D("1e9"), D("1e9"), D("1e12")).fingerprint
     assert POL.fingerprint != ex.policy.fingerprint
 
@@ -546,7 +546,7 @@ def test_the_pool_after_the_first_partial_exit_is_the_rounded_up_share(cfg):
     assert ex2.positions["BTCUSDT"].qty == D("0.005") and ex2.positions["BTCUSDT"].entry_fees == expected
     assert ex2.reconcile() == []
     ex2.positions["BTCUSDT"].entry_fees += D("1e-8")  # a pool that is off by one quantum on an OPEN position
-    assert any("position says" in p for p in ex2.reconcile())
+    assert any("positions: " in p for p in ex2.reconcile())
 
 
 def test_lifecycle_evidence_is_fixed_at_submission_and_survives_everything(cfg):
@@ -655,14 +655,14 @@ def test_reconcile_catches_a_bad_pool_a_missing_budget_and_an_unknown_lifecycle(
     ex, _, order = _fee_scenario(cfg)
     assert ex.reconcile() == []
     ex.positions["BTCUSDT"].entry_fees = D("0.00000001")
-    assert any("carries entry fees" in p or "position says" in p for p in ex.reconcile())
+    assert any("flat_fee_residue" in p or "positions: " in p for p in ex.reconcile())
     ex.positions["BTCUSDT"].entry_fees = D(0)
     first = next(iter(ex._fill_budgets))
     saved = ex._fill_budgets.pop(first)
-    assert any("no execution budget" in p for p in ex.reconcile())
+    assert any("budget_missing" in p for p in ex.reconcile())
     ex._fill_budgets[first] = saved
     del ex._lifecycles[order.order_id]
-    assert any("known lifecycle" in p for p in ex.reconcile())
+    assert any("lifecycle_unknown" in p for p in ex.reconcile())
 
 
 def _two_lifecycles(cfg):
@@ -861,7 +861,7 @@ def test_replaying_the_bar_adds_no_event_and_a_conflicting_event_is_a_reporting_
     assert ex2.positions["BTCUSDT"].qty == 0 and ex2.fills[-1].side is Side.SELL  # the exit stands
     [failure] = ex2.reporting_failures
     assert failure.kind == "diagnostic" and "ContractError" in failure.message and len(ex2.risk_events) == 1
-    assert any("report failed" in p for p in ex2.reconcile())  # never silent
+    assert any("reporting: " in p for p in ex2.reconcile())  # never silent
 
 
 def test_an_accounting_mismatch_is_not_hidden_and_blocks_new_entries_but_the_exit_stands(cfg):
@@ -873,7 +873,7 @@ def test_an_accounting_mismatch_is_not_hidden_and_blocks_new_entries_but_the_exi
     [failure] = ex.reporting_failures
     assert failure.kind == "accounting_integrity" and failure.message == "no_ledger_entry"  # a fixed code only
     assert ex.integrity_blocked and ex.entries_blocked and ex.risk_events == []  # no loss figure claimed
-    assert any("report failed" in p for p in ex.reconcile())
+    assert any("reporting: " in p for p in ex.reconcile())
 
 
 def test_exits_that_cannot_be_tied_to_the_entry_make_no_claim(cfg):
@@ -960,7 +960,7 @@ def test_resume_cannot_clear_an_integrity_block_but_an_ordinary_halt_resumes(cfg
     assert blocked.halted and blocked.integrity_blocked
     for i in range(2, 6):  # nothing clears it by itself
         blocked.on_bar(_bar(i, "100000", "100500", "99500", "100000"))
-    assert blocked.integrity_blocked and any("report failed" in p for p in blocked.reconcile())
+    assert blocked.integrity_blocked and any("reporting: " in p for p in blocked.reconcile())
 
 
 def test_an_integrity_block_refuses_new_entries_but_not_protective_exits(cfg):

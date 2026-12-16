@@ -712,11 +712,12 @@ class PaperExchange:
         """Replay every fill from scratch and compare with live positions and ledger balances. Empty list = clean."""
         problems: list[str] = []
         if self.policy.fingerprint != self._policy_fp:
-            return ["numeric policy differs from the one the fills were made under"]
-        problems.extend(f"report failed ({rf.kind}) for {rf.subject_id} at {rf.bar_key}: {rf.message}"
+            return ["numeric: policy_mismatch"]
+        problems.extend(f"reporting: {rf.kind}" if rf.kind in ("diagnostic", "accounting_integrity")
+                        else "reporting: unknown_failure"  # fixed catalog only: no subject, bar key or message
                         for rf in self.reporting_failures)  # a failed report is never silent
         if not self.ledger.is_balanced():
-            problems.append("ledger does not balance")
+            problems.append("ledger: unbalanced")
         fills_ok = True
         if self._fill_shape_problem():
             problems.append("fills: invalid_fill_values")
@@ -725,37 +726,37 @@ class PaperExchange:
             try:
                 replay, cash, buy_fees, sell_fees, allocated, pnl_fills = self._replay_fills(problems)
             except NumericError:  # the expected failure of the replay arithmetic; anything else propagates
-                problems.append("fills: replay failed, invalid or inconsistent fill")
+                problems.append("fills: replay_failed")
                 fills_ok = False
         if not fills_ok:  # nothing derived from the fills is trusted: only checks on ledger and live state remain
             for sym, live in self.positions.items():
                 if live.qty == 0 and live.entry_fees != 0:
-                    problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
+                    problems.append("positions: flat_fee_residue")
                 if self.ledger.balance(asset(sym)) != live.cost:
-                    problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
+                    problems.append("ledger: asset_cost_mismatch")
             problems.extend(self._journal_problems(None))
             return problems
         if cash != self.cash:
-            problems.append(f"cash: fills say {cash}, ledger says {self.cash}")
+            problems.append("fills: cash_mismatch")
         if self.ledger.balance(FEES) != buy_fees + sell_fees:
-            problems.append(f"fees: fills say {buy_fees + sell_fees}, ledger says {self.ledger.balance(FEES)}")
+            problems.append("fills: fee_total_mismatch")
         held_pool = sum((p.entry_fees for p in replay.values()), ZERO)
         if buy_fees != allocated + held_pool:
-            problems.append(f"entry fees {buy_fees} != attributed to exits {allocated} + still held {held_pool}")
+            problems.append("fills: entry_fee_pool_mismatch")
         buy_ids = {f.fill_id for f in self.fills if f.side is Side.BUY}
         if set(self._fill_budgets) != buy_ids:
-            problems.append("execution budgets do not match the accepted entry fills")
+            problems.append("fills: budget_set_mismatch")
         for sym in set(replay) | set(self.positions):
             r, live = replay.get(sym, Pos()), self.positions.get(sym, Pos())
-            if (r.qty, r.cost, r.entry_fees) != (live.qty, live.cost, live.entry_fees):
-                problems.append(f"{sym}: fills say {r.qty}/{r.cost}/{r.entry_fees}, "
-                                f"position says {live.qty}/{live.cost}/{live.entry_fees}")
-            if r.lifecycle_id != live.lifecycle_id:
-                problems.append(f"{sym}: live lifecycle {live.lifecycle_id!r}, fills say {r.lifecycle_id!r}")
+            for code, mine, theirs in (("quantity_mismatch", r.qty, live.qty), ("cost_mismatch", r.cost, live.cost),
+                                       ("fee_pool_mismatch", r.entry_fees, live.entry_fees),
+                                       ("lifecycle_mismatch", r.lifecycle_id, live.lifecycle_id)):
+                if mine != theirs:
+                    problems.append(f"positions: {code}")  # no symbol, amount or lifecycle id in the message
             if live.qty == 0 and live.entry_fees != 0:
-                problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
+                problems.append("positions: flat_fee_residue")
             if self.ledger.balance(asset(sym)) != live.cost:
-                problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
+                problems.append("ledger: asset_cost_mismatch")
         problems.extend(self._journal_problems((replay, cash, buy_fees + sell_fees, allocated, pnl_fills)))
         return problems
 
@@ -766,11 +767,11 @@ class PaperExchange:
         replay: dict[str, Pos] = {}
         cash = self.initial_cash
         buy_fees = sell_fees = allocated = pnl_fills = ZERO
-        for f in self.fills:
+        for n, f in enumerate(self.fills):  # n: a safe ordinal in the fill list, not an identity
             p = replay.setdefault(f.symbol, Pos())
             gross = self.policy.gross(f.side, f.qty, f.price)
             if f.fee != self.policy.fee(gross, self.cfg.taker_fee_rate):
-                problems.append(f"{f.fill_id}: fee {f.fee} does not match the policy")
+                problems.append(f"fills: fee_policy_mismatch@{n}")
             if f.side is Side.BUY:
                 if p.qty == 0:
                     p.lifecycle_id = f.order_id  # a BUY from flat opens the lifecycle named by its entry order
@@ -778,9 +779,9 @@ class PaperExchange:
                 p.entry_fees, buy_fees = p.entry_fees + f.fee, buy_fees + f.fee
                 life = self._lifecycles.get(f.order_id)
                 if life is None or life.symbol != f.symbol:  # never inferred from the symbol alone
-                    problems.append(f"{f.fill_id}: not part of a known lifecycle")
+                    problems.append(f"fills: lifecycle_unknown@{n}")
                 if f.fill_id not in self._fill_budgets:
-                    problems.append(f"{f.fill_id}: no execution budget recorded")
+                    problems.append(f"fills: budget_missing@{n}")
             else:
                 removed = self.policy.removed_cost(p.cost, f.qty, p.qty)
                 share, p.entry_fees = self.policy.split_entry_fee(p.entry_fees, f.qty, p.qty)
@@ -788,7 +789,7 @@ class PaperExchange:
                 pnl_fills += gross - removed  # gross realized: proceeds minus removed cost, fees are separate
                 parent = self.orders[f.order_id].parent_id if f.order_id in self.orders else None
                 if parent is not None and parent not in self._lifecycles:
-                    problems.append(f"{f.fill_id}: exit of an unknown lifecycle {parent}")
+                    problems.append(f"fills: exit_lifecycle_unknown@{n}")
                 p.qty, p.cost, cash = p.qty - f.qty, p.cost - removed, cash + gross - f.fee
                 if p.qty == 0:
                     p.lifecycle_id = ""
@@ -826,20 +827,20 @@ class PaperExchange:
             if e.entry_id != "deposit:initial":
                 entries.setdefault(e.entry_id, e)
         if set(seen) - set(entries):
-            out.append("journal: fill without entry")
+            out.append("journal: fill_without_entry")
         if set(entries) - set(seen):
-            out.append("journal: entry without fill")
+            out.append("journal: entry_without_fill")
         elif set(entries) == set(seen) and list(entries) != list(seen):
-            out.append("journal: entry order differs from fill order")
+            out.append("journal: entry_order_differs")
         if not state.verified:
-            out.append("journal: economic comparison skipped, journal not verified")
+            out.append("journal: comparison_skipped")
             return out
         for fid, f in (seen.items() if fill_totals is not None else ()):  # fill values are used only when trusted
             m = dict(entries[fid].meta) if fid in entries else {}
             if fid in entries and (m["order_id"], m["symbol"], m["side"], m["qty"], m["price"], m["fee"]) != (
                     f.order_id, f.symbol, str(f.side), canonical_text(f.qty), canonical_text(f.price),
                     canonical_text(f.fee)):
-                out.append("journal: entry and fill disagree")
+                out.append("journal: entry_fill_disagree")
         ledger_pnl = -self.ledger.balance(REALIZED)  # profit is a credit
         replay, cash, fees, allocated, pnl = fill_totals if fill_totals is not None else ({}, ZERO, ZERO, ZERO, ZERO)
         trusted = fill_totals is not None  # fill-derived numbers are compared only when the fill replay completed
@@ -850,7 +851,8 @@ class PaperExchange:
                 ("realized pnl", state.realized_pnl,
                  (("ledger", ledger_pnl),) + ((("fills", pnl),) if trusted else ())),
                 ("allocated entry fees", state.allocated_entry_fees, (("fills", allocated),) if trusted else ())):
-            out.extend(f"journal vs {src}: {label}" for src, value in others if value != journal)
+            code = label.replace(' ', '_')
+            out.extend(f"journal: {src}_{code}_mismatch" for src, value in others if value != journal)
         jpos = {p.symbol: (p.qty, p.cost, p.entry_fee_pool, p.lifecycle_id) for p in state.positions}
         tables = ((("fills", replay),) if trusted else ()) + (("live", self.positions),)
         for sym in set(jpos) | set(replay) | set(self.positions):
@@ -858,5 +860,5 @@ class PaperExchange:
             for src, table in tables:
                 p = table.get(sym, Pos())
                 if (p.qty, p.cost, p.entry_fees, p.lifecycle_id) != j:
-                    out.append(f"journal vs {src}: position")
+                    out.append(f"journal: {src}_position_mismatch")
         return out

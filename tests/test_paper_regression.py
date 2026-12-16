@@ -229,7 +229,7 @@ def test_a_diagnostic_failure_survives_later_bars_and_blocks_nothing(cfg, monkey
     [failure] = ex.reporting_failures
     assert failure.kind == "diagnostic" and failure.message == "RuntimeError"
     assert not ex.integrity_blocked and not ex.entries_blocked
-    assert any("report failed (diagnostic)" in p for p in ex.reconcile())  # still visible, never silent
+    assert any("reporting: diagnostic" in p for p in ex.reconcile())  # still visible, never silent
     decision, new = ex.submit_entry(TradeProposal(**proposal_dict(trade_id="t-00000002", proposed_entry="90000",
                                                                   proposed_stop_loss="89100",
                                                                   proposed_take_profit="92700")),
@@ -252,7 +252,7 @@ def test_an_integrity_failure_survives_later_bars_and_keeps_blocking(cfg):
     ex.halt(now=NOW)
     with pytest.raises(AccountingIntegrityError):
         ex.resume()
-    assert any("report failed (accounting_integrity)" in p for p in ex.reconcile())
+    assert any("reporting: accounting_integrity" in p for p in ex.reconcile())
 
 
 def test_a_rolled_back_integrity_failure_leaves_no_stale_block_and_the_retry_records_it_once(cfg, monkeypatch):

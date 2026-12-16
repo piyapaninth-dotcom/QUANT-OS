@@ -10,9 +10,11 @@ from tests.test_paper_numeric import _bar, _setup
 from tests.test_paper_regression import ENTRY_BAR
 from tradeplat.paper.ledger import CASH, Line
 
+COMPARED = ("journal: ledger_", "journal: fills_", "journal: live_")  # numeric journal comparisons
 
-def has(problems, text):
-    return any(text in p for p in problems)
+
+def has(problems, *texts):
+    return any(t in p for p in problems for t in texts)
 
 
 def test_clean_histories_reconcile_clean(cfg):
@@ -28,8 +30,8 @@ def test_a_deleted_journal_entry_is_named_even_though_the_journal_is_unverified(
     ex = history(cfg)
     del ex.ledger.entries[1]
     p = ex.reconcile()
-    assert "journal: fill without entry" in p and "journal: economic comparison skipped, journal not verified" in p
-    assert not has(p, "journal vs")  # no numeric journal comparison on an unverified journal
+    assert "journal: fill_without_entry" in p and "journal: comparison_skipped" in p
+    assert not has(p, *COMPARED)  # no numeric journal comparison on an unverified journal
 
 
 def test_an_internally_valid_orphan_journal_fill_is_still_found(cfg):
@@ -39,7 +41,7 @@ def test_an_internally_valid_orphan_journal_fill_is_still_found(cfg):
     ex.ledger.entries.append(fake)
     ex.ledger._by_id[fake.entry_id] = fake
     p = ex.reconcile()
-    assert "journal: entry without fill" in p
+    assert "journal: entry_without_fill" in p
 
 
 def test_duplicate_and_conflicting_fill_ids(cfg):
@@ -64,7 +66,7 @@ def test_reordered_journal_entries(cfg):
     es = ex.ledger.entries
     es[1], es[2] = es[2], es[1]
     p = ex.reconcile()
-    assert "journal: entry order differs from fill order" in p and has(p, "journal: ")
+    assert "journal: entry_order_differs" in p and has(p, "journal: ")
 
 
 def test_wrong_cash_line_is_a_journal_problem_and_not_a_numeric_comparison(cfg):
@@ -74,7 +76,7 @@ def test_wrong_cash_line_is_a_journal_problem_and_not_a_numeric_comparison(cfg):
     ex.ledger.entries[1] = replace(e, lines=lines)
     p = ex.reconcile()
     assert has(p, "journal: unbalanced_entry@1") or has(p, "journal: cash_wrong@1")
-    assert not has(p, "journal vs") and p[-1] == "journal: economic comparison skipped, journal not verified"
+    assert not has(p, *COMPARED) and p[-1] == "journal: comparison_skipped"
 
 
 def test_legacy_entry_without_evidence_is_reported(cfg):
@@ -87,17 +89,17 @@ def test_a_tampered_fill_disagrees_with_its_entry_and_with_the_journal_figures(c
     ex = history(cfg)
     ex.fills[0] = replace(ex.fills[0], price=ex.fills[0].price + 1)
     p = ex.reconcile()
-    assert "journal: entry and fill disagree" in p and "journal vs fills: cash" in p
+    assert "journal: entry_fill_disagree" in p and "journal: fills_cash_mismatch" in p
 
 
 def test_a_corrupted_live_position_is_compared_with_the_journal(cfg):
     ex, _ = _held(cfg)
     ex.positions["BTCUSDT"].lifecycle_id = "other"
     p = ex.reconcile()
-    assert "journal vs live: position" in p and not has(p, "journal vs fills")
+    assert "journal: live_position_mismatch" in p and not has(p, "journal: fills_")
     ex.positions["BTCUSDT"].lifecycle_id = "t-00000001:entry"
     ex.positions["BTCUSDT"].qty += 1
-    assert "journal vs live: position" in ex.reconcile()
+    assert "journal: live_position_mismatch" in ex.reconcile()
 
 
 def test_messages_are_fixed_text(cfg):
@@ -136,10 +138,10 @@ def test_rollback_and_retry_leave_reconcile_clean(cfg, monkeypatch):
 def test_tampered_fill_quantity_and_fee_show_up_against_the_journal(cfg):
     ex = history(cfg)
     ex.fills[-1] = replace(ex.fills[-1], qty=ex.fills[-1].qty - D("0.001"))
-    assert "journal vs fills: position" in ex.reconcile()
+    assert "journal: fills_position_mismatch" in ex.reconcile()
     ex = history(cfg)
     ex.fills[0] = replace(ex.fills[0], fee=ex.fills[0].fee + 1)
-    assert "journal vs fills: allocated entry fees" in ex.reconcile()
+    assert "journal: fills_allocated_entry_fees_mismatch" in ex.reconcile()
 
 
 # ---- corrupted fills: findings instead of exceptions (M5-G3-D-C-C-B) -----------------------------------------------
@@ -149,7 +151,7 @@ from tradeplat.paper.exchange import Side  # noqa: E402
 from tradeplat.paper.numeric import NumericPolicy  # noqa: E402
 
 BAD = "fills: invalid_fill_values"
-FAILED = "fills: replay failed, invalid or inconsistent fill"
+FAILED = "fills: replay_failed"
 
 
 def corrupt(ex, i=0, **kw):
@@ -158,7 +160,7 @@ def corrupt(ex, i=0, **kw):
 
 
 def no_fill_economics(p):
-    return not any(x.startswith("journal vs fills") or x.startswith("journal: entry and fill") for x in p)
+    return not any(x.startswith("journal: fills_") or x.startswith("journal: entry and fill") for x in p)
 
 
 @pytest.mark.parametrize("kw", [
@@ -185,14 +187,14 @@ def test_journal_versus_ledger_and_live_still_run_when_the_journal_verified(cfg)
     ex.fills[0] = replace(ex.fills[0], qty=D(-1))
     ex.positions["BTCUSDT"].qty += 1  # live disagrees with the (verified) journal
     p = ex.reconcile()
-    assert BAD in p and "journal vs live: position" in p and "journal vs fills: position" not in p
+    assert BAD in p and "journal: live_position_mismatch" in p and "journal: fills_position_mismatch" not in p
 
 
 def test_structure_is_still_matched_when_fills_are_corrupt(cfg):
     ex = history(cfg)
     del ex.ledger.entries[1]
     p = corrupt(ex, 0, qty=D(0))
-    assert BAD in p and "journal: fill without entry" in p
+    assert BAD in p and "journal: fill_without_entry" in p
     ex = history(cfg)
     ex.fills[0] = replace(ex.fills[0], qty=D(0))
     ex.fills.append(ex.fills[0])
@@ -251,7 +253,7 @@ def test_live_state_checks_survive_a_failed_fill_replay(cfg):
     ex.fills[0] = replace(ex.fills[0], qty=D(0))
     ex.positions["BTCUSDT"].cost += 5  # the ledger asset balance no longer equals the live cost
     p = ex.reconcile()
-    assert BAD in p and any("ledger asset" in x for x in p)
+    assert BAD in p and "ledger: asset_cost_mismatch" in p
 
 
 @pytest.mark.parametrize("kw", [dict(fill_id=""), dict(order_id=""), dict(symbol=""), dict(fill_id=None),
