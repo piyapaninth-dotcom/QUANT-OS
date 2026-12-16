@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from tradeplat.core.config import SIMULATED_MODES, RiskConfig, TradingMode
 from tradeplat.core.schemas import Direction, MarketSnapshot, MarketType, PortfolioSnapshot, RiskDecision, TradeProposal
+from tradeplat.trading.rules import cash_violations, exposure_violations, loss_limit_violations
 from tradeplat.trading.sizing import BPS, cash_required, loss_per_unit, max_quantity
 
 HUNDRED = Decimal(100)
@@ -16,9 +17,6 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
         raise ValueError(f"non-simulated mode {mode!r}: paper trading only")
     v: list[str] = []
     eq = pf.equity
-
-    def pct(x: Decimal) -> Decimal:
-        return x / eq * HUNDRED
 
     if kill_switch:
         v.append("kill_switch_engaged")
@@ -82,34 +80,11 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
 
     # Cash (spot: no leverage, the full cost incl. fee and slippage must be available)
     cash = cash_required(qty, p.proposed_entry, cfg.taker_fee_rate, cfg.slippage_bps)
-    if cash > pf.available_cash:
-        v.append("insufficient_cash")
+    v += cash_violations(cash, pf.available_cash)
 
-    # Exposure
-    existing = sum((x.notional for x in pf.positions), Decimal(0))
-    if pct(notional) > cfg.max_position_notional_pct:
-        v.append("position_notional_too_large")
-    if pct(existing + notional) > cfg.max_total_exposure_pct:
-        v.append("total_exposure_too_large")
-    if len(pf.positions) >= cfg.max_concurrent_positions:
-        v.append("max_concurrent_positions")
-    sym_exp = sum((x.notional for x in pf.positions if x.symbol == p.symbol), Decimal(0)) + notional
-    if pct(sym_exp) > cfg.max_symbol_concentration_pct:
-        v.append("symbol_concentration_too_high")
-    for group in cfg.correlation_groups:
-        if p.symbol in group:
-            g_exp = sum((x.notional for x in pf.positions if x.symbol in group), Decimal(0)) + notional
-            if pct(g_exp) > cfg.max_correlated_exposure_pct:
-                v.append("correlated_exposure_too_high")
-
-    # Loss limits (unrealized counts toward today and this week)
-    unreal = sum((x.unrealized_pnl for x in pf.positions), Decimal(0))
-    if -(pf.realized_pnl_today + unreal) >= eq * cfg.max_daily_loss_pct / HUNDRED:
-        v.append("daily_loss_limit_reached")
-    if -(pf.realized_pnl_week + unreal) >= eq * cfg.max_weekly_loss_pct / HUNDRED:
-        v.append("weekly_loss_limit_reached")
-    if (pf.peak_equity - eq) / pf.peak_equity * HUNDRED >= cfg.max_drawdown_pct:
-        v.append("max_drawdown_reached")
+    # Exposure and loss limits (unrealized counts toward today and this week): shared with the M5 fill-time check
+    v += exposure_violations(p.symbol, notional, pf, cfg)
+    v += loss_limit_violations(pf, cfg)
 
     return RiskDecision(
         trade_id=p.trade_id, approved=not v, violations=v, max_quantity=max_qty, notional=notional,
