@@ -11,7 +11,7 @@ from decimal import Decimal
 from fractions import Fraction
 from math import ceil, floor
 
-from tradeplat.core.decimals import canonical_text, fits_exact_decimal
+from tradeplat.core.decimals import canonical_text, ensure_expandable, fits_exact_decimal
 from tradeplat.paper.fills import Side
 
 BPS = Fraction(10_000)
@@ -28,6 +28,10 @@ def exact(x: Decimal) -> Fraction:
         raise NumericError(f"expected Decimal, got {type(x).__name__}")
     if not x.is_finite():
         raise NumericError(f"{x} is not finite")
+    try:
+        ensure_expandable(x)  # before Fraction(): a huge exponent would build a huge integer
+    except ValueError:
+        raise NumericError("value is outside the resource limits") from None
     return Fraction(x)
 
 

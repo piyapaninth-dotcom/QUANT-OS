@@ -14,7 +14,7 @@ from fractions import Fraction
 from typing import Any
 
 from tradeplat.core.config import RiskConfig, TradingMode
-from tradeplat.core.decimals import canonical_text
+from tradeplat.core.decimals import canonical_text, ensure_expandable
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, Position, RiskDecision, TradeProposal
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.paper.bars import BarConflictError, BarError, BarOrderError, identify
@@ -59,9 +59,18 @@ MAX_VALUE_DIGITS = 40  # the same finite-form limit as numeric.to_decimal
 
 def _fr(x: Decimal) -> Fraction:
     """A stored Decimal as an exact Fraction; anything but a finite Decimal is refused with fixed text."""
-    if not isinstance(x, Decimal) or not x.is_finite():
-        raise ExactArithmeticError("invalid amount")
-    return Fraction(x)
+    try:
+        return Fraction(ensure_expandable(x))  # the guard runs before any expansion
+    except ValueError:
+        raise ExactArithmeticError("invalid amount") from None
+
+
+def _expandable(x: object) -> bool:
+    try:
+        ensure_expandable(x)
+    except ValueError:
+        return False
+    return True
 
 
 def _dec(f: Fraction) -> Decimal:
@@ -546,7 +555,7 @@ class PaperExchange:
     def _run_bar(self, bar: Bar) -> list[Fill]:
         if self.entries_blocked:  # a halt (also a numeric one) or an integrity block: nothing may buy
             self._cancel_and_report(bar.close_time, bar.key, "entries_blocked_at_bar_start")
-        capacity = Fraction(bar.volume) * Fraction(self.participation)  # exact: the cap need not sit on a step
+        capacity = _fr(bar.volume) * _fr(self.participation)  # exact: the cap need not sit on a step
         out: list[Fill] = []
         todo = sorted((o for o in self.orders.values() if o.symbol == bar.symbol and o.status in LIVE),
                       key=lambda o: (PRIORITY[o.kind], o.created_at, o.order_id))
@@ -566,8 +575,8 @@ class PaperExchange:
             slips = o.kind in (OrderType.MARKET, OrderType.STOP_LOSS)
             price = self.policy.fill_price(o.side, raw, self.cfg.slippage_bps, o.tick_size, slips)
             pos = self.positions.setdefault(o.symbol, Pos())
-            wanted = Fraction(pos.qty if o.side is Side.SELL else o.remaining)
-            qty = floor_to_step(min(Fraction(o.remaining), capacity, wanted), o.step_size)
+            wanted = _fr(pos.qty if o.side is Side.SELL else o.remaining)
+            qty = floor_to_step(min(_fr(o.remaining), capacity, wanted), o.step_size)
             if qty <= 0:
                 continue
             refused, budget = self._entry_violations(o, qty, price, bar) if o.side is Side.BUY else ([], ZERO)
@@ -583,7 +592,7 @@ class PaperExchange:
             if f is not None and o.kind is OrderType.STOP_LOSS:
                 self._record_stop_gap_loss(o, bar, f)
             if f is not None:
-                capacity -= Fraction(qty)
+                capacity -= _fr(qty)
                 out.append(f)
         return out
 
@@ -863,7 +872,7 @@ class PaperExchange:
         """True when some fill has a value the numeric policy would not refuse (it checks grids and bounds, not sense):
         a zero or negative quantity or price, a negative or non-finite fee, a wrong type, an unknown side."""
         def number(x: object, *, positive: bool) -> bool:
-            return isinstance(x, Decimal) and x.is_finite() and (x > 0 if positive else x >= 0)
+            return _expandable(x) and (x > 0 if positive else x >= 0)  # type: ignore[operator]
 
         def text(x: object) -> bool:
             return isinstance(x, str) and x != ""

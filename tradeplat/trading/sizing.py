@@ -21,7 +21,7 @@ from decimal import (
 )
 from fractions import Fraction
 
-MAX_EXPONENT = 100  # Fraction(Decimal("1E+999999999")) would try to build a billion-digit integer
+from tradeplat.core.decimals import ensure_expandable
 
 BPS = Decimal(10_000)
 _BPS = Fraction(10_000)
@@ -29,11 +29,7 @@ _BPS = Fraction(10_000)
 
 def _q(x: object) -> Fraction:
     """A Decimal operand as an exact Fraction; floats, ints, NaN, Infinity and absurd exponents are refused."""
-    if not isinstance(x, Decimal) or not x.is_finite():
-        raise ValueError("invalid numeric operand")
-    if not -MAX_EXPONENT <= int(x.as_tuple().exponent) <= MAX_EXPONENT:
-        raise ValueError("invalid numeric operand")
-    return Fraction(x)
+    return Fraction(ensure_expandable(x))
 
 
 def _positive(x: object) -> Fraction:
@@ -74,7 +70,7 @@ def spread_too_wide(bid: Decimal, ask: Decimal, max_spread_bps: Decimal) -> bool
 def floor_to_step(value: Decimal, step: Decimal) -> Decimal:
     """Round `value` toward zero to a whole number of `step`s, exactly."""
     n = int(_q(value) / _positive(step))
-    return _exact((step,), lambda: Decimal(n) * step)
+    return _exact((step, Decimal(n)), lambda: Decimal(n) * step)  # n counts too: it can be far longer than step
 
 
 def _loss_per_unit(entry: Fraction, stop: Fraction, fee: Fraction, slip: Fraction) -> Fraction:
@@ -98,7 +94,7 @@ def max_quantity(risk_budget: Decimal | Fraction, entry: Decimal, stop: Decimal,
     if loss <= 0:
         raise ValueError("loss per unit must be positive")
     n = int(budget / loss / _positive(step))
-    return _exact((step,), lambda: Decimal(n) * step)
+    return _exact((step, Decimal(n)), lambda: Decimal(n) * step)  # n counts too: it can be far longer than step
 
 
 def cash_required(qty: Decimal, entry: Decimal, taker_fee: Decimal, slippage_bps: Decimal) -> Decimal:

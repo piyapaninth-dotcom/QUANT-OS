@@ -9,6 +9,7 @@ from decimal import Decimal
 from fractions import Fraction
 
 from tradeplat.core.config import RiskConfig
+from tradeplat.core.decimals import ensure_expandable
 from tradeplat.core.schemas import PortfolioSnapshot
 
 HUNDRED = Decimal(100)
@@ -18,9 +19,7 @@ MAX_FRACTION_DIGITS = 40  # the same finite-form limit as numeric.to_decimal
 
 def _q(x: object) -> Fraction:
     """A Decimal operand as an exact Fraction; anything else (floats, NaN, Infinity, ints) is refused."""
-    if not isinstance(x, Decimal) or not x.is_finite():
-        raise ValueError("invalid numeric operand")
-    return Fraction(x)
+    return Fraction(ensure_expandable(x))  # refuses non-Decimal, non-finite and huge-exponent operands first
 
 
 def _positive(x: object) -> Fraction:

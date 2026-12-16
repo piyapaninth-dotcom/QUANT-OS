@@ -183,10 +183,10 @@ def test_nonpositive_denominators_are_refused_with_fixed_text():
 
 def test_absurd_exponents_are_refused_quickly_instead_of_building_huge_integers():
     for call in (lambda: product(D("1E+999999999"), D(1)), lambda: on_grid(D(1), D("1E-999999999")),
-                 lambda: floor_to_step(D("1E+101"), D(1)), lambda: cash_required(D(1), D("1E-101"), FEE, SLIP)):
-        with pytest.raises(ValueError, match="^invalid numeric operand$"):
+                 lambda: floor_to_step(D("1E+1001"), D(1)), lambda: cash_required(D(1), D("1E-1001"), FEE, SLIP)):
+        with pytest.raises(ValueError, match="^numeric operand outside the resource limits$"):
             call()
-    assert product(D("1E+100"), D("1E-100")) == 1
+    assert product(D("1E+100"), D("1E-100")) == 1 and floor_to_step(D("1E+101"), D(1)) == D("1E+101")
 
 
 def test_the_private_exact_context_traps_instead_of_rounding():
@@ -207,3 +207,9 @@ def test_each_price_is_checked_against_the_tick_in_every_context(field):
             assert decide({field: off}) == base
         finally:
             cm.__exit__(None, None, None)
+
+
+def test_a_large_valid_quantity_is_floored_exactly_not_refused():
+    big = D("1" + "0" * 40 + ".5")  # a 42 digit quotient: the private context must be sized for it too
+    assert floor_to_step(big, D(1)) == D("1" + "0" * 40)
+    assert max_quantity(F(10) ** 60, D(2), D(1), D(0), D(0), D(1)) == D(10) ** 60

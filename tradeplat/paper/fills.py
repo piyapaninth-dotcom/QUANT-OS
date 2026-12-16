@@ -11,6 +11,8 @@ from decimal import Decimal
 from enum import StrEnum
 from fractions import Fraction
 
+from tradeplat.core.decimals import ensure_expandable
+
 BPS = Fraction(10_000)
 
 
@@ -58,15 +60,25 @@ def exact_decimal(f: Fraction) -> Decimal:
     return Decimal((int(n < 0), tuple(int(c) for c in str(abs(n))), -k))
 
 
+def _fraction(x: Decimal) -> Fraction:
+    """A Decimal as an exact Fraction; the resource guard runs first (NumericError, fixed text, as everywhere here)."""
+    from tradeplat.paper.numeric import NumericError  # numeric imports this module: imported here to avoid a cycle
+
+    try:
+        return Fraction(ensure_expandable(x))
+    except ValueError:
+        raise NumericError("value is outside the resource limits") from None
+
+
 def _scaled(x: Decimal, factor: Fraction) -> Decimal:
     """x times an exact factor, exactly. A factor of one returns x itself (the exchange passes zero slippage)."""
-    return x if factor == 1 else exact_decimal(Fraction(x) * factor)
+    return x if factor == 1 else exact_decimal(_fraction(x) * factor)
 
 
 def fill_price(side: Side, kind: OrderType, level: Decimal | None, bar: Bar, slippage_bps: Decimal) -> Decimal | None:
     """Price the order trades at in `bar`, or None if it does not fill. `level` is the limit/stop/target price.
     Slippage is applied in exact fractions: no Decimal context is read."""
-    s = Fraction(slippage_bps) / BPS
+    s = _fraction(slippage_bps) / BPS
     if kind is OrderType.MARKET:
         return _scaled(bar.open, 1 + s if side is Side.BUY else 1 - s)
     if level is None:
@@ -90,11 +102,11 @@ def floor_to_step(qty: Fraction, step: Decimal) -> Decimal:
     """qty rounded toward zero to a whole number of `step`, exactly."""
     from tradeplat.paper.numeric import NumericError
 
-    fs = Fraction(step)
+    fs = _fraction(step)
     if fs <= 0:
         raise NumericError("quantity step must be positive")
     return exact_decimal(int(qty / fs) * fs)  # int() truncates toward zero, as ROUND_DOWN did
 
 
 def floor_qty(qty: Decimal, step: Decimal) -> Decimal:
-    return floor_to_step(Fraction(qty), step)
+    return floor_to_step(_fraction(qty), step)
