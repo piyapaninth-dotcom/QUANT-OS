@@ -48,8 +48,13 @@ class RiskEvent:
     stage: str = "submission"  # "execution" = recorded while a bar was processed
     bar_key: str | None = None
     kind: EventType = EventType.SUBMISSION_REJECTED
+    evidence: tuple[tuple[str, str], ...] = ()  # (name, canonical text) pairs: content only, never identity
 
     def __post_init__(self) -> None:
+        names = [n for n, _ in self.evidence]
+        if names != sorted(names) or len(set(names)) != len(names) or not all(
+                isinstance(v, str) for _, v in self.evidence):
+            raise ContractError("event evidence must be unique, name-sorted (name, text) pairs")
         if self.at.tzinfo is None:
             raise ContractError("an event time must carry a timezone")
         if any(getattr(self, part) is None for part in _IDENTITY[self.kind]):
@@ -62,9 +67,12 @@ class RiskEvent:
 
     @property
     def fingerprint(self) -> str:
-        return sha256_hex({"v": EVENT_VERSION, "kind": self.kind, "trade_id": self.trade_id, "stage": self.stage,
-                           "bar_key": self.bar_key, "at": self.at.astimezone(UTC).isoformat(),
-                           "violations": sorted(self.violations)})
+        content: dict[str, Any] = {
+            "v": EVENT_VERSION, "kind": self.kind, "trade_id": self.trade_id, "stage": self.stage,
+            "bar_key": self.bar_key, "at": self.at.astimezone(UTC).isoformat(), "violations": sorted(self.violations)}
+        if self.evidence:  # only when present, so events without evidence keep their original fingerprints
+            content["evidence"] = [list(pair) for pair in self.evidence]
+        return sha256_hex(content)
 
 
 def record(events: list[RiskEvent], index: dict[str, str], event: RiskEvent) -> bool:

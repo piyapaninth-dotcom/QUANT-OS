@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
+from fractions import Fraction
 
 from tradeplat.core.config import RiskConfig, TradingMode
+from tradeplat.core.decimals import canonical_text
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, Position, RiskDecision, TradeProposal
 from tradeplat.paper.events import (
     ContractError,
@@ -23,7 +25,7 @@ from tradeplat.paper.events import (
 )
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
-from tradeplat.paper.numeric import NumericError, NumericPolicy
+from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
 from tradeplat.trading.risk import evaluate
 from tradeplat.trading.rules import (
     cash_violations,
@@ -94,6 +96,26 @@ class Submission:
     at: datetime
 
 
+class AccountingIntegrityError(ValueError):
+    """The ledger and the fills disagree, or an exit cannot be tied to its entry: no accounting claim is made.
+    `code` is a fixed identifier (never free text), the only thing a ReportingFailure keeps about it."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class ReportingFailure:
+    """A report that could not be produced. The trading outcome it was about stands; this record is how the
+    failure stays visible (never swallowed). kind: "diagnostic" (the report itself) or "accounting_integrity".
+    `message` is a fixed code or an exception class name, never raw exception text."""
+    kind: str
+    subject_id: str
+    bar_key: str
+    message: str
+
+
 @dataclass(frozen=True)
 class Lifecycle:
     """Approval evidence for one position, fixed at submission and never changed by fills, cancels or exits."""
@@ -125,6 +147,7 @@ class PaperExchange:
     fills: list[Fill] = field(default_factory=list)
     positions: dict[str, Pos] = field(default_factory=dict)
     risk_events: list[RiskEvent] = field(default_factory=list)
+    reporting_failures: list[ReportingFailure] = field(default_factory=list)
     _event_ids: dict[str, str] = field(default_factory=dict)  # event_id -> content fingerprint
     _submissions: dict[str, Submission] = field(default_factory=dict)  # trade_id -> its one outcome
     _lifecycles: dict[str, Lifecycle] = field(default_factory=dict)  # entry order id -> approval evidence
@@ -159,7 +182,19 @@ class PaperExchange:
             if o.side is Side.BUY and o.status in LIVE:
                 self.cancel(o.order_id)
 
+    @property
+    def integrity_blocked(self) -> bool:
+        """An accounting-integrity failure is on record. Derived from the record itself, so it can never outlive the
+        failure it explains (a rolled-back bar takes both away). Nothing clears it automatically."""
+        return any(rf.kind == "accounting_integrity" for rf in self.reporting_failures)
+
+    @property
+    def entries_blocked(self) -> bool:
+        return self.halted or self.integrity_blocked
+
     def resume(self) -> None:
+        if self.integrity_blocked:  # an ordinary resume must not wave through a corrupted-accounting condition
+            raise AccountingIntegrityError("integrity_block_unresolved")
         self.halted = False
 
     def _reserved(self) -> Decimal:
@@ -198,7 +233,7 @@ class PaperExchange:
             return prior.decision.model_copy(deep=True), self.orders[prior.order_id] if prior.order_id else None
         snap = self.portfolio_snapshot(marks, now)
         decision = evaluate(p, snap, mkt, self.cfg,
-                            mode=self.mode, kill_switch=self.halted, now=now)
+                            mode=self.mode, kill_switch=self.entries_blocked, now=now)
         violations = list(decision.violations)
         if any(o.symbol == p.symbol and o.side is Side.BUY and o.status in LIVE for o in self.orders.values()):
             violations.append("entry_order_already_pending")
@@ -318,6 +353,7 @@ class PaperExchange:
         positions = {k: (v, v.qty, v.cost, v.entry_fees) for k, v in self.positions.items()}
         budget_keys = set(self._fill_budgets)
         n_entries, n_fills, n_events = len(self.ledger.entries), len(self.fills), len(self.risk_events)
+        n_failures = len(self.reporting_failures)
 
         def undo() -> None:
             for o, state in orders:
@@ -332,10 +368,11 @@ class PaperExchange:
                 del self.ledger._by_id[e.entry_id]
             del self.ledger.entries[n_entries:], self.fills[n_fills:]
             forget_after(self.risk_events, self._event_ids, n_events)
+            del self.reporting_failures[n_failures:]
         return undo
 
     def _run_bar(self, bar: Bar) -> list[Fill]:
-        if self.halted:  # also covers a halt set by a numeric failure: nothing may buy while halted
+        if self.entries_blocked:  # a halt (also a numeric one) or an integrity block: nothing may buy
             self._cancel_pending_entries()
         capacity = bar.volume * self.participation
         out: list[Fill] = []
@@ -369,7 +406,7 @@ class PaperExchange:
             if f is not None and o.side is Side.BUY:
                 self._note_budget(f.fill_id, budget)  # the exact budget that authorized this fill
             if f is not None and o.kind is OrderType.STOP_LOSS:
-                self._record_stop_gap_loss(o, bar)
+                self._record_stop_gap_loss(o, bar, f)
             if f is not None:
                 capacity -= qty
                 out.append(f)
@@ -380,20 +417,62 @@ class PaperExchange:
         if known != budget:
             raise ContractError(f"fill {fill_id} already has a different execution budget")
 
-    def _record_stop_gap_loss(self, stop: Order, bar: Bar) -> None:
-        """Record only (owner decision: no automatic halt): when a stop closes its trade and the realized loss,
-        fees included, is above the per-trade budget, note it. The exit itself is never blocked."""
+    def _record_stop_gap_loss(self, stop: Order, bar: Bar, final: Fill) -> None:
+        """Record only (owner decision: no automatic halt, never blocks or reverses the exit). Whatever goes wrong
+        while REPORTING is caught and kept in `reporting_failures`; the stop fill itself always stands.
+        - diagnostic failure (building or recording the event): noted, nothing else changes.
+        - accounting-integrity failure (ledger and fills disagree, exit not tied to its entry): noted, which blocks
+          new entries (`integrity_blocked`; resume() refuses), and reconcile() reports it. No loss figure is claimed.
+        Only Exception is caught: KeyboardInterrupt, SystemExit and the like still propagate and undo the bar."""
         if self.positions[stop.symbol].qty != 0 or stop.parent_id is None:
             return
-        kids = {c.order_id for c in self.orders.values() if c.parent_id == stop.parent_id}
-        paid = sum((self.policy.gross(f.side, f.qty, f.price) + f.fee for f in self.fills
-                    if f.order_id == stop.parent_id and f.side is Side.BUY), ZERO)
-        got = sum((self.policy.gross(f.side, f.qty, f.price) - f.fee for f in self.fills
-                   if f.order_id in kids and f.side is Side.SELL), ZERO)
-        if paid - got > self.cash * self.cfg.max_risk_per_trade_pct / Decimal(100):
-            record(self.risk_events, self._event_ids, RiskEvent(
-                stop.parent_id, bar.close_time, ("stop_gap_loss_exceeds_budget",), "execution", bar.key,
-                EventType.STOP_GAP_LOSS))
+        try:
+            if (event := self._stop_gap_event(stop.parent_id, bar, final)) is not None:
+                record(self.risk_events, self._event_ids, event)
+        except AccountingIntegrityError as exc:
+            self.reporting_failures.append(ReportingFailure("accounting_integrity", stop.parent_id, bar.key, exc.code))
+            self._cancel_pending_entries()
+        except Exception as exc:  # noqa: BLE001 - a diagnostic must never reverse a valid protective exit
+            self.reporting_failures.append(ReportingFailure("diagnostic", stop.parent_id, bar.key, type(exc).__name__))
+
+    def _stop_gap_event(self, entry_id: str, bar: Bar, final: Fill) -> RiskEvent | None:
+        """The event for a lifecycle a stop just flattened, or None when its posted net loss is within the budget
+        approved at submission. Nothing is mutated here. Net loss = cash paid on entries minus cash received on exits,
+        read from the ledger lines actually posted (every fee counted once) and checked against the fills."""
+        life = self._lifecycles.get(entry_id)
+        if life is None:
+            raise AccountingIntegrityError("no_lifecycle_evidence")
+        kids = {c.order_id for c in self.orders.values() if c.parent_id == entry_id}  # stop and take-profit only
+        buys = [f for f in self.fills if f.side is Side.BUY and f.order_id == entry_id]
+        sells = [f for f in self.fills if f.side is Side.SELL and f.order_id in kids]
+        if sum((exact(f.qty) for f in buys), Fraction(0)) != sum((exact(f.qty) for f in sells), Fraction(0)):
+            raise AccountingIntegrityError("exit_quantity_mismatch")
+        cash = Fraction(0)
+        for f in buys + sells:
+            posted = self.ledger._by_id.get(f.fill_id)  # noqa: SLF001
+            if posted is None:
+                raise AccountingIntegrityError("no_ledger_entry")
+            moved = sum((exact(x.debit) - exact(x.credit) for x in posted.lines if x.account == CASH), Fraction(0))
+            gross = exact(self.policy.gross(f.side, f.qty, f.price))
+            if moved != (gross - exact(f.fee) if f.side is Side.SELL else -(gross + exact(f.fee))):
+                raise AccountingIntegrityError("ledger_cash_mismatch")
+            cash += moved
+        loss = -cash
+        if not loss > exact(life.submission_budget):  # strictly more than approved; equal is within budget
+            return None
+        if any(f.fill_id not in self._fill_budgets for f in buys):
+            raise AccountingIntegrityError("no_execution_budget")
+        evidence = tuple(sorted({
+            "accounting_rules": RULES,
+            "entry_execution_budgets": ",".join(canonical_text(self._fill_budgets[f.fill_id]) for f in buys),
+            "final_stop_fill": final.fill_id,
+            "net_loss": canonical_text(to_decimal(loss)),
+            "policy_fingerprint": self.policy.fingerprint,
+            "risk_config_sha256": life.risk_config_sha256,
+            "submission_budget": canonical_text(life.submission_budget),
+            "submission_equity": canonical_text(life.submission_equity)}.items()))
+        return RiskEvent(entry_id, bar.close_time, ("stop_gap_loss_exceeds_budget",), "execution", bar.key,
+                         EventType.STOP_GAP_LOSS, evidence)
 
     def _entry_violations(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> tuple[list[str], Decimal]:
         """Re-run the shared M4 portfolio rules for THIS fill: actual rounded price, the combined resulting position,
@@ -487,6 +566,8 @@ class PaperExchange:
         problems: list[str] = []
         if self.policy.fingerprint != self._policy_fp:
             return ["numeric policy differs from the one the fills were made under"]
+        problems.extend(f"report failed ({rf.kind}) for {rf.subject_id} at {rf.bar_key}: {rf.message}"
+                        for rf in self.reporting_failures)  # a failed report is never silent
         if not self.ledger.is_balanced():
             problems.append("ledger does not balance")
         replay: dict[str, Pos] = {}

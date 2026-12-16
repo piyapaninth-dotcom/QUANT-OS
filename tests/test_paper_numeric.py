@@ -9,7 +9,7 @@ import pytest
 from tests.conftest import NOW, proposal_dict
 from tradeplat.core.decimals import fits_exact_decimal
 from tradeplat.core.schemas import MarketSnapshot, SymbolRules, TradeProposal
-from tradeplat.paper.events import ContractError
+from tradeplat.paper.events import ContractError, EventType
 from tradeplat.paper.exchange import PaperExchange
 from tradeplat.paper.fills import Bar, OrderType, Side
 from tradeplat.paper.ledger import FEES
@@ -745,6 +745,308 @@ def test_a_failed_bar_leaves_neither_a_fill_nor_a_budget_and_the_retry_leaves_ex
     assert ex.on_bar(bar) == []  # replaying the committed bar changes nothing
     assert state == (list(ex.fills), dict(ex._fill_budgets), len(ex.ledger.entries), list(ex.risk_events))
     assert ex.reconcile() == []
+
+
+def _gap(cfg, open_price, budget=None, v="100"):
+    """Entry fills in bar 0; bar 1 opens at open_price (a gap through the 99000 stop)."""
+    from dataclasses import replace
+
+    ex, order = _setup(cfg)
+    if budget is not None:
+        ex._lifecycles[order.order_id] = replace(ex._lifecycles[order.order_id], submission_budget=budget)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, open_price, str(D(open_price) + 500), str(D(open_price) - 500), open_price, v=v))
+    return ex, order
+
+
+def _net_loss(ex, order):
+    """Independent of the exchange: entry gross + fees minus exit gross + fees, straight from the fills."""
+    buys = sum((POL.gross(f.side, f.qty, f.price) + f.fee for f in ex.fills if f.side is Side.BUY), D(0))
+    sells = sum((POL.gross(f.side, f.qty, f.price) - f.fee for f in ex.fills if f.side is Side.SELL), D(0))
+    return buys - sells
+
+
+def test_stop_gap_event_carries_the_posted_net_loss_and_the_original_approval(cfg):
+    ex, order = _gap(cfg, "90000")
+    [ev] = ex.risk_events
+    ev_ = dict(ev.evidence)
+    # hand-computed: bought 0.010 at 100000 (gross 1000, fee 1); stop gaps to 90000, sold at 89955
+    # (gross 899.55, fee 0.89955): 1000 + 1 - 899.55 + 0.89955 = 102.34955
+    assert ev_["net_loss"] == "102.34955" and D(ev_["net_loss"]) == _net_loss(ex, order)
+    assert ev_["submission_budget"] == "50" and ev_["submission_equity"] == "10000"
+    assert ev_["final_stop_fill"] == ex.fills[-1].fill_id and ev_["entry_execution_budgets"] == "50"
+    assert ev_["risk_config_sha256"] == ex._lifecycles[order.order_id].risk_config_sha256
+    assert ev_["policy_fingerprint"] == POL.fingerprint and ev_["accounting_rules"] == "round-against-trader/v2"
+    assert ev.trade_id == order.order_id and ev.bar_key == ex.fills[-1].fill_id.split(":", 2)[2]
+    assert ex.positions["BTCUSDT"].qty == 0 and not ex.halted and not ex.reporting_failures
+
+
+def test_the_original_budget_decides_not_the_cash_left_after_the_loss(cfg):
+    ex, order = _gap(cfg, "95250")
+    loss = _net_loss(ex, order)
+    assert D("49.75") < loss < D(50)  # above the old test (0.5 percent of the cash left, ~49.75), below the approval
+    assert ex.risk_events == [] and ex.reporting_failures == []
+
+
+def test_equal_to_the_budget_is_within_it_and_one_quantum_more_is_not(cfg):
+    ex, order = _gap(cfg, "90000")
+    loss = _net_loss(ex, order)
+    equal, _ = _gap(cfg, "90000", budget=loss)
+    assert equal.risk_events == []
+    over, _ = _gap(cfg, "90000", budget=loss - D("1e-8"))
+    assert len(over.risk_events) == 1
+
+
+def test_a_partial_stop_then_the_final_stop_gives_one_event_over_all_exits(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000", v="0.03"))  # only part of the stop can fill
+    assert ex.risk_events == []
+    ex.on_bar(_bar(2, "89000", "89500", "88000", "88500"))
+    [ev] = ex.risk_events
+    sells = [f for f in ex.fills if f.side is Side.SELL]
+    assert len(sells) == 2 and D(dict(ev.evidence)["net_loss"]) == _net_loss(ex, order)
+    assert dict(ev.evidence)["final_stop_fill"] == sells[-1].fill_id
+
+
+def test_a_take_profit_partial_then_a_stop_final_counts_every_exit(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "103500", "104000", "103200", "103800", v="0.03"))  # take-profit 103000 fills in part
+    assert ex.positions["BTCUSDT"].qty > 0
+    ex.on_bar(_bar(2, "80000", "80500", "79000", "79500"))  # then a deep gap through the stop
+    [ev] = ex.risk_events
+    kinds = [ex.orders[f.order_id].kind for f in ex.fills if f.side is Side.SELL]
+    assert kinds == [OrderType.TAKE_PROFIT, OrderType.STOP_LOSS]
+    assert D(dict(ev.evidence)["net_loss"]) == _net_loss(ex, order)
+
+
+def test_a_manual_close_with_a_big_loss_is_not_a_stop_gap_event(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    close = ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    assert all(o.status.value == "CANCELED" for o in ex.orders.values() if o.parent_id == order.order_id)
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))  # the stop level was crossed, but the stop is gone
+    assert [ex.orders[f.order_id].kind for f in ex.fills if f.side is Side.SELL] == [OrderType.MARKET]
+    assert ex.fills[-1].order_id == close.order_id and ex.risk_events == [] and ex.positions["BTCUSDT"].qty == 0
+
+
+def test_successive_lifecycles_on_one_symbol_report_separately(cfg):
+    ex, a = _gap(cfg, "90000")
+    _, b = ex.submit_entry(TradeProposal(**proposal_dict(trade_id="t-00000002")), _market("0.001", "0.1"),
+                           kind=OrderType.LIMIT, now=NOW, marks={})
+    ex.on_bar(_bar(2, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(3, "90000", "90500", "88000", "89000"))
+    first, second = ex.risk_events
+    assert (first.trade_id, second.trade_id) == (a.order_id, b.order_id) and first.event_id != second.event_id
+    e1, e2 = dict(first.evidence), dict(second.evidence)
+    assert e1["final_stop_fill"] != e2["final_stop_fill"] and e1["submission_budget"] != e2["submission_budget"]
+    assert ex.reconcile() == []
+
+
+def test_replaying_the_bar_adds_no_event_and_a_conflicting_event_is_a_reporting_failure_only(cfg):
+    from tradeplat.paper.events import RiskEvent
+    from tradeplat.paper.events import record as record_event
+
+    ex, order = _gap(cfg, "90000")
+    n = len(ex.risk_events)
+    ex.on_bar(_bar(1, "90000", "90500", "89500", "90000"))  # same bar key: a no-op
+    assert len(ex.risk_events) == n
+    # a different event already holds this lifecycle's id: reporting must not reverse the stop that follows
+    ex2, order2 = _setup(cfg)
+    ex2.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    record_event(ex2.risk_events, ex2._event_ids, RiskEvent(order2.order_id, NOW, ("other",), "execution", "k",
+                                                            EventType.STOP_GAP_LOSS))
+    ex2.on_bar(_bar(1, "90000", "90500", "88000", "89000"))
+    assert ex2.positions["BTCUSDT"].qty == 0 and ex2.fills[-1].side is Side.SELL  # the exit stands
+    [failure] = ex2.reporting_failures
+    assert failure.kind == "diagnostic" and "ContractError" in failure.message and len(ex2.risk_events) == 1
+    assert any("report failed" in p for p in ex2.reconcile())  # never silent
+
+
+def test_an_accounting_mismatch_is_not_hidden_and_blocks_new_entries_but_the_exit_stands(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    del ex.ledger._by_id[ex.fills[0].fill_id]  # the entry fill loses its ledger entry
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.fills[-1].side is Side.SELL  # protective exit stands
+    [failure] = ex.reporting_failures
+    assert failure.kind == "accounting_integrity" and failure.message == "no_ledger_entry"  # a fixed code only
+    assert ex.integrity_blocked and ex.entries_blocked and ex.risk_events == []  # no loss figure claimed
+    assert any("report failed" in p for p in ex.reconcile())
+
+
+def test_exits_that_cannot_be_tied_to_the_entry_make_no_claim(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "103500", "104000", "103200", "103800", v="0.03"))  # take-profit sells part
+    tp = next(o for o in ex.orders.values() if o.kind is OrderType.TAKE_PROFIT)
+    tp.parent_id = None  # that exit can no longer be tied to its entry
+    ex.on_bar(_bar(2, "80000", "80500", "79000", "79500"))  # the stop flattens the rest
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.risk_events == []  # no figure claimed from a partial picture
+    assert [f.kind for f in ex.reporting_failures] == ["accounting_integrity"]
+    assert ex.reporting_failures[0].message == "exit_quantity_mismatch"
+
+
+def test_a_reporting_failure_is_rolled_back_with_its_bar(cfg, monkeypatch):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    del ex.ledger._by_id[ex.fills[0].fill_id]
+    real = ex._record_stop_gap_loss
+
+    def record_then_fail(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(ex, "_record_stop_gap_loss", record_then_fail)
+    with pytest.raises(RuntimeError):
+        ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))
+    assert ex.reporting_failures == [] and ex.positions["BTCUSDT"].qty > 0  # bar undone, so is its report
+    assert not ex.integrity_blocked and not ex.halted  # and no block is left behind without its reason
+    ex.resume()  # nothing to refuse
+
+
+def test_a_failure_after_the_event_was_recorded_rolls_the_whole_bar_back_and_the_retry_records_once(cfg, monkeypatch):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    real = ex._record_stop_gap_loss
+
+    def record_then_fail(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(ex, "_record_stop_gap_loss", record_then_fail)
+    bar = _bar(1, "90000", "90500", "88000", "89000")
+    with pytest.raises(RuntimeError):
+        ex.on_bar(bar)
+    assert ex.risk_events == [] and ex._event_ids == {} and ex.positions["BTCUSDT"].qty > 0
+    monkeypatch.setattr(ex, "_record_stop_gap_loss", real)
+    ex.on_bar(bar)
+    assert len(ex.risk_events) == 1 and ex.positions["BTCUSDT"].qty == 0 and ex.reconcile() == []
+
+
+def test_the_evidence_is_the_same_under_another_decimal_context(cfg):
+    from decimal import ROUND_DOWN, localcontext
+
+    ex, order = _gap(cfg, "90000")
+    bar = _bar(1, "90000", "90500", "89500", "90000")
+    with localcontext() as c:  # the loss sums use exact fractions, so a coarse ambient context cannot change them
+        c.prec, c.rounding = 3, ROUND_DOWN
+        again = ex._stop_gap_event(order.order_id, bar, ex.fills[-1])
+    assert again is not None and again.evidence == ex.risk_events[0].evidence
+
+
+def _blocked(cfg):
+    """An exchange whose stop bar produced an accounting-integrity failure (an entry fill lost its ledger entry)."""
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    del ex.ledger._by_id[ex.fills[0].fill_id]
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))
+    assert ex.integrity_blocked
+    return ex, order
+
+
+def test_resume_cannot_clear_an_integrity_block_but_an_ordinary_halt_resumes(cfg):
+    from tradeplat.paper.exchange import AccountingIntegrityError
+
+    ex, _ = _setup(cfg)
+    ex.halt()
+    ex.resume()
+    assert not ex.halted  # an ordinary halt resumes as before
+    blocked, _ = _blocked(cfg)
+    blocked.halt()
+    with pytest.raises(AccountingIntegrityError):
+        blocked.resume()
+    assert blocked.halted and blocked.integrity_blocked
+    for i in range(2, 6):  # nothing clears it by itself
+        blocked.on_bar(_bar(i, "100000", "100500", "99500", "100000"))
+    assert blocked.integrity_blocked and any("report failed" in p for p in blocked.reconcile())
+
+
+def test_an_integrity_block_refuses_new_entries_but_not_protective_exits(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    from tradeplat.paper.exchange import ReportingFailure
+
+    ex.reporting_failures.append(ReportingFailure("accounting_integrity", order.order_id, "k", "ledger_cash_mismatch"))
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))  # the stop still fills while blocked
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.fills[-1].side is Side.SELL
+    decision, new = ex.submit_entry(TradeProposal(**proposal_dict(trade_id="t-00000002")), _market("0.001", "0.1"),
+                                    kind=OrderType.LIMIT, now=NOW, marks={})
+    assert new is None and "kill_switch_engaged" in decision.violations  # no new exposure
+
+
+def test_a_block_with_a_pending_entry_cancels_it(cfg):
+    ex, order = _setup(cfg)
+    from tradeplat.paper.exchange import ReportingFailure
+
+    ex.reporting_failures.append(ReportingFailure("accounting_integrity", order.order_id, "k", "no_ledger_entry"))
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))  # the entry would have filled
+    assert not ex.fills and order.status.value == "CANCELED"
+
+
+def test_an_integrity_failure_cancels_pending_entries_of_other_symbols_at_once(cfg):
+    ex, _ = _setup(cfg)
+    eth = MarketSnapshot(symbol="ETHUSDT", bid=D("2999.9"), ask=D("3000.0"), quote_volume_24h=D("1e10"),
+                         rules=SymbolRules(tick_size=D("0.1"), step_size=D("0.001"), min_qty=D("0.001"),
+                                           max_qty=D(1000), min_notional=D(10)))
+    _, pending = ex.submit_entry(
+        TradeProposal(**proposal_dict(trade_id="t-00000002", symbol="ETHUSDT", proposed_entry="3000",
+                                      proposed_stop_loss="2970", proposed_take_profit="3090",
+                                      proposed_position_size="0.3")),
+        eth, kind=OrderType.LIMIT, now=NOW, marks={})
+    assert pending is not None and pending.status.value == "OPEN"
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    del ex.ledger._by_id[ex.fills[0].fill_id]
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))  # integrity failure on the BTC stop
+    assert ex.integrity_blocked and pending.status.value == "CANCELED"  # no waiting for ETH's next bar
+
+
+def test_a_numeric_failure_after_an_integrity_report_keeps_only_the_ordinary_halt(cfg, monkeypatch):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    del ex.ledger._by_id[ex.fills[0].fill_id]
+    real = ex._record_stop_gap_loss
+
+    def report_then_numeric_failure(*a, **k):
+        real(*a, **k)
+        raise NumericError("injected")
+
+    monkeypatch.setattr(ex, "_record_stop_gap_loss", report_then_numeric_failure)
+    with pytest.raises(NumericError):
+        ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))
+    assert ex.reporting_failures == [] and not ex.integrity_blocked  # the report went with its bar
+    assert ex.halted and ex.positions["BTCUSDT"].qty > 0  # the numeric halt stays, the exit was undone
+    ex.resume()  # an ordinary halt with a known reason, resumable
+
+
+def test_a_repeated_bar_adds_no_second_failure(cfg):
+    ex, _ = _blocked(cfg)
+    n = len(ex.reporting_failures)
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))  # the committed bar again
+    assert len(ex.reporting_failures) == n == 1
+
+
+def test_a_failure_message_is_a_code_or_a_class_name_never_raw_text(cfg, monkeypatch):
+    import tradeplat.paper.exchange as mod
+
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    monkeypatch.setattr(mod, "record", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("secret-token /home/x")))
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))
+    [failure] = ex.reporting_failures
+    assert failure.kind == "diagnostic" and failure.message == "RuntimeError"
+    assert ex.positions["BTCUSDT"].qty == 0  # and the exit stands
+    assert not ex.integrity_blocked and not ex.entries_blocked  # a failed report alone blocks nothing
+
+
+def test_process_control_exceptions_are_not_turned_into_reports(cfg, monkeypatch):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    monkeypatch.setattr(ex, "_stop_gap_event", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))
+    assert ex.reporting_failures == [] and ex.positions["BTCUSDT"].qty > 0  # the whole bar was undone
 
 
 def _partial_then_gap(cfg, size, open1, vol0="0.1"):

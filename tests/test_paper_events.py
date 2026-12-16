@@ -116,3 +116,20 @@ def test_proposal_fingerprint_same_instant_in_another_offset_is_the_same():
     stamps = d["data_timestamps"]
     local = {k: v.astimezone(timezone(timedelta(hours=7))) for k, v in stamps.items()}
     assert proposal_fingerprint(TradeProposal(**{**d, "data_timestamps": local})) == _fp()
+
+
+def test_evidence_changes_the_fingerprint_but_never_the_id_and_is_validated():
+    plain = _ev(EventType.STOP_GAP_LOSS, "p", bar="B1")
+    with_ev = RiskEvent("p", T, ("a", "b"), "execution", "B1", EventType.STOP_GAP_LOSS, (("loss", "10"), ("z", "1")))
+    assert plain.event_id == with_ev.event_id and plain.fingerprint != with_ev.fingerprint
+    assert with_ev.fingerprint == RiskEvent("p", T, ("b", "a"), "execution", "B1", EventType.STOP_GAP_LOSS,
+                                            (("loss", "10"), ("z", "1"))).fingerprint
+    assert with_ev.fingerprint != RiskEvent("p", T, ("a", "b"), "execution", "B1", EventType.STOP_GAP_LOSS,
+                                            (("loss", "11"), ("z", "1"))).fingerprint
+    for bad in ((("z", "1"), ("a", "2")), (("a", "1"), ("a", "2"))):  # unsorted, duplicate name
+        with pytest.raises(ContractError):
+            RiskEvent("p", T, (), "execution", "B1", EventType.STOP_GAP_LOSS, bad)
+    log, idx = [], {}
+    record(log, idx, with_ev)
+    with pytest.raises(ContractError):  # same occurrence, different evidence = conflict
+        record(log, idx, RiskEvent("p", T, ("a", "b"), "execution", "B1", EventType.STOP_GAP_LOSS, (("loss", "99"),)))
