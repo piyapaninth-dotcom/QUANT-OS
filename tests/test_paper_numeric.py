@@ -9,6 +9,7 @@ import pytest
 from tests.conftest import NOW, proposal_dict
 from tradeplat.core.decimals import fits_exact_decimal
 from tradeplat.core.schemas import MarketSnapshot, SymbolRules, TradeProposal
+from tradeplat.paper.events import ContractError
 from tradeplat.paper.exchange import PaperExchange
 from tradeplat.paper.fills import Bar, OrderType, Side
 from tradeplat.paper.numeric import NumericError, NumericPolicy, require_multiple, to_decimal
@@ -328,15 +329,168 @@ def test_failure_after_a_refusal_rolls_the_risk_event_back_too(cfg, monkeypatch)
     assert ex._event_ids == {ex.risk_events[0].event_id: ex.risk_events[0].fingerprint}
 
 
-def test_submission_rejection_is_still_outside_the_registry_until_g1_b_c(cfg):
+def _submit(ex, size="0.010", mkt=None, now=NOW, **kw):
+    return ex.submit_entry(TradeProposal(**proposal_dict(proposed_position_size=size, **kw)),
+                           mkt or _market("0.001", "0.1"), kind=OrderType.LIMIT, now=now, marks={})
+
+
+def _spy_evaluate(monkeypatch):
+    import tradeplat.paper.exchange as mod
+
+    calls, real = [], mod.evaluate
+    monkeypatch.setattr(mod, "evaluate", lambda *a, **k: calls.append(1) or real(*a, **k))
+    return calls
+
+
+def test_accepted_retry_returns_the_original_without_deciding_again(cfg, monkeypatch):
     ex = PaperExchange(cfg, D(10_000), NOW, POL)
-    bad = TradeProposal(**proposal_dict(proposed_position_size="5"))
-    decision, order = ex.submit_entry(bad, _market("0.001", "0.1"), kind=OrderType.LIMIT, now=NOW, marks={})
-    assert order is None and not decision.approved
-    assert len(ex.risk_events) == 1 and ex._event_ids == {}  # transitional: direct append, no identity yet
-    from tradeplat.paper.events import RiskEvent as moved
-    from tradeplat.paper.exchange import RiskEvent as old_path
-    assert old_path is moved  # the old import path still works
+    d1, o1 = _submit(ex)
+    calls = _spy_evaluate(monkeypatch)
+    later = NOW + timedelta(hours=5)
+    d2, o2 = _submit(ex, now=later, mkt=_market("0.001", "0.1"))  # new clock: the original still answers
+    assert o2 is o1 and d2 == d1 and d2.evaluated_at == d1.evaluated_at and not calls
+    assert len(ex.orders) == 3 and ex.risk_events == []
+    ex.cancel(o1.order_id)  # the order moves on; the decision stays historical
+    d3, o3 = _submit(ex)
+    assert o3 is o1 and o3.status.value == "CANCELED" and d3.approved and len(ex.orders) == 3
+
+
+def test_rejected_retry_stays_rejected_with_one_event_even_if_the_market_improves(cfg, monkeypatch):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    d1, o1 = _submit(ex, size="5")
+    assert o1 is None and not d1.approved and len(ex.risk_events) == 1
+    assert set(ex._event_ids) == {ex.risk_events[0].event_id}
+    calls = _spy_evaluate(monkeypatch)
+    d2, o2 = _submit(ex, size="5", now=NOW + timedelta(hours=1))
+    assert o2 is None and d2 == d1 and not calls and len(ex.risk_events) == 1 and not ex.orders
+
+
+def test_same_trade_id_with_different_content_is_refused_and_changes_nothing(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    _submit(ex)
+    before = (list(ex.orders), list(ex.risk_events), dict(ex._event_ids), set(ex._seen_trades))
+    for change in ({"size": "0.011"}, {"approval_status": "APPROVED"}, {"risk_validation_status": "APPROVED"},
+                   {"news_context": "other"}):
+        with pytest.raises(ContractError):
+            _submit(ex, **change)
+    assert (list(ex.orders), list(ex.risk_events), dict(ex._event_ids), set(ex._seen_trades)) == before
+
+
+def test_a_failed_evaluation_does_not_reserve_the_trade_id(cfg, monkeypatch):
+    import tradeplat.paper.exchange as mod
+
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    real = mod.evaluate
+    monkeypatch.setattr(mod, "evaluate", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
+    with pytest.raises(RuntimeError):
+        _submit(ex)
+    assert not ex._submissions and not ex.orders
+    monkeypatch.setattr(mod, "evaluate", real)
+    assert _submit(ex)[1] is not None
+
+
+class _FailingSubmissions(dict):
+    def __setitem__(self, key, value):
+        raise RuntimeError("injected at the last write")
+
+
+@pytest.mark.parametrize("size", ["0.010", "5"])  # an accepted and a rejected submission
+def test_commit_failure_leaves_no_trace_and_a_retry_succeeds(cfg, size):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    ex._submissions = _FailingSubmissions()
+    with pytest.raises(RuntimeError):
+        _submit(ex, size=size)  # fails AFTER the event, orders, seen-trade set and rules were written
+    assert not ex.orders and not ex.risk_events and not ex._event_ids and not ex._seen_trades and not ex._rules
+    ex._submissions = {}
+    d, o = _submit(ex, size=size)
+    assert (o is not None) == d.approved and len(ex.risk_events) == (0 if d.approved else 1)
+
+
+class _FailOn(dict):
+    """A dict that fails on its nth write, so each write boundary of a submission can be hit one at a time."""
+
+    def __init__(self, data, nth):
+        super().__init__(data)
+        self.nth, self.writes = nth, 0
+
+    def __setitem__(self, key, value):
+        self.writes += 1
+        if self.writes == self.nth:
+            raise RuntimeError("injected")
+        super().__setitem__(key, value)
+
+
+class _FailSet(set):
+    def add(self, item):
+        raise RuntimeError("injected")
+
+
+def _everything(ex):
+    return (list(ex.orders), [dict(vars(o)) for o in ex.orders.values()], list(ex.risk_events), dict(ex._event_ids),
+            set(ex._seen_trades), dict(ex._rules), dict(ex._submissions), ex._reserved())
+
+
+@pytest.mark.parametrize(("size", "target", "nth"), [
+    ("0.010", "orders", 1), ("0.010", "orders", 2), ("0.010", "orders", 3),  # entry, stop, take-profit writes
+    ("0.010", "seen", 0), ("0.010", "rules", 1), ("0.010", "submissions", 1),
+    ("5", "event", 0), ("5", "submissions", 1)])
+def test_a_failure_at_any_write_boundary_restores_everything(cfg, monkeypatch, size, target, nth):
+    import tradeplat.paper.exchange as mod
+
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    before = _everything(ex)
+    if target == "event":
+        monkeypatch.setattr(mod, "record", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
+    elif target == "seen":
+        ex._seen_trades = _FailSet()
+    else:
+        attr = "orders" if target == "orders" else "_" + target
+        setattr(ex, attr, _FailOn(getattr(ex, attr), nth))
+    with pytest.raises(RuntimeError):
+        _submit(ex, size=size)
+    ex.orders, ex._rules, ex._submissions = dict(ex.orders), dict(ex._rules), dict(ex._submissions)
+    ex._seen_trades = set(ex._seen_trades)
+    assert _everything(ex) == before
+    monkeypatch.undo()
+    assert _submit(ex, size=size)  # and the same trade id can be submitted again
+
+
+def test_a_failed_submission_restores_an_existing_symbol_rule(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    _, first = _submit(ex)  # rules for BTCUSDT: tick 0.1, step 0.001
+    ex.cancel(first.order_id)
+    old = dict(ex._rules)
+    ex._submissions = _FailOn(ex._submissions, 1)
+    with pytest.raises(RuntimeError):
+        _submit(ex, mkt=_market("0.01", "1"), trade_id="t-00000002")  # would overwrite the rule: step 0.01, tick 1
+    assert ex._rules == old and "t-00000002:entry" not in ex.orders and "t-00000002" not in ex._seen_trades
+
+
+def test_the_decision_in_the_registry_cannot_be_changed_through_returned_objects(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    for size in ("5", "0.010"):
+        trade = {"trade_id": "t-00000009" if size == "5" else "t-00000001"}
+        d1, _ = _submit(ex, size=size, **trade)
+        original = d1.model_copy(deep=True)
+        d1.violations.append("tampered")
+        d1.approved = not d1.approved  # the first caller scribbles on what it was given
+        d2, _ = _submit(ex, size=size, **trade)
+        assert d2 == original and "tampered" not in d2.violations
+        d2.violations.append("tampered again")
+        assert _submit(ex, size=size, **trade)[0] == original
+        assert d2.evaluated_at == original.evaluated_at
+        assert d2.violations[:len(original.violations)] == original.violations
+
+
+def test_proposal_identity_edges(cfg):
+    from tradeplat.paper.events import proposal_fingerprint
+
+    base = proposal_dict()
+    shifted = {k: v + timedelta(seconds=1) for k, v in base["data_timestamps"].items()}
+    assert proposal_fingerprint(TradeProposal(**{**base, "data_timestamps": shifted})) != proposal_fingerprint(
+        TradeProposal(**base))  # a genuinely different instant is a different proposal
+    with pytest.raises(ValueError):
+        TradeProposal(**{**base, "confidence_score": float("nan")})  # refused before it can be hashed
 
 
 def _partial_then_gap(cfg, size, open1, vol0="0.1"):

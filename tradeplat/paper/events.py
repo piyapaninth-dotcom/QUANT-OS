@@ -10,7 +10,9 @@ cannot change a result.
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 
+from tradeplat.core.schemas import TradeProposal
 from tradeplat.strategies.canonical import sha256_hex  # pure helper; extract to core if more modules need it
 
 EVENT_VERSION = 1
@@ -82,3 +84,22 @@ def forget_after(events: list[RiskEvent], index: dict[str, str], keep: int) -> N
     for e in events[keep:]:
         index.pop(e.event_id, None)
     del events[keep:]
+
+
+def _utc_text(value: Any) -> Any:
+    """Datetimes become UTC ISO text (same instant, same text in any offset); containers are walked."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ContractError("a proposal time must carry a timezone")
+        return value.astimezone(UTC).isoformat()
+    if isinstance(value, dict):
+        return {k: _utc_text(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_utc_text(v) for v in value]
+    return value
+
+
+def proposal_fingerprint(p: TradeProposal) -> str:
+    """Identity of exactly what the caller submitted: every field, nothing observed at submission time (no clock,
+    market, portfolio or decision). Unsupported or non-finite values are refused by the shared encoder."""
+    return sha256_hex({"v": EVENT_VERSION, "proposal": _utc_text(p.model_dump())})

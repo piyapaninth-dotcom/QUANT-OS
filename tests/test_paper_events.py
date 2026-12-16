@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta, timezone
@@ -5,7 +6,9 @@ from decimal import ROUND_DOWN, localcontext
 
 import pytest
 
-from tradeplat.paper.events import ContractError, EventType, RiskEvent, forget_after, record
+from tests.conftest import proposal_dict
+from tradeplat.core.schemas import TradeProposal
+from tradeplat.paper.events import ContractError, EventType, RiskEvent, forget_after, proposal_fingerprint, record
 
 T = datetime(2026, 1, 1, 12, tzinfo=UTC)
 
@@ -71,7 +74,7 @@ def test_hashes_do_not_depend_on_the_decimal_context_or_process():
     code = ("from tests.test_paper_events import _ev;e=_ev();print(e.event_id, e.fingerprint)")
     argv = [sys.executable, "-c", code]
     out = subprocess.run(argv, capture_output=True, text=True, check=True,  # noqa: S603 - fixed argv
-                         env={"PYTHONHASHSEED": "123", "PATH": ""}).stdout.split()
+                         env={**os.environ, "PYTHONHASHSEED": "123"}).stdout.split()
     assert tuple(out) == base
 
 
@@ -86,3 +89,30 @@ def test_conflict_changes_neither_list_nor_index_and_rollback_keeps_earlier_even
     forget_after(log, idx, 2)
     assert [e.bar_key for e in log] == ["B1", "B2"]
     assert set(idx) == {e.event_id for e in log}  # B3's id gone, B1 and B2 kept
+
+
+def _fp(**kw):
+    return proposal_fingerprint(TradeProposal(**proposal_dict(**kw)))
+
+
+def test_proposal_fingerprint_fixed_vector_and_equivalences():
+    assert _fp() == "b0b18cac41b45bf4c965a3d4364042920c27fad2508abeab18b409c8b91f4830"
+    assert _fp(proposed_position_size="0.010") == _fp(proposed_position_size="0.01")  # same number, same identity
+    with localcontext() as c:
+        c.prec, c.rounding = 3, ROUND_DOWN
+        assert _fp() == "b0b18cac41b45bf4c965a3d4364042920c27fad2508abeab18b409c8b91f4830"
+
+
+def test_proposal_fingerprint_sees_every_kind_of_change():
+    base = _fp()
+    for change in ({"proposed_position_size": "0.011"}, {"approval_status": "APPROVED"},
+                   {"risk_validation_status": "APPROVED"}, {"news_context": "x"}, {"confidence_score": 0.5},
+                   {"invalidation_conditions": ["z"]}):
+        assert _fp(**change) != base, change
+
+
+def test_proposal_fingerprint_same_instant_in_another_offset_is_the_same():
+    d = proposal_dict()
+    stamps = d["data_timestamps"]
+    local = {k: v.astimezone(timezone(timedelta(hours=7))) for k, v in stamps.items()}
+    assert proposal_fingerprint(TradeProposal(**{**d, "data_timestamps": local})) == _fp()

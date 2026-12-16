@@ -13,7 +13,14 @@ from enum import StrEnum
 
 from tradeplat.core.config import RiskConfig, TradingMode
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, Position, RiskDecision, TradeProposal
-from tradeplat.paper.events import EventType, RiskEvent, forget_after, record
+from tradeplat.paper.events import (
+    ContractError,
+    EventType,
+    RiskEvent,
+    forget_after,
+    proposal_fingerprint,
+    record,
+)
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
 from tradeplat.paper.numeric import NumericError, NumericPolicy
@@ -76,6 +83,16 @@ class Fill:
     at: datetime
 
 
+@dataclass(frozen=True)
+class Submission:
+    """The first and only outcome of a trade id; a retry returns it instead of deciding again."""
+    fingerprint: str
+    decision: RiskDecision
+    order_id: str | None  # the entry order, or None when it was rejected
+    event_id: str | None  # the rejection event, or None when it was accepted
+    at: datetime
+
+
 @dataclass
 class Pos:
     qty: Decimal = ZERO
@@ -96,6 +113,7 @@ class PaperExchange:
     positions: dict[str, Pos] = field(default_factory=dict)
     risk_events: list[RiskEvent] = field(default_factory=list)
     _event_ids: dict[str, str] = field(default_factory=dict)  # event_id -> content fingerprint
+    _submissions: dict[str, Submission] = field(default_factory=dict)  # trade_id -> its one outcome
     halted: bool = False
     _seen_trades: set[str] = field(default_factory=set)
     _bars: set[str] = field(default_factory=set)
@@ -158,27 +176,62 @@ class PaperExchange:
         """Risk-check a long entry; if approved, create the entry order plus its stop-loss/take-profit orders."""
         if kind not in (OrderType.MARKET, OrderType.LIMIT):
             raise ValueError("an entry is a MARKET or LIMIT order")
+        fp = proposal_fingerprint(p)
+        if (prior := self._submissions.get(p.trade_id)) is not None:  # one trade id = one submission, ever
+            if prior.fingerprint != fp:
+                raise ContractError(f"trade id {p.trade_id} was already submitted with different content")
+            return prior.decision.model_copy(deep=True), self.orders[prior.order_id] if prior.order_id else None
         decision = evaluate(p, self.portfolio_snapshot(marks, now), mkt, self.cfg,
                             mode=self.mode, kill_switch=self.halted, now=now)
         violations = list(decision.violations)
         if any(o.symbol == p.symbol and o.side is Side.BUY and o.status in LIVE for o in self.orders.values()):
             violations.append("entry_order_already_pending")
+        # Prepare everything first; only then write (and undo the lot if any write fails).
+        orders: list[Order] = []
+        event = None
         if violations:
-            self.risk_events.append(RiskEvent(p.trade_id, now, tuple(violations)))
-            return decision.model_copy(update={"approved": False, "violations": violations}), None
-        self._seen_trades.add(p.trade_id)
-        step, tick = mkt.rules.step_size, mkt.rules.tick_size
-        self._rules[p.symbol] = (tick, step)
-        entry = Order(f"{p.trade_id}:entry", p.symbol, Side.BUY, kind, p.proposed_position_size,
-                      p.proposed_entry if kind is OrderType.LIMIT else None, step, tick, now, now, expires_at,
-                      reserved_cash=decision.cash_required)
-        self.orders[entry.order_id] = entry
-        for suffix, k, level in (("sl", OrderType.STOP_LOSS, p.proposed_stop_loss),
-                                 ("tp", OrderType.TAKE_PROFIT, p.proposed_take_profit)):
-            self.orders[f"{p.trade_id}:{suffix}"] = Order(
-                f"{p.trade_id}:{suffix}", p.symbol, Side.SELL, k, p.proposed_position_size, level, step, tick, now,
-                None, parent_id=entry.order_id)
-        return decision, entry
+            decision = decision.model_copy(update={"approved": False, "violations": violations})
+            event = RiskEvent(p.trade_id, now, tuple(violations))
+        else:
+            step, tick = mkt.rules.step_size, mkt.rules.tick_size
+            entry = Order(f"{p.trade_id}:entry", p.symbol, Side.BUY, kind, p.proposed_position_size,
+                          p.proposed_entry if kind is OrderType.LIMIT else None, step, tick, now, now, expires_at,
+                          reserved_cash=decision.cash_required)
+            orders = [entry] + [Order(f"{p.trade_id}:{suffix}", p.symbol, Side.SELL, k, p.proposed_position_size,
+                                      level, step, tick, now, None, parent_id=entry.order_id)
+                                for suffix, k, level in (("sl", OrderType.STOP_LOSS, p.proposed_stop_loss),
+                                                         ("tp", OrderType.TAKE_PROFIT, p.proposed_take_profit))]
+        sub = Submission(fp, decision.model_copy(deep=True), orders[0].order_id if orders else None,
+                         event.event_id if event else None, now)
+        self._commit_submission(p, sub, orders, event, (mkt.rules.tick_size, mkt.rules.step_size))
+        return decision, orders[0] if orders else None
+
+    def _commit_submission(self, p: TradeProposal, sub: Submission, orders: list[Order], event: RiskEvent | None,
+                           rules: tuple[Decimal, Decimal]) -> None:
+        """Write a prepared submission all-or-nothing: registry, event, orders, seen-trade set and symbol rules."""
+        n_events, old_rules = len(self.risk_events), self._rules.get(p.symbol)
+        was_seen = p.trade_id in self._seen_trades
+        try:
+            if event is not None:
+                record(self.risk_events, self._event_ids, event)
+            for o in orders:
+                self.orders[o.order_id] = o
+            if orders:
+                self._seen_trades.add(p.trade_id)
+                self._rules[p.symbol] = rules
+            self._submissions[p.trade_id] = sub
+        except BaseException:
+            forget_after(self.risk_events, self._event_ids, n_events)
+            for o in orders:
+                self.orders.pop(o.order_id, None)
+            if not was_seen:
+                self._seen_trades.discard(p.trade_id)
+            if old_rules is None:
+                self._rules.pop(p.symbol, None)
+            else:
+                self._rules[p.symbol] = old_rules
+            self._submissions.pop(p.trade_id, None)
+            raise
 
     def cancel(self, order_id: str) -> None:
         o = self.orders[order_id]

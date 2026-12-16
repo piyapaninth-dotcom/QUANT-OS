@@ -124,10 +124,10 @@ def test_second_entry_while_one_is_pending_is_rejected(ex, market):
     assert o is None and "entry_order_already_pending" in d.violations
 
 
-def test_same_proposal_twice_is_a_duplicate(ex, market):
-    enter(ex, market)
-    d, o = enter(ex, market)
-    assert o is None and "duplicate_trade_id" in d.violations
+def test_same_proposal_twice_returns_the_original_submission(ex, market):
+    d1, o1 = enter(ex, market)
+    d2, o2 = enter(ex, market)
+    assert o2 is o1 and d2 == d1 and d2.approved and len(ex.orders) == 3
 
 
 def test_expired_entry_cancels_its_protective_orders(ex, market):
