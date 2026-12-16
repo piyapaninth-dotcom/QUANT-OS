@@ -6,7 +6,7 @@ unbounded exact integers; the caller decides which economic bound applies to a r
 from collections.abc import Iterable
 from decimal import Decimal
 
-from tradeplat.core.decimals import fits_exact_decimal
+from tradeplat.core.decimals import ensure_expandable, fits_exact_decimal
 
 SCALE = 18  # fractional digits of NUMERIC(38,18)
 
@@ -17,7 +17,15 @@ class ExactArithmeticError(ValueError):
 
 def to_units(x: object) -> int:
     """A posted amount as an exact integer count of 10^-18."""
-    if type(x) is not Decimal or not x.is_finite() or not fits_exact_decimal(x):
+    if type(x) is not Decimal or not x.is_finite():
+        raise ExactArithmeticError("invalid amount")
+    try:
+        ensure_expandable(x)  # before any power of ten: fits_exact_decimal accepts a zero of ANY exponent
+    except ValueError:
+        raise ExactArithmeticError("invalid amount") from None
+    if not x:
+        return 0  # zero, however written: no power of ten is needed
+    if not fits_exact_decimal(x):
         raise ExactArithmeticError("invalid amount")
     sign, digits, exponent = x.as_tuple()
     n: int = int("".join(map(str, digits)))  # an integer: exact, no context
