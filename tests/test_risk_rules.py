@@ -89,3 +89,12 @@ def test_rules_agree_with_the_old_code_exactly_at_every_limit(cfg):
     assert "max_drawdown_reached" not in loss_limit_violations(at.model_copy(update={"peak_equity": H * 1000 - 1}), cfg)
     assert exposure_violations(sym, cfg.max_total_exposure_pct * eq / H, at, cfg).count("total_exposure_too_large") == 0
     assert "total_exposure_too_large" in exposure_violations(sym, cfg.max_total_exposure_pct * eq / H + 1, at, cfg)
+
+
+def test_stop_risk_rule_is_exact_at_the_budget():
+    from tradeplat.trading.rules import stop_risk_violations
+
+    # bought 1 for 100 + 1 fee, stop 90, fee 0.1%: loss = 101 - 90*0.999 = 11.09
+    args = (D(100), D(1), D(1), D(90), D("0.001"))
+    assert stop_risk_violations(*args, D("11.09")) == []
+    assert stop_risk_violations(*args, D("11.08")) == ["stop_risk_exceeds_budget"]

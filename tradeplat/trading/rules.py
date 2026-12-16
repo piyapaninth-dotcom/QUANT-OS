@@ -50,3 +50,10 @@ def loss_limit_violations(pf: PortfolioSnapshot, cfg: RiskConfig) -> list[str]:
     if (pf.peak_equity - eq) / pf.peak_equity * HUNDRED >= cfg.max_drawdown_pct:
         v.append("max_drawdown_reached")
     return v
+
+
+def stop_risk_violations(cost: Decimal, buy_fees: Decimal, qty: Decimal, stop: Decimal, fee_rate: Decimal,
+                         budget: Decimal) -> list[str]:
+    """Loss if the whole position (`qty`, cost plus `buy_fees`) were sold at `stop` paying the taker fee."""
+    loss = cost + buy_fees - qty * stop * (1 - fee_rate)
+    return ["stop_risk_exceeds_budget"] if loss > budget else []

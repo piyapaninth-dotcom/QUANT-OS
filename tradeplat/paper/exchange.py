@@ -17,6 +17,12 @@ from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
 from tradeplat.paper.numeric import NumericError, NumericPolicy
 from tradeplat.trading.risk import evaluate
+from tradeplat.trading.rules import (
+    cash_violations,
+    exposure_violations,
+    loss_limit_violations,
+    stop_risk_violations,
+)
 
 ZERO = Decimal(0)
 
@@ -74,6 +80,8 @@ class RiskEvent:
     trade_id: str
     at: datetime
     violations: tuple[str, ...]
+    stage: str = "submission"  # "execution" = an entry fill refused at fill time
+    bar_key: str | None = None
 
 
 @dataclass
@@ -99,6 +107,7 @@ class PaperExchange:
     _seen_trades: set[str] = field(default_factory=set)
     _bars: set[str] = field(default_factory=set)
     _peak: Decimal = ZERO
+    _marks: dict[str, Decimal] = field(default_factory=dict)  # last closed-bar price per symbol
     _policy_fp: str = ""  # policy identity at creation; reconcile refuses a different one
     _rules: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)  # symbol -> (tick, step)
 
@@ -218,7 +227,9 @@ class PaperExchange:
         restore = self._snapshot()
         self._bars.add(bar.key)
         try:
-            return self._run_bar(bar)
+            fills = self._run_bar(bar)
+            self._marks[bar.symbol] = bar.close
+            return fills
         except BaseException as exc:
             # whole-bar rollback: a failure after fill A and before fill B must not leave A applied
             restore()
@@ -232,7 +243,7 @@ class PaperExchange:
         hold stay the live objects (no swapping for copies). Only on_bar mutates these between snapshot and undo."""
         orders = [(o, dict(vars(o))) for o in self.orders.values()]
         positions = {k: (v, v.qty, v.cost) for k, v in self.positions.items()}
-        n_entries, n_fills = len(self.ledger.entries), len(self.fills)
+        n_entries, n_fills, n_events = len(self.ledger.entries), len(self.fills), len(self.risk_events)
 
         def undo() -> None:
             for o, state in orders:
@@ -243,7 +254,7 @@ class PaperExchange:
                 self.positions[k] = v
             for e in self.ledger.entries[n_entries:]:
                 del self.ledger._by_id[e.entry_id]
-            del self.ledger.entries[n_entries:], self.fills[n_fills:]
+            del self.ledger.entries[n_entries:], self.fills[n_fills:], self.risk_events[n_events:]
         return undo
 
     def _run_bar(self, bar: Bar) -> list[Fill]:
@@ -270,11 +281,52 @@ class PaperExchange:
             qty = floor_qty(min(o.remaining, capacity, pos.qty if o.side is Side.SELL else o.remaining), o.step_size)
             if qty <= 0:
                 continue
+            if o.side is Side.BUY and (refused := self._entry_violations(o, qty, price, bar)):
+                self.risk_events.append(
+                    RiskEvent(o.order_id, bar.close_time, tuple(sorted(refused)), "execution", bar.key))
+                self.cancel(o.order_id)  # the unfilled remainder is dropped for good; a new entry needs a new proposal
+                continue
             f = self._apply(o, qty, price, bar)
             if f is not None:
                 capacity -= qty
                 out.append(f)
         return out
+
+    def _entry_violations(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> list[str]:
+        """Re-run the shared M4 portfolio rules for THIS fill: actual rounded price, the combined resulting position,
+        current cash and marks. Nothing here changes state, so a refusal leaves no trace except the event."""
+        pol, cfg = self.policy, self.cfg
+        pos = self.positions[o.symbol]
+        gross = pol.gross(Side.BUY, qty, price)
+        fee = pol.fee(gross, cfg.taker_fee_rate)
+        everyone, others = [], []
+        for sym, p in self.positions.items():
+            if p.qty > 0:
+                value = p.qty * (price if sym == o.symbol else self._marks.get(sym, p.cost / p.qty))
+                entry = Position(symbol=sym, notional=value, unrealized_pnl=value - p.cost)
+                everyone.append(entry)
+                if sym != o.symbol:
+                    others.append(entry)
+        equity = self.cash + sum((x.notional for x in everyone), ZERO)
+        own_hold = o.reserved_cash * o.remaining / o.qty
+        free = max(self.cash - (self._reserved() - own_hold), ZERO)
+        day = bar.close_time.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        week = day - timedelta(days=day.weekday())
+        common = dict(equity=equity, available_cash=free, peak_equity=max(self._peak, equity),
+                      realized_pnl_today=self.ledger.realized_net_since(day),
+                      realized_pnl_week=self.ledger.realized_net_since(week))
+        pf_all = PortfolioSnapshot(**common, positions=everyone)
+        pf_others = PortfolioSnapshot(**common, positions=others)
+        stop = next((c for c in self.orders.values()
+                     if c.parent_id == o.order_id and c.kind is OrderType.STOP_LOSS), None)
+        v = cash_violations(gross + fee, free)
+        v += exposure_violations(o.symbol, (pos.qty + qty) * price, pf_others, cfg)
+        v += loss_limit_violations(pf_all, cfg)
+        if stop is None or stop.price is None:
+            return v + ["no_stop_loss"]
+        paid = sum((f.fee for f in self.fills if f.order_id == o.order_id), ZERO) + fee
+        return v + stop_risk_violations(pos.cost + gross, paid, pos.qty + qty, stop.price, cfg.taker_fee_rate,
+                                        equity * cfg.max_risk_per_trade_pct / Decimal(100))
 
     def _apply(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> Fill | None:
         """Prepare, validate, then commit. Every number is computed and bounds-checked before any state changes, so a

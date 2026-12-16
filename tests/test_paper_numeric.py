@@ -278,3 +278,72 @@ def test_numeric_halt_cancels_the_pending_entry_on_the_next_bar(cfg):
     assert ex.halted and order.status.value == "OPEN"  # rolled back; cancelled only when the next bar runs
     ex.on_bar(_bar(1, "100500", "101000", "99900", "100800"))
     assert order.status.value == "CANCELED" and not ex.fills
+
+
+def test_gap_open_entry_beyond_stop_risk_is_refused_and_recorded_once(cfg):
+    ex, order = _setup(cfg)
+    ex.orders[order.order_id].kind = OrderType.MARKET  # a market entry fills at the next open, wherever it is
+    ex.orders[order.order_id].price = None
+    bar = _bar(0, "108000", "109000", "107000", "108500")  # approved at 100000, opens 8% higher: stop 99000 is far
+    assert ex.on_bar(bar) == []
+    assert not ex.fills and order.status.value == "CANCELED"
+    assert all(o.status.value == "CANCELED" for o in ex.orders.values())  # nothing was bought: no exits needed
+    [ev] = ex.risk_events[-1:]
+    assert ev.stage == "execution" and ev.bar_key == bar.key and "stop_risk_exceeds_budget" in ev.violations
+    assert list(ev.violations) == sorted(ev.violations)
+    n = len(ex.risk_events)
+    assert ex.on_bar(bar) == [] and len(ex.risk_events) == n  # replay creates no second event
+    assert ex.ledger.is_balanced() and ex.cash == D(10_000) and ex.reconcile() == []
+
+
+def test_approved_entry_at_the_approved_price_is_not_refused(cfg):
+    ex, order = _setup(cfg)
+    assert len(ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))) == 1
+    assert all(e.stage == "submission" for e in ex.risk_events)
+
+
+def test_exits_are_never_risk_refused(cfg):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))  # gaps far through the 99000 stop: loses well over budget
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.fills[-1].side is Side.SELL
+    assert ex.fills[-1].price <= D("90000")  # filled at the gap open, never refused
+
+
+def test_failure_after_a_refusal_rolls_the_risk_event_back_too(cfg, monkeypatch):
+    ex, order = _setup(cfg)
+    order.kind, order.price = OrderType.MARKET, None
+    bar = _bar(0, "108000", "109000", "107000", "108500")
+    real_cancel = ex.cancel
+    monkeypatch.setattr(ex, "cancel", lambda _id: (_ for _ in ()).throw(RuntimeError("injected")))
+    with pytest.raises(RuntimeError):
+        ex.on_bar(bar)
+    assert ex.risk_events == [] and order.status.value == "OPEN"
+    monkeypatch.setattr(ex, "cancel", real_cancel)
+    ex.on_bar(bar)
+    assert len(ex.risk_events) == 1 and order.status.value == "CANCELED"
+
+
+def _partial_then_gap(cfg, size, open1, vol0="0.1"):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    proposal = TradeProposal(**proposal_dict(proposed_position_size=size, proposed_take_profit="130000"))
+    _, order = ex.submit_entry(proposal, _market("0.001", "0.1"),
+                               kind=OrderType.MARKET, now=NOW, marks={})
+    ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v=vol0))  # small volume: a partial fill at 100000
+    held = ex.positions["BTCUSDT"].qty
+    assert 0 < held < order.qty
+    ex.on_bar(_bar(1, open1, str(D(open1) + 500), str(D(open1) - 500), open1, v="100"))
+    return ex, order, held
+
+
+def test_continuation_fill_is_judged_on_the_combined_position_exposure(cfg):
+    ex, order, held = _partial_then_gap(cfg, "0.019", "106000")  # remainder alone is 9.5% of equity, combined 20.1%
+    assert order.status.value == "CANCELED" and ex.positions["BTCUSDT"].qty == held  # earlier fill kept, rest dropped
+    assert "position_notional_too_large" in ex.risk_events[-1].violations
+    assert any(o.kind is OrderType.STOP_LOSS and o.status.value == "OPEN" for o in ex.orders.values())  # protected
+
+
+def test_continuation_fill_is_judged_on_the_combined_stop_risk(cfg):
+    ex, order, held = _partial_then_gap(cfg, "0.010", "108000", "0.05")  # remainder alone loses ~46, under 50
+    assert order.status.value == "CANCELED" and ex.positions["BTCUSDT"].qty == held
+    assert ex.risk_events[-1].violations == ("stop_risk_exceeds_budget",)
