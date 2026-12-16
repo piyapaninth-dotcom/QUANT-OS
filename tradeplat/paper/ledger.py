@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
+from tradeplat.paper.journal_meta import validate_meta
+
 CASH = "CASH"
 CAPITAL = "CAPITAL"
 FEES = "FEES"
@@ -26,6 +28,7 @@ class Entry:
     at: datetime
     memo: str
     lines: tuple[Line, ...]
+    meta: tuple[tuple[str, str], ...] = ()  # structured journal evidence (journal_meta.py); () = legacy entry
 
 
 class LedgerError(ValueError):
@@ -38,7 +41,10 @@ class Ledger:
         self._by_id: dict[str, Entry] = {}
 
     def post(self, e: Entry) -> bool:
-        """Append a balanced entry. Returns False for an exact replay; raises if the id is reused with other content."""
+        """Append a balanced entry. Returns False for an exact replay; raises if the id is reused with other content.
+        Malformed journal evidence is refused first (JournalMetaError), before the id is even looked up."""
+        if e.meta:
+            validate_meta(e.entry_id, e.meta)
         old = self._by_id.get(e.entry_id)
         if old is not None:
             if old != e:
