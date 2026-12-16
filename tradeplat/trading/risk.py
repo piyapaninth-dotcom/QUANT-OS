@@ -4,8 +4,8 @@ from decimal import Decimal
 
 from tradeplat.core.config import SIMULATED_MODES, RiskConfig, TradingMode
 from tradeplat.core.schemas import Direction, MarketSnapshot, MarketType, PortfolioSnapshot, RiskDecision, TradeProposal
-from tradeplat.trading.rules import cash_violations, exposure_violations, loss_limit_violations, risk_budget
-from tradeplat.trading.sizing import BPS, cash_required, loss_per_unit, max_quantity
+from tradeplat.trading.rules import cash_violations, exposure_violations, loss_limit_violations, risk_budget_exact
+from tradeplat.trading.sizing import cash_required, loss_per_unit, max_quantity, on_grid, product, spread_too_wide
 
 HUNDRED = Decimal(100)
 
@@ -47,27 +47,26 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
             v.append(f"future_timestamp:{key}")
 
     # Market quality
-    mid = (mkt.bid + mkt.ask) / 2
     if mkt.ask < mkt.bid:
         v.append("crossed_book")
-    elif (mkt.ask - mkt.bid) / mid * BPS > cfg.max_spread_bps:
+    elif spread_too_wide(mkt.bid, mkt.ask, cfg.max_spread_bps):
         v.append("spread_too_wide")
     if mkt.quote_volume_24h < cfg.min_24h_quote_volume_usdt:
         v.append("insufficient_24h_volume")
 
     # Sizing
     r = mkt.rules
-    budget = risk_budget(eq, cfg)
+    budget = risk_budget_exact(eq, cfg)  # exact: the sizing decision never sees a rounded budget
     max_qty = max_quantity(budget, p.proposed_entry, p.proposed_stop_loss,
                            cfg.taker_fee_rate, cfg.slippage_bps, r.step_size)
     qty = p.proposed_position_size
-    notional = qty * p.proposed_entry
-    loss = qty * loss_per_unit(p.proposed_entry, p.proposed_stop_loss, cfg.taker_fee_rate, cfg.slippage_bps)
+    notional = product(qty, p.proposed_entry)
+    loss = product(qty, loss_per_unit(p.proposed_entry, p.proposed_stop_loss, cfg.taker_fee_rate, cfg.slippage_bps))
     if qty > max_qty:
         v.append(f"size_exceeds_risk_budget:{qty}>{max_qty}")
-    if qty % r.step_size != 0:
+    if not on_grid(qty, r.step_size):
         v.append("quantity_not_multiple_of_step")
-    if p.proposed_entry % r.tick_size or p.proposed_stop_loss % r.tick_size or p.proposed_take_profit % r.tick_size:
+    if not all(on_grid(x, r.tick_size) for x in (p.proposed_entry, p.proposed_stop_loss, p.proposed_take_profit)):
         v.append("price_not_multiple_of_tick")
     if qty < r.min_qty:
         v.append("below_min_qty")
