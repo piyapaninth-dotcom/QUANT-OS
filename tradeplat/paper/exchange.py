@@ -115,7 +115,14 @@ class PaperExchange:
         return self.ledger.balance(CASH)
 
     def halt(self) -> None:
+        """Stop new exposure: pending entries are cancelled (a partly filled entry keeps its protective exits)."""
         self.halted = True
+        self._cancel_pending_entries()
+
+    def _cancel_pending_entries(self) -> None:
+        for o in self.orders.values():
+            if o.side is Side.BUY and o.status in LIVE:
+                self.cancel(o.order_id)
 
     def resume(self) -> None:
         self.halted = False
@@ -240,6 +247,8 @@ class PaperExchange:
         return undo
 
     def _run_bar(self, bar: Bar) -> list[Fill]:
+        if self.halted:  # also covers a halt set by a numeric failure: nothing may buy while halted
+            self._cancel_pending_entries()
         capacity = bar.volume * self.participation
         out: list[Fill] = []
         todo = sorted((o for o in self.orders.values() if o.symbol == bar.symbol and o.status in LIVE),

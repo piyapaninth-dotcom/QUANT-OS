@@ -237,3 +237,44 @@ def test_a_bar_never_produces_more_than_one_fill_per_symbol(cfg):
             fills = ex.on_bar(_bar(i, f"{o:.2f}", f"{hi:.2f}", f"{lo:.2f}", f"{(hi + lo) / 2:.2f}",
                                    v=str(rng.choice([0.02, 0.05, 0.4, 100]))))
             assert len(fills) <= 1
+
+
+def test_halt_cancels_pending_entry_so_it_never_fills(cfg):
+    ex, order = _setup(cfg)
+    ex.halt()
+    assert order.status.value == "CANCELED"
+    assert all(o.status.value == "CANCELED" for o in ex.orders.values())  # nothing was bought: exits have no purpose
+    assert ex.on_bar(_bar(0, "100500", "101000", "99900", "100800")) == [] and not ex.fills
+
+
+def test_halt_after_partial_entry_keeps_position_and_protection(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800", v="0.03"))  # capacity 0.003 of 0.010: partial
+    held = ex.positions["BTCUSDT"].qty
+    assert 0 < held < order.qty
+    ex.halt()
+    ex.halt()  # repeated halt changes nothing
+    assert order.status.value == "CANCELED"
+    live = {o.kind for o in ex.orders.values() if o.status.value == "OPEN"}
+    assert live == {OrderType.STOP_LOSS, OrderType.TAKE_PROFIT}
+    ex.on_bar(_bar(1, "100800", "101000", "99000", "100000", v="100"))  # would have bought the remainder
+    assert ex.positions["BTCUSDT"].qty <= held
+    assert sum(f.qty for f in ex.fills if f.side is Side.BUY) == held
+
+
+def test_halt_does_not_stop_a_manual_close_or_the_stop(cfg):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.halt()
+    ex.on_bar(_bar(1, "100800", "101000", "98000", "98500"))  # stop-loss level 99000 is hit
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.fills[-1].side is Side.SELL
+
+
+def test_numeric_halt_cancels_the_pending_entry_on_the_next_bar(cfg):
+    tiny = NumericPolicy(D("1e-8"), D("1e9"), D("100"), D("1e12"))
+    ex, order = _setup(cfg, tiny)
+    with pytest.raises(NumericError):
+        ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    assert ex.halted and order.status.value == "OPEN"  # rolled back; cancelled only when the next bar runs
+    ex.on_bar(_bar(1, "100500", "101000", "99900", "100800"))
+    assert order.status.value == "CANCELED" and not ex.fills
