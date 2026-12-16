@@ -31,7 +31,7 @@ from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_to_ste
 from tradeplat.paper.gaps import BarGap, detect_gap
 from tradeplat.paper.journal_meta import deposit_meta, fill_meta
 from tradeplat.paper.journal_replay import replay_journal
-from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
+from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, LedgerError, Line, asset
 from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
 from tradeplat.trading.risk import evaluate
 from tradeplat.trading.rules import (
@@ -136,6 +136,16 @@ class Lifecycle:
     submission_budget: Decimal  # risk_budget(submission_equity): what this trade was approved to lose
     risk_config_sha256: str
     submitted_at: datetime
+
+
+@dataclass(frozen=True)
+class _LedgerView:
+    """Exact balances of every stored account (a sorted tuple, so it cannot change after it was checked)."""
+    balanced: bool
+    accounts: tuple[tuple[str, Decimal], ...]
+
+    def balance(self, account: str) -> Decimal:
+        return next((b for a, b in self.accounts if a == account), ZERO)  # an account with no lines has balance 0
 
 
 @dataclass
@@ -719,7 +729,10 @@ class PaperExchange:
         problems.extend(f"reporting: {rf.kind}" if rf.kind in ("diagnostic", "accounting_integrity")
                         else "reporting: unknown_failure"  # fixed catalog only: no subject, bar key or message
                         for rf in self.reporting_failures)  # a failed report is never silent
-        if not self.ledger.is_balanced():
+        view = self._ledger_view()
+        if view is None:  # one fixed finding; no ledger-derived number is used below
+            problems.append("ledger: invalid_amount")
+        elif not view.balanced:
             problems.append("ledger: unbalanced")
         fills_ok = True
         if self._fill_shape_problem():
@@ -735,14 +748,14 @@ class PaperExchange:
             for sym, live in self.positions.items():
                 if live.qty == 0 and live.entry_fees != 0:
                     problems.append("positions: flat_fee_residue")
-                if self.ledger.balance(asset(sym)) != live.cost:
+                if view is not None and view.balance(asset(sym)) != live.cost:
                     problems.append("ledger: asset_cost_mismatch")
-            problems.extend(self._journal_problems(None))
+            problems.extend(self._journal_problems(None, view))
             return problems
-        if cash != self.cash:
+        if view is not None and cash != view.balance(CASH):
             problems.append("fills: cash_mismatch")
         all_fees = add(buy_fees, sell_fees)
-        if self.ledger.balance(FEES) != all_fees:
+        if view is not None and view.balance(FEES) != all_fees:
             problems.append("fills: fee_total_mismatch")
         held_pool = total(p.entry_fees for p in replay.values())
         if buy_fees != add(allocated, held_pool):
@@ -759,10 +772,20 @@ class PaperExchange:
                     problems.append(f"positions: {code}")  # no symbol, amount or lifecycle id in the message
             if live.qty == 0 and live.entry_fees != 0:
                 problems.append("positions: flat_fee_residue")
-            if self.ledger.balance(asset(sym)) != live.cost:
+            if view is not None and view.balance(asset(sym)) != live.cost:
                 problems.append("ledger: asset_cost_mismatch")
-        problems.extend(self._journal_problems((replay, cash, all_fees, allocated, pnl_fills)))
+        problems.extend(self._journal_problems((replay, cash, all_fees, allocated, pnl_fills), view))
         return problems
+
+    def _ledger_view(self) -> _LedgerView | None:
+        """Every stored account balance, computed exactly and all at once; None when any stored amount is invalid, so no
+        partial ledger number can escape. Only the ledger's own fixed-text error is caught."""
+        try:
+            balanced = self.ledger.is_balanced()
+            accounts = sorted({x.account for e in self.ledger.entries for x in e.lines if isinstance(x.account, str)})
+            return _LedgerView(balanced, tuple((a, self.ledger.balance(a)) for a in accounts))
+        except LedgerError:
+            return None
 
 
     def _replay_fills(self, problems: list[str]) -> tuple[dict[str, Pos], Decimal, Decimal, Decimal, Decimal, Decimal]:
@@ -811,8 +834,8 @@ class PaperExchange:
                         and number(f.qty, positive=True) and number(f.price, positive=True)
                         and number(f.fee, positive=False)) for f in self.fills)
 
-    def _journal_problems(self, fill_totals: tuple[dict[str, Pos], Decimal, Decimal, Decimal, Decimal] | None
-                          ) -> list[str]:
+    def _journal_problems(self, fill_totals: tuple[dict[str, Pos], Decimal, Decimal, Decimal, Decimal] | None,
+                          view: _LedgerView | None) -> list[str]:
         """Independent journal replay and its cross-checks. Fixed messages only (no ids, memo text or amounts).
         Identity checks always run; economic comparisons run only when the journal itself verified. Read-only."""
         out: list[str] = []
@@ -845,15 +868,16 @@ class PaperExchange:
                     f.order_id, f.symbol, str(f.side), canonical_text(f.qty), canonical_text(f.price),
                     canonical_text(f.fee)):
                 out.append("journal: entry_fill_disagree")
-        ledger_pnl = sub(ZERO, self.ledger.balance(REALIZED))  # profit is a credit
+        ledger_pnl = sub(ZERO, view.balance(REALIZED)) if view is not None else ZERO  # profit is a credit
         replay, cash, fees, allocated, pnl = fill_totals if fill_totals is not None else ({}, ZERO, ZERO, ZERO, ZERO)
         trusted = fill_totals is not None  # fill-derived numbers are compared only when the fill replay completed
         for label, journal, others in (
-                ("cash", state.cash, (("ledger", self.cash),) + ((("fills", cash),) if trusted else ())),
-                ("fees", state.total_fees, (("ledger", self.ledger.balance(FEES)),)
+                ("cash", state.cash, ((("ledger", view.balance(CASH)),) if view else ())
+                 + ((("fills", cash),) if trusted else ())),
+                ("fees", state.total_fees, ((("ledger", view.balance(FEES)),) if view else ())
                  + ((("fills", fees),) if trusted else ())),
                 ("realized pnl", state.realized_pnl,
-                 (("ledger", ledger_pnl),) + ((("fills", pnl),) if trusted else ())),
+                 ((("ledger", ledger_pnl),) if view else ()) + ((("fills", pnl),) if trusted else ())),
                 ("allocated entry fees", state.allocated_entry_fees, (("fills", allocated),) if trusted else ())):
             code = label.replace(' ', '_')
             out.extend(f"journal: {src}_{code}_mismatch" for src, value in others if value != journal)
