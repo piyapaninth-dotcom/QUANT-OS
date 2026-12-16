@@ -67,9 +67,8 @@ def test_posted_cash_legs_equal_an_independent_fraction_calculation(cfg):
     assert ex.reconcile() == []
 
 
-# precision 1 is excluded on purpose: the execution-time RISK check (valuation arithmetic, G4-B-D) still reads the
-# ambient context and refuses the entry there (stop_risk_exceeds_budget); fills.py itself is exact at any precision.
-@pytest.mark.parametrize(("prec", "rounding"), [(2, ROUND_DOWN), *CONTEXTS])
+# precision 1 and 2 are included since G4-B-D2: the execution-time risk check is exact too.
+@pytest.mark.parametrize(("prec", "rounding"), [(1, ROUND_UP), (1, ROUND_DOWN), (2, ROUND_DOWN), *CONTEXTS])
 def test_even_a_two_digit_context_gives_the_same_bars(cfg, prec, rounding):
     ref, _ = _setup(cfg)
     stop_scenario_bars(ref)

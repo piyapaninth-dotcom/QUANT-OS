@@ -54,6 +54,34 @@ class Status(StrEnum):
 
 
 LIVE = (Status.OPEN, Status.PARTIALLY_FILLED)
+MAX_VALUE_DIGITS = 40  # the same finite-form limit as numeric.to_decimal
+
+
+def _fr(x: Decimal) -> Fraction:
+    """A stored Decimal as an exact Fraction; anything but a finite Decimal is refused with fixed text."""
+    if not isinstance(x, Decimal) or not x.is_finite():
+        raise ExactArithmeticError("invalid amount")
+    return Fraction(x)
+
+
+def _dec(f: Fraction) -> Decimal:
+    """The exact Decimal of a Fraction (a transient valuation, not a posting): never rounded, refused if it has no
+    finite form within the digit limit. Built from the digit tuple, so the ambient context cannot touch it."""
+    k = 0
+    while (10**k) % f.denominator:
+        k += 1
+        if k > MAX_VALUE_DIGITS:
+            raise NumericError("value has no finite decimal form")
+    n = f.numerator * (10**k // f.denominator)
+    return Decimal((int(n < 0), tuple(int(c) for c in str(abs(n))), -k))
+
+
+def _free_cash(cash: Fraction, held: Fraction, quantum: Decimal) -> Decimal:
+    """What may still be spent: max(cash - held, 0) rounded DOWN to the quote quantum, so it is never overstated. A
+    cash requirement that is a multiple of the quantum is refused by `required > free` exactly when it is refused by the
+    exact comparison, so at fill time this loses nothing."""
+    q = _fr(quantum)
+    return _dec(max(cash - held, Fraction(0)) // q * q)
 # Within one bar the intra-bar order is unknown: stops are served first, so SL beats TP when both are hit.
 PRIORITY = {OrderType.STOP_LOSS: 0, OrderType.MARKET: 1, OrderType.TAKE_PROFIT: 2, OrderType.LIMIT: 3}
 
@@ -283,27 +311,33 @@ class PaperExchange:
             raise AccountingIntegrityError("integrity_block_unresolved")
         self.halted = False
 
-    def _reserved(self) -> Decimal:
-        return sum((o.reserved_cash * o.remaining / o.qty for o in self.orders.values()
-                    if o.side is Side.BUY and o.status in LIVE), ZERO)
+    def _reserved(self) -> Fraction:
+        """Cash held by live entry orders, exact (it repeats for thirds); each share is never rounded on its own."""
+        return sum((_fr(o.reserved_cash) * _fr(o.remaining) / _fr(o.qty) for o in self.orders.values()
+                    if o.side is Side.BUY and o.status in LIVE), Fraction(0))
 
     def portfolio_snapshot(self, marks: dict[str, Decimal], now: datetime) -> PortfolioSnapshot:
         positions = []
+        cash = _fr(self.cash)
+        equity_f = cash
         for sym, p in self.positions.items():
             if p.qty > 0:
                 if sym not in marks:
                     raise ValueError(f"no mark price for held symbol {sym}")
-                value = p.qty * marks[sym]
-                positions.append(Position(symbol=sym, notional=value, unrealized_pnl=value - p.cost))
-        equity = self.cash + sum((x.notional for x in positions), ZERO)
-        self._peak = max(self._peak, equity)
+                value = _fr(p.qty) * _fr(marks[sym])
+                equity_f += value
+                positions.append(Position(symbol=sym, notional=_dec(value), unrealized_pnl=_dec(value - _fr(p.cost))))
+        equity = _dec(equity_f)
+        peak = max(self._peak, equity)
         day = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         week = day - timedelta(days=day.weekday())
-        return PortfolioSnapshot(
-            equity=equity, available_cash=max(self.cash - self._reserved(), ZERO), peak_equity=self._peak,
-            realized_pnl_today=self.ledger.realized_net_since(day),
+        snap = PortfolioSnapshot(
+            equity=equity, available_cash=_free_cash(cash, self._reserved(), self.policy.quote_quantum),
+            peak_equity=peak, realized_pnl_today=self.ledger.realized_net_since(day),
             realized_pnl_week=self.ledger.realized_net_since(week), positions=positions,
             seen_trade_ids=set(self._seen_trades))
+        self._peak = peak  # the high-water mark advances only once the whole snapshot was built
+        return snap
 
     # ---- orders ----------------------------------------------------------------------------------------------
     def submit_entry(self, p: TradeProposal, mkt: MarketSnapshot, *, kind: OrderType, now: datetime,
@@ -623,20 +657,23 @@ class PaperExchange:
         gross = pol.gross(Side.BUY, qty, price)
         fee = pol.fee(gross, cfg.taker_fee_rate)
         everyone, others, unmarked = [], [], []
+        cash = _fr(self.cash)
+        equity_f = cash
         for sym, p in self.positions.items():
             if p.qty > 0:
                 mark = price if sym == o.symbol else self._marks.get(sym)
                 if mark is None:  # never guess another symbol's value from its cost
                     unmarked.append(f"missing_mark:{sym}")
                     continue
-                value = p.qty * mark
-                entry = Position(symbol=sym, notional=value, unrealized_pnl=value - p.cost)
+                value = _fr(p.qty) * _fr(mark)
+                equity_f += value
+                entry = Position(symbol=sym, notional=_dec(value), unrealized_pnl=_dec(value - _fr(p.cost)))
                 everyone.append(entry)
                 if sym != o.symbol:
                     others.append(entry)
-        equity = self.cash + sum((x.notional for x in everyone), ZERO)
-        own_hold = o.reserved_cash * o.remaining / o.qty
-        free = max(self.cash - (self._reserved() - own_hold), ZERO)
+        equity = _dec(equity_f)
+        own_hold = _fr(o.reserved_cash) * _fr(o.remaining) / _fr(o.qty)
+        free = _free_cash(cash, self._reserved() - own_hold, pol.quote_quantum)
         day = bar.close_time.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         week = day - timedelta(days=day.weekday())
         common = dict(equity=equity, available_cash=free, peak_equity=max(self._peak, equity),
@@ -646,14 +683,14 @@ class PaperExchange:
         pf_others = PortfolioSnapshot(**common, positions=others)
         stop = next((c for c in self.orders.values()
                      if c.parent_id == o.order_id and c.kind is OrderType.STOP_LOSS), None)
-        v = unmarked + cash_violations(gross + fee, free)
-        v += exposure_violations(o.symbol, (pos.qty + qty) * price, pf_others, cfg)
+        v = unmarked + cash_violations(add(gross, fee), free)
+        v += exposure_violations(o.symbol, _dec(_fr(add(pos.qty, qty)) * _fr(price)), pf_others, cfg)
         v += loss_limit_violations(pf_all, cfg)
         budget = risk_budget(equity, cfg)  # computed once: the same number decides the check and is kept as evidence
         if stop is None or stop.price is None:
             return v + ["no_stop_loss"], budget
         # fees carried by what is held (not by what already left) plus this fill's fee
-        return v + stop_risk_violations(pos.cost + gross, pos.entry_fees + fee, pos.qty + qty, stop.price,
+        return v + stop_risk_violations(add(pos.cost, gross), add(pos.entry_fees, fee), add(pos.qty, qty), stop.price,
                                         cfg.taker_fee_rate, budget), budget
 
     def _apply(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> Fill | None:
