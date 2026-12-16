@@ -112,7 +112,7 @@ def test_risk_rejection_blocks_the_order_and_is_recorded(ex, market):
 def test_halt_blocks_entries_but_not_exits(ex, market):
     enter(ex, market)
     ex.on_bar(bar(0, "100500", "101000", "99900", "100800"))
-    ex.halt()
+    ex.halt(now=NOW)
     d, o = enter(ex, market, trade_id="t-00000002")
     assert o is None and "kill_switch_engaged" in d.violations
     assert len(ex.on_bar(bar(1, "101000", "103500", "100900", "103200"))) == 1  # take-profit still fills
@@ -216,7 +216,7 @@ def test_close_when_flat_is_refused(ex, market):
 
 def test_close_works_while_halted_and_old_stop_cannot_fire(ex, market):
     _half_filled_entry(ex, market)
-    ex.halt()
+    ex.halt(now=NOW)
     ex.close_position("BTCUSDT", NOW + H, D("0.001"))
     fills = ex.on_bar(bar(1, "101000", "101500", "98000", "99000"))  # would have hit the stop at 99000
     assert [(f.side, f.price) for f in fills] == [(Side.SELL, D("101000") * (1 - D("0.0005")))]

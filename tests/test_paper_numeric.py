@@ -245,7 +245,7 @@ def test_a_bar_never_produces_more_than_one_fill_per_symbol(cfg):
 
 def test_halt_cancels_pending_entry_so_it_never_fills(cfg):
     ex, order = _setup(cfg)
-    ex.halt()
+    ex.halt(now=NOW)
     assert order.status.value == "CANCELED"
     assert all(o.status.value == "CANCELED" for o in ex.orders.values())  # nothing was bought: exits have no purpose
     assert ex.on_bar(_bar(0, "100500", "101000", "99900", "100800")) == [] and not ex.fills
@@ -256,8 +256,8 @@ def test_halt_after_partial_entry_keeps_position_and_protection(cfg):
     ex.on_bar(_bar(0, "100500", "101000", "99900", "100800", v="0.03"))  # capacity 0.003 of 0.010: partial
     held = ex.positions["BTCUSDT"].qty
     assert 0 < held < order.qty
-    ex.halt()
-    ex.halt()  # repeated halt changes nothing
+    ex.halt(now=NOW)
+    ex.halt(now=NOW)  # repeated halt changes nothing
     assert order.status.value == "CANCELED"
     live = {o.kind for o in ex.orders.values() if o.status.value == "OPEN"}
     assert live == {OrderType.STOP_LOSS, OrderType.TAKE_PROFIT}
@@ -269,7 +269,7 @@ def test_halt_after_partial_entry_keeps_position_and_protection(cfg):
 def test_halt_does_not_stop_a_manual_close_or_the_stop(cfg):
     ex, _ = _setup(cfg)
     ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
-    ex.halt()
+    ex.halt(now=NOW)
     ex.on_bar(_bar(1, "100800", "101000", "98000", "98500"))  # stop-loss level 99000 is hit
     assert ex.positions["BTCUSDT"].qty == 0 and ex.fills[-1].side is Side.SELL
 
@@ -950,11 +950,11 @@ def test_resume_cannot_clear_an_integrity_block_but_an_ordinary_halt_resumes(cfg
     from tradeplat.paper.exchange import AccountingIntegrityError
 
     ex, _ = _setup(cfg)
-    ex.halt()
+    ex.halt(now=NOW)
     ex.resume()
     assert not ex.halted  # an ordinary halt resumes as before
     blocked, _ = _blocked(cfg)
-    blocked.halt()
+    blocked.halt(now=NOW)
     with pytest.raises(AccountingIntegrityError):
         blocked.resume()
     assert blocked.halted and blocked.integrity_blocked
@@ -1095,7 +1095,7 @@ def test_cancelled_remainder_resizes_protective_exits_to_the_held_quantity(cfg):
     ex.on_bar(_bar(0, "100500", "101000", "99900", "100800", v="0.03"))
     held = ex.positions["BTCUSDT"].qty
     assert 0 < held < order.qty and all(o.qty == order.qty for o in ex.orders.values())
-    ex.halt()
+    ex.halt(now=NOW)
     exits = [o for o in ex.orders.values() if o.side is Side.SELL]
     assert exits and all(o.qty == held and o.status.value == "OPEN" for o in exits)
 

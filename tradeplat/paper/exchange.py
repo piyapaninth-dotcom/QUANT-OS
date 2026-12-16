@@ -172,15 +172,74 @@ class PaperExchange:
     def cash(self) -> Decimal:
         return self.ledger.balance(CASH)
 
-    def halt(self) -> None:
-        """Stop new exposure: pending entries are cancelled (a partly filled entry keeps its protective exits)."""
-        self.halted = True
-        self._cancel_pending_entries()
+    def halt(self, *, now: datetime) -> None:
+        """Stop new exposure: pending entries are cancelled (a partly filled entry keeps its protective exits) and one
+        HALT_ENTRY_CANCELLED event is recorded per entry that really was cancelled. All or nothing: if anything fails
+        the exchange is exactly as it was and the error propagates. Single writer: not safe against concurrent calls."""
+        if now.utcoffset() is None:
+            raise ValueError("halt needs a timezone-aware time")
+        was_halted, restore = self.halted, self._snapshot()
+        try:
+            self.halted = True
+            done, failed = self._cancel_live_entries()
+            if failed:
+                raise failed[0][1]
+            for o in done:
+                record(self.risk_events, self._event_ids, self._halt_event(o, now, "halt", None, "direct_halt"))
+        except BaseException:
+            restore()
+            self.halted = was_halted
+            raise
 
-    def _cancel_pending_entries(self) -> None:
-        for o in self.orders.values():
-            if o.side is Side.BUY and o.status in LIVE:
+    def _cancel_live_entries(self) -> tuple[list[Order], list[tuple[Order, Exception]]]:
+        """Cancel every live BUY on its own, so one failure does not stop the rest. Returns the orders that really
+        moved to CANCELED and the ones whose cancellation raised."""
+        done: list[Order] = []
+        failed: list[tuple[Order, Exception]] = []
+        for o in [x for x in self.orders.values() if x.side is Side.BUY and x.status in LIVE]:
+            try:
                 self.cancel(o.order_id)
+            except Exception as exc:  # noqa: BLE001 - reported by the caller; BaseException still propagates
+                failed.append((o, exc))
+                continue
+            if o.status is Status.CANCELED:
+                done.append(o)
+        return done, failed
+
+    @staticmethod
+    def _halt_event(o: Order, at: datetime, stage: str, bar_key: str | None, reason: str) -> RiskEvent:
+        evidence = {"filled_qty": canonical_text(o.filled_qty), "reason": reason, "symbol": o.symbol}
+        return RiskEvent(o.order_id, at, ("halt_entry_cancelled",), stage, bar_key, EventType.HALT_ENTRY_CANCELLED,
+                         tuple(sorted(evidence.items())))
+
+    def _cancel_and_report(self, at: datetime, bar_key: str, reason: str) -> None:
+        """Fail-closed cleanup inside or after a bar: it never raises an ordinary Exception, so it can neither reverse a
+        valid protective exit nor replace the error being handled. A cancellation that raised is a diagnostic failure
+        (the entry stays blocked by `entries_blocked`); an event is recorded only for a confirmed cancellation."""
+        done, failed = self._cancel_live_entries()
+        for o, exc in failed:
+            self._note_diagnostic(o.order_id, bar_key, f"cancel_failed:{type(exc).__name__}")
+        for o in done:
+            try:
+                record(self.risk_events, self._event_ids, self._halt_event(o, at, "execution", bar_key, reason))
+            except Exception as exc:  # noqa: BLE001
+                self._note_diagnostic(o.order_id, bar_key, f"event_failed:{type(exc).__name__}")
+
+    def _note_diagnostic(self, subject_id: str, bar_key: str, message: str) -> None:
+        """One diagnostic per logical problem: the same subject, operation and error class is noted once (the first bar
+        stays on record), so an unresolved cancellation cannot grow the list on every later bar. A different order, a
+        different operation or a different error class is a different problem and is kept."""
+        if not any(f.kind == "diagnostic" and (f.subject_id, f.message) == (subject_id, message)
+                   for f in self.reporting_failures):
+            self.reporting_failures.append(ReportingFailure("diagnostic", subject_id, bar_key, message))
+
+    def _record_numeric_halt(self, bar: Bar) -> None:
+        try:
+            record(self.risk_events, self._event_ids, RiskEvent(
+                bar.key, bar.close_time, ("numeric_halt",), "execution", bar.key, EventType.NUMERIC_HALT,
+                (("error", "NumericError"), ("symbol", bar.symbol))))  # no amounts, fill ids or message text
+        except Exception as exc:  # noqa: BLE001 - must never replace the NumericError being handled
+            self._note_diagnostic(bar.key, bar.key, f"event_failed:{type(exc).__name__}")
 
     @property
     def integrity_blocked(self) -> bool:
@@ -343,7 +402,8 @@ class PaperExchange:
             self._bars.discard(bar.key)
             if isinstance(exc, NumericError):
                 self.halted = True  # fail closed: no new entries until an operator resumes
-                self._cancel_pending_entries()
+                self._cancel_and_report(bar.close_time, bar.key, "numeric_halt")
+                self._record_numeric_halt(bar)
             raise
 
     def _snapshot(self) -> Callable[[], None]:
@@ -373,13 +433,15 @@ class PaperExchange:
 
     def _run_bar(self, bar: Bar) -> list[Fill]:
         if self.entries_blocked:  # a halt (also a numeric one) or an integrity block: nothing may buy
-            self._cancel_pending_entries()
+            self._cancel_and_report(bar.close_time, bar.key, "entries_blocked_at_bar_start")
         capacity = bar.volume * self.participation
         out: list[Fill] = []
         todo = sorted((o for o in self.orders.values() if o.symbol == bar.symbol and o.status in LIVE),
                       key=lambda o: (PRIORITY[o.kind], o.created_at, o.order_id))
         for o in todo:
             if o.status not in LIVE or o.active_from is None or o.active_from > bar.open_time:
+                continue
+            if o.side is Side.BUY and self.entries_blocked:  # a cancellation that failed must not let it fill
                 continue
             if o.expires_at is not None and bar.open_time >= o.expires_at:
                 o.status = Status.EXPIRED
@@ -431,7 +493,7 @@ class PaperExchange:
                 record(self.risk_events, self._event_ids, event)
         except AccountingIntegrityError as exc:
             self.reporting_failures.append(ReportingFailure("accounting_integrity", stop.parent_id, bar.key, exc.code))
-            self._cancel_pending_entries()
+            self._cancel_and_report(bar.close_time, bar.key, "integrity_block")
         except Exception as exc:  # noqa: BLE001 - a diagnostic must never reverse a valid protective exit
             self.reporting_failures.append(ReportingFailure("diagnostic", stop.parent_id, bar.key, type(exc).__name__))
 

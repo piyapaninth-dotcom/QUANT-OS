@@ -208,9 +208,11 @@ def test_a_numeric_failure_rolls_back_but_keeps_the_halt(cfg):
     with pytest.raises(NumericError):
         ex.on_bar(_bar(0, *ENTRY_BAR))
     after = _state(ex)
-    same = (0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 13)  # everything except the order fields and the halt flag
+    same = (0, 1, 4, 5, 6, 9, 10, 11, 13)  # everything except orders, the halt flag and the halt events
     assert [after[i] for i in same] == [before[i] for i in same]
     assert ex.halted and not before[12]  # the deliberate halt
+    kinds = [e.kind.value for e in ex.risk_events]
+    assert kinds == ["HALT_ENTRY_CANCELLED", "NUMERIC_HALT"]  # written after the rollback
     assert all(o.filled_qty == 0 for o in ex.orders.values())  # the halt only cancels the pending entry
     assert ex.orders["t-00000001:entry"].status.value == "CANCELED" and ex.reconcile() == []
 
@@ -247,7 +249,7 @@ def test_an_integrity_failure_survives_later_bars_and_keeps_blocking(cfg):
     decision, new = ex.submit_entry(TradeProposal(**proposal_dict(trade_id="t-00000002")), _market("0.001", "0.1"),
                                     kind=OrderType.LIMIT, now=NOW, marks={})
     assert new is None and not decision.approved
-    ex.halt()
+    ex.halt(now=NOW)
     with pytest.raises(AccountingIntegrityError):
         ex.resume()
     assert any("report failed (accounting_integrity)" in p for p in ex.reconcile())
