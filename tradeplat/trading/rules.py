@@ -8,6 +8,11 @@ from tradeplat.core.schemas import PortfolioSnapshot
 HUNDRED = Decimal(100)
 
 
+def risk_budget(equity: Decimal, cfg: RiskConfig) -> Decimal:
+    """The most one trade may lose, as set by `max_risk_per_trade_pct` of the equity it is judged against."""
+    return equity * cfg.max_risk_per_trade_pct / HUNDRED
+
+
 def cash_violations(cash_required: Decimal, available_cash: Decimal) -> list[str]:
     return ["insufficient_cash"] if cash_required > available_cash else []
 

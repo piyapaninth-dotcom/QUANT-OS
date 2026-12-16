@@ -119,6 +119,22 @@ class NumericPolicy:
     def fee(self, gross: Decimal, rate: Decimal) -> Decimal:
         return self.check_amount(to_decimal(_round(exact(gross) * exact(rate), self._q, up=True)), "fee")
 
+    def split_entry_fee(self, pool: Decimal, qty_exited: Decimal, qty_before: Decimal) -> tuple[Decimal, Decimal]:
+        """Attribute the entry fees still held with a position when part of it is sold: (share for the exited
+        quantity, share that stays). Attribution only: nothing is posted to the ledger. The remaining share is the exact
+        proportion rounded UP to the quote quantum (never understates what the held part carries); the exited share
+        is the difference, so the two always add up to the pool. A full exit takes the whole pool (no dust)."""
+        self.check_amount(pool, "fee pool")
+        if pool < 0:
+            raise NumericError("fee pool cannot be negative")
+        if not 0 < exact(qty_exited) <= exact(qty_before):
+            raise NumericError("exited quantity must be positive and at most the quantity held")
+        if qty_exited == qty_before:
+            return pool, Decimal(0)
+        held = _round(exact(pool) * (exact(qty_before) - exact(qty_exited)) / exact(qty_before), self._q, up=True)
+        remaining = to_decimal(min(exact(pool), held))
+        return to_decimal(exact(pool) - exact(remaining)), remaining
+
     def removed_cost(self, cost: Decimal, qty_sold: Decimal, pos_qty: Decimal) -> Decimal:
         """Cost leaving the position for a sale. Exact integer-ratio, rounded up and capped; the full exit takes all
         that remains, so the sum of removed cost over a position's life equals its posted entry cost."""

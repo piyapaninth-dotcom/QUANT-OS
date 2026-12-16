@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from tradeplat.core.config import SIMULATED_MODES, RiskConfig, TradingMode
 from tradeplat.core.schemas import Direction, MarketSnapshot, MarketType, PortfolioSnapshot, RiskDecision, TradeProposal
-from tradeplat.trading.rules import cash_violations, exposure_violations, loss_limit_violations
+from tradeplat.trading.rules import cash_violations, exposure_violations, loss_limit_violations, risk_budget
 from tradeplat.trading.sizing import BPS, cash_required, loss_per_unit, max_quantity
 
 HUNDRED = Decimal(100)
@@ -57,7 +57,7 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
 
     # Sizing
     r = mkt.rules
-    budget = eq * cfg.max_risk_per_trade_pct / HUNDRED
+    budget = risk_budget(eq, cfg)
     max_qty = max_quantity(budget, p.proposed_entry, p.proposed_stop_loss,
                            cfg.taker_fee_rate, cfg.slippage_bps, r.step_size)
     qty = p.proposed_position_size
