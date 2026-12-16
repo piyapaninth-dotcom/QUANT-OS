@@ -88,9 +88,10 @@ class NumericPolicy:
 
     def check_amount(self, x: Decimal, label: str) -> Decimal:
         """A posted amount: on the quantum grid, within max_balance and the database range."""
-        if exact(x) % self._q != 0:
+        fx = exact(x)  # Fraction: the bound is compared exactly (Decimal abs() would round under the ambient context)
+        if fx % self._q != 0:
             raise NumericError(f"{label} {x} is not a multiple of {self.quote_quantum}")
-        if abs(x) > self.max_balance or not fits_exact_decimal(x):
+        if abs(fx) > exact(self.max_balance) or not fits_exact_decimal(x):
             raise NumericError(f"{label} {x} is out of bounds")
         return x
 
