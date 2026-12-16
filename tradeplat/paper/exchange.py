@@ -26,6 +26,7 @@ from tradeplat.paper.events import (
     proposal_fingerprint,
     record,
 )
+from tradeplat.paper.exact_units import ExactArithmeticError, add, sub, total
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
 from tradeplat.paper.gaps import BarGap, detect_gap
 from tradeplat.paper.journal_meta import deposit_meta, fill_meta
@@ -77,7 +78,7 @@ class Order:
 
     @property
     def remaining(self) -> Decimal:
-        return self.qty - self.filled_qty
+        return sub(self.qty, self.filled_qty)
 
 
 @dataclass(frozen=True)
@@ -667,22 +668,23 @@ class PaperExchange:
         else:
             raise LifecycleError("exit fill does not belong to the held lifecycle")
         if o.side is Side.BUY:
-            new_qty, new_cost = pos.qty + qty, pol.check_amount(pos.cost + gross, "position cost")
-            new_fees = pol.check_amount(pos.entry_fees + fee, "entry fee pool")
-            if gross + fee > self.cash:  # reservation should prevent this; fail safe, never overdraw
+            new_qty, new_cost = add(pos.qty, qty), pol.check_amount(add(pos.cost, gross), "position cost")
+            new_fees = pol.check_amount(add(pos.entry_fees, fee), "entry fee pool")
+            outlay = add(gross, fee)
+            if outlay > self.cash:  # reservation should prevent this; fail safe, never overdraw
                 o.status = Status.CANCELED
                 self._cancel_children(o.order_id)
                 return None
-            lines = (Line(asset(o.symbol), debit=gross), Line(FEES, debit=fee), Line(CASH, credit=gross + fee))
+            lines = (Line(asset(o.symbol), debit=gross), Line(FEES, debit=fee), Line(CASH, credit=outlay))
         else:
             removed = pol.removed_cost(pos.cost, qty, pos.qty)
-            new_qty, new_cost = pos.qty - qty, pos.cost - removed
+            new_qty, new_cost = sub(pos.qty, qty), sub(pos.cost, removed)
             allocated, new_fees = pol.split_entry_fee(pos.entry_fees, qty, pos.qty)  # the exited share; what stays held
-            pnl = gross - removed
-            lines = (Line(CASH, debit=gross - fee), Line(FEES, debit=fee), Line(asset(o.symbol), credit=removed),
-                     Line(REALIZED, debit=-pnl if pnl < 0 else ZERO, credit=pnl if pnl > 0 else ZERO))
+            pnl = sub(gross, removed)
+            lines = (Line(CASH, debit=sub(gross, fee)), Line(FEES, debit=fee), Line(asset(o.symbol), credit=removed),
+                     Line(REALIZED, debit=sub(ZERO, pnl) if pnl < 0 else ZERO, credit=pnl if pnl > 0 else ZERO))
             lines = tuple(x for x in lines if x.debit or x.credit)
-        pol.check_amount(self.cash + sum((x.debit - x.credit for x in lines if x.account == CASH), ZERO), "cash")
+        pol.check_amount(add(self.cash, *(sub(x.debit, x.credit) for x in lines if x.account == CASH)), "cash")
         meta = fill_meta(fill_id=fill_id, order_id=o.order_id, lifecycle_id=life, symbol=o.symbol, side=str(o.side),
                          qty=qty, price=price, gross=gross, fee=fee, bar_key=bar.key,
                          policy_fingerprint=pol.fingerprint, removed_cost=removed,
@@ -691,7 +693,7 @@ class PaperExchange:
             return None  # this fill was already applied
         pos.qty, pos.cost, pos.entry_fees = new_qty, new_cost, new_fees  # commit: nothing below can fail
         pos.lifecycle_id = life if new_qty > 0 else ""  # the journal kept it; the live position forgets it when flat
-        o.filled_qty += qty
+        o.filled_qty = add(o.filled_qty, qty)
         o.status = Status.FILLED if o.remaining <= 0 or o.remaining < o.step_size else Status.PARTIALLY_FILLED
         fill = Fill(fill_id, o.order_id, o.symbol, o.side, qty, price, fee, bar.close_time)
         self.fills.append(fill)
@@ -725,7 +727,7 @@ class PaperExchange:
         else:
             try:
                 replay, cash, buy_fees, sell_fees, allocated, pnl_fills = self._replay_fills(problems)
-            except NumericError:  # the expected failure of the replay arithmetic; anything else propagates
+            except (NumericError, ExactArithmeticError):  # the expected replay failures; anything else propagates
                 problems.append("fills: replay_failed")
                 fills_ok = False
         if not fills_ok:  # nothing derived from the fills is trusted: only checks on ledger and live state remain
@@ -738,10 +740,11 @@ class PaperExchange:
             return problems
         if cash != self.cash:
             problems.append("fills: cash_mismatch")
-        if self.ledger.balance(FEES) != buy_fees + sell_fees:
+        all_fees = add(buy_fees, sell_fees)
+        if self.ledger.balance(FEES) != all_fees:
             problems.append("fills: fee_total_mismatch")
-        held_pool = sum((p.entry_fees for p in replay.values()), ZERO)
-        if buy_fees != allocated + held_pool:
+        held_pool = total(p.entry_fees for p in replay.values())
+        if buy_fees != add(allocated, held_pool):
             problems.append("fills: entry_fee_pool_mismatch")
         buy_ids = {f.fill_id for f in self.fills if f.side is Side.BUY}
         if set(self._fill_budgets) != buy_ids:
@@ -757,7 +760,7 @@ class PaperExchange:
                 problems.append("positions: flat_fee_residue")
             if self.ledger.balance(asset(sym)) != live.cost:
                 problems.append("ledger: asset_cost_mismatch")
-        problems.extend(self._journal_problems((replay, cash, buy_fees + sell_fees, allocated, pnl_fills)))
+        problems.extend(self._journal_problems((replay, cash, all_fees, allocated, pnl_fills)))
         return problems
 
 
@@ -775,8 +778,8 @@ class PaperExchange:
             if f.side is Side.BUY:
                 if p.qty == 0:
                     p.lifecycle_id = f.order_id  # a BUY from flat opens the lifecycle named by its entry order
-                p.qty, p.cost, cash = p.qty + f.qty, p.cost + gross, cash - gross - f.fee
-                p.entry_fees, buy_fees = p.entry_fees + f.fee, buy_fees + f.fee
+                p.qty, p.cost, cash = add(p.qty, f.qty), add(p.cost, gross), sub(cash, add(gross, f.fee))
+                p.entry_fees, buy_fees = add(p.entry_fees, f.fee), add(buy_fees, f.fee)
                 life = self._lifecycles.get(f.order_id)
                 if life is None or life.symbol != f.symbol:  # never inferred from the symbol alone
                     problems.append(f"fills: lifecycle_unknown@{n}")
@@ -785,12 +788,12 @@ class PaperExchange:
             else:
                 removed = self.policy.removed_cost(p.cost, f.qty, p.qty)
                 share, p.entry_fees = self.policy.split_entry_fee(p.entry_fees, f.qty, p.qty)
-                allocated, sell_fees = allocated + share, sell_fees + f.fee
-                pnl_fills += gross - removed  # gross realized: proceeds minus removed cost, fees are separate
+                allocated, sell_fees = add(allocated, share), add(sell_fees, f.fee)
+                pnl_fills = add(pnl_fills, sub(gross, removed))  # gross realized (fees are separate)
                 parent = self.orders[f.order_id].parent_id if f.order_id in self.orders else None
                 if parent is not None and parent not in self._lifecycles:
                     problems.append(f"fills: exit_lifecycle_unknown@{n}")
-                p.qty, p.cost, cash = p.qty - f.qty, p.cost - removed, cash + gross - f.fee
+                p.qty, p.cost, cash = sub(p.qty, f.qty), sub(p.cost, removed), add(cash, sub(gross, f.fee))
                 if p.qty == 0:
                     p.lifecycle_id = ""
         return replay, cash, buy_fees, sell_fees, allocated, pnl_fills
@@ -841,7 +844,7 @@ class PaperExchange:
                     f.order_id, f.symbol, str(f.side), canonical_text(f.qty), canonical_text(f.price),
                     canonical_text(f.fee)):
                 out.append("journal: entry_fill_disagree")
-        ledger_pnl = -self.ledger.balance(REALIZED)  # profit is a credit
+        ledger_pnl = sub(ZERO, self.ledger.balance(REALIZED))  # profit is a credit
         replay, cash, fees, allocated, pnl = fill_totals if fill_totals is not None else ({}, ZERO, ZERO, ZERO, ZERO)
         trusted = fill_totals is not None  # fill-derived numbers are compared only when the fill replay completed
         for label, journal, others in (

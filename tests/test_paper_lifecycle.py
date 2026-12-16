@@ -13,7 +13,6 @@ from tradeplat.core.schemas import TradeProposal
 from tradeplat.paper.exchange import LifecycleError, PaperExchange, Status
 from tradeplat.paper.fills import OrderType
 from tradeplat.paper.journal_meta import JournalMetaError, validate_meta
-from tradeplat.paper.ledger import LedgerError
 from tradeplat.paper.numeric import NumericError, NumericPolicy
 
 LIFE = "t-00000001:entry"
@@ -168,19 +167,6 @@ def test_evidence_does_not_depend_on_the_decimal_context(cfg):
         ctx.prec, ctx.rounding = 80, "ROUND_UP"
         b.on_bar(_bar(0, *ENTRY_BAR))
     assert [e.meta for e in a.ledger.entries] == [e.meta for e in b.ledger.entries]
-
-
-def test_a_context_that_rounds_the_fill_arithmetic_is_refused_and_nothing_is_stored(cfg):
-    """The exact ledger refuses an entry whose lines were rounded by a coarse ambient context (G4-B-B). The fill path in
-    exchange.py still adds gross + fee in Decimal (G4-B-C); until then such a bar fails closed and is rolled back."""
-    ex, _ = _setup(cfg)
-    n = len(ex.ledger.entries)
-    with localcontext() as ctx:
-        ctx.prec, ctx.rounding = 3, "ROUND_UP"
-        with pytest.raises(LedgerError):
-            ex.on_bar(_bar(0, *ENTRY_BAR))
-    assert len(ex.ledger.entries) == n and ex.fills == [] and ex.positions == {}
-    assert all(o.status is Status.OPEN and o.filled_qty == 0 for o in ex.orders.values())
 
 
 def test_a_further_entry_fill_of_another_order_is_refused(cfg):
