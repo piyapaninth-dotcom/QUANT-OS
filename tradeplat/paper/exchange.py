@@ -717,6 +717,52 @@ class PaperExchange:
                         for rf in self.reporting_failures)  # a failed report is never silent
         if not self.ledger.is_balanced():
             problems.append("ledger does not balance")
+        fills_ok = True
+        if self._fill_shape_problem():
+            problems.append("fills: invalid_fill_values")
+            fills_ok = False
+        else:
+            try:
+                replay, cash, buy_fees, sell_fees, allocated, pnl_fills = self._replay_fills(problems)
+            except NumericError:  # the expected failure of the replay arithmetic; anything else propagates
+                problems.append("fills: replay failed, invalid or inconsistent fill")
+                fills_ok = False
+        if not fills_ok:  # nothing derived from the fills is trusted: only checks on ledger and live state remain
+            for sym, live in self.positions.items():
+                if live.qty == 0 and live.entry_fees != 0:
+                    problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
+                if self.ledger.balance(asset(sym)) != live.cost:
+                    problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
+            problems.extend(self._journal_problems(None))
+            return problems
+        if cash != self.cash:
+            problems.append(f"cash: fills say {cash}, ledger says {self.cash}")
+        if self.ledger.balance(FEES) != buy_fees + sell_fees:
+            problems.append(f"fees: fills say {buy_fees + sell_fees}, ledger says {self.ledger.balance(FEES)}")
+        held_pool = sum((p.entry_fees for p in replay.values()), ZERO)
+        if buy_fees != allocated + held_pool:
+            problems.append(f"entry fees {buy_fees} != attributed to exits {allocated} + still held {held_pool}")
+        buy_ids = {f.fill_id for f in self.fills if f.side is Side.BUY}
+        if set(self._fill_budgets) != buy_ids:
+            problems.append("execution budgets do not match the accepted entry fills")
+        for sym in set(replay) | set(self.positions):
+            r, live = replay.get(sym, Pos()), self.positions.get(sym, Pos())
+            if (r.qty, r.cost, r.entry_fees) != (live.qty, live.cost, live.entry_fees):
+                problems.append(f"{sym}: fills say {r.qty}/{r.cost}/{r.entry_fees}, "
+                                f"position says {live.qty}/{live.cost}/{live.entry_fees}")
+            if r.lifecycle_id != live.lifecycle_id:
+                problems.append(f"{sym}: live lifecycle {live.lifecycle_id!r}, fills say {r.lifecycle_id!r}")
+            if live.qty == 0 and live.entry_fees != 0:
+                problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
+            if self.ledger.balance(asset(sym)) != live.cost:
+                problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
+        problems.extend(self._journal_problems((replay, cash, buy_fees + sell_fees, allocated, pnl_fills)))
+        return problems
+
+
+    def _replay_fills(self, problems: list[str]) -> tuple[dict[str, Pos], Decimal, Decimal, Decimal, Decimal, Decimal]:
+        """The fill replay: (positions, cash, buy fees, sell fees, allocated entry fees, gross realized P&L). May raise
+        NumericError; reconcile() turns that into one fixed finding and stops trusting anything derived from fills."""
         replay: dict[str, Pos] = {}
         cash = self.initial_cash
         buy_fees = sell_fees = allocated = pnl_fills = ZERO
@@ -746,32 +792,22 @@ class PaperExchange:
                 p.qty, p.cost, cash = p.qty - f.qty, p.cost - removed, cash + gross - f.fee
                 if p.qty == 0:
                     p.lifecycle_id = ""
-        if cash != self.cash:
-            problems.append(f"cash: fills say {cash}, ledger says {self.cash}")
-        if self.ledger.balance(FEES) != buy_fees + sell_fees:
-            problems.append(f"fees: fills say {buy_fees + sell_fees}, ledger says {self.ledger.balance(FEES)}")
-        held_pool = sum((p.entry_fees for p in replay.values()), ZERO)
-        if buy_fees != allocated + held_pool:
-            problems.append(f"entry fees {buy_fees} != attributed to exits {allocated} + still held {held_pool}")
-        buy_ids = {f.fill_id for f in self.fills if f.side is Side.BUY}
-        if set(self._fill_budgets) != buy_ids:
-            problems.append("execution budgets do not match the accepted entry fills")
-        for sym in set(replay) | set(self.positions):
-            r, live = replay.get(sym, Pos()), self.positions.get(sym, Pos())
-            if (r.qty, r.cost, r.entry_fees) != (live.qty, live.cost, live.entry_fees):
-                problems.append(f"{sym}: fills say {r.qty}/{r.cost}/{r.entry_fees}, "
-                                f"position says {live.qty}/{live.cost}/{live.entry_fees}")
-            if r.lifecycle_id != live.lifecycle_id:
-                problems.append(f"{sym}: live lifecycle {live.lifecycle_id!r}, fills say {r.lifecycle_id!r}")
-            if live.qty == 0 and live.entry_fees != 0:
-                problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
-            if self.ledger.balance(asset(sym)) != live.cost:
-                problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
-        problems.extend(self._journal_problems(replay, cash, buy_fees + sell_fees, allocated, pnl_fills))
-        return problems
+        return replay, cash, buy_fees, sell_fees, allocated, pnl_fills
 
-    def _journal_problems(self, replay: dict[str, Pos], cash: Decimal, fees: Decimal, allocated: Decimal,
-                          pnl: Decimal) -> list[str]:
+    def _fill_shape_problem(self) -> bool:
+        """True when some fill has a value the numeric policy would not refuse (it checks grids and bounds, not sense):
+        a zero or negative quantity or price, a negative or non-finite fee, a wrong type, an unknown side."""
+        def number(x: object, *, positive: bool) -> bool:
+            return isinstance(x, Decimal) and x.is_finite() and (x > 0 if positive else x >= 0)
+
+        def text(x: object) -> bool:
+            return isinstance(x, str) and x != ""
+        return any(not (text(f.fill_id) and text(f.order_id) and text(f.symbol) and isinstance(f.side, Side)
+                        and number(f.qty, positive=True) and number(f.price, positive=True)
+                        and number(f.fee, positive=False)) for f in self.fills)
+
+    def _journal_problems(self, fill_totals: tuple[dict[str, Pos], Decimal, Decimal, Decimal, Decimal] | None
+                          ) -> list[str]:
         """Independent journal replay and its cross-checks. Fixed messages only (no ids, memo text or amounts).
         Identity checks always run; economic comparisons run only when the journal itself verified. Read-only."""
         out: list[str] = []
@@ -779,7 +815,9 @@ class PaperExchange:
         out.extend(f"journal: {p}" for p in state.problems)
         seen: dict[str, Fill] = {}
         for f in self.fills:  # the fill list is checked on its own: a repeated id is never a second economic event
-            if f.fill_id in seen:
+            if not isinstance(f.fill_id, str):
+                out.append("fills: invalid_fill_identity")
+            elif f.fill_id in seen:
                 out.append("fills: duplicate_fill_id" if seen[f.fill_id] == f else "fills: conflicting_fill_id")
             else:
                 seen[f.fill_id] = f
@@ -796,23 +834,28 @@ class PaperExchange:
         if not state.verified:
             out.append("journal: economic comparison skipped, journal not verified")
             return out
-        for fid, f in seen.items():
+        for fid, f in (seen.items() if fill_totals is not None else ()):  # fill values are used only when trusted
             m = dict(entries[fid].meta) if fid in entries else {}
             if fid in entries and (m["order_id"], m["symbol"], m["side"], m["qty"], m["price"], m["fee"]) != (
                     f.order_id, f.symbol, str(f.side), canonical_text(f.qty), canonical_text(f.price),
                     canonical_text(f.fee)):
                 out.append("journal: entry and fill disagree")
         ledger_pnl = -self.ledger.balance(REALIZED)  # profit is a credit
+        replay, cash, fees, allocated, pnl = fill_totals if fill_totals is not None else ({}, ZERO, ZERO, ZERO, ZERO)
+        trusted = fill_totals is not None  # fill-derived numbers are compared only when the fill replay completed
         for label, journal, others in (
-                ("cash", state.cash, (("ledger", self.cash), ("fills", cash))),
-                ("fees", state.total_fees, (("ledger", self.ledger.balance(FEES)), ("fills", fees))),
-                ("realized pnl", state.realized_pnl, (("ledger", ledger_pnl), ("fills", pnl))),
-                ("allocated entry fees", state.allocated_entry_fees, (("fills", allocated),))):
+                ("cash", state.cash, (("ledger", self.cash),) + ((("fills", cash),) if trusted else ())),
+                ("fees", state.total_fees, (("ledger", self.ledger.balance(FEES)),)
+                 + ((("fills", fees),) if trusted else ())),
+                ("realized pnl", state.realized_pnl,
+                 (("ledger", ledger_pnl),) + ((("fills", pnl),) if trusted else ())),
+                ("allocated entry fees", state.allocated_entry_fees, (("fills", allocated),) if trusted else ())):
             out.extend(f"journal vs {src}: {label}" for src, value in others if value != journal)
         jpos = {p.symbol: (p.qty, p.cost, p.entry_fee_pool, p.lifecycle_id) for p in state.positions}
+        tables = ((("fills", replay),) if trusted else ()) + (("live", self.positions),)
         for sym in set(jpos) | set(replay) | set(self.positions):
             j = jpos.get(sym, (ZERO, ZERO, ZERO, ""))
-            for src, table in (("fills", replay), ("live", self.positions)):
+            for src, table in tables:
                 p = table.get(sym, Pos())
                 if (p.qty, p.cost, p.entry_fees, p.lifecycle_id) != j:
                     out.append(f"journal vs {src}: position")

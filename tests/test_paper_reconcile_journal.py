@@ -140,3 +140,145 @@ def test_tampered_fill_quantity_and_fee_show_up_against_the_journal(cfg):
     ex = history(cfg)
     ex.fills[0] = replace(ex.fills[0], fee=ex.fills[0].fee + 1)
     assert "journal vs fills: allocated entry fees" in ex.reconcile()
+
+
+# ---- corrupted fills: findings instead of exceptions (M5-G3-D-C-C-B) -----------------------------------------------
+import pytest  # noqa: E402
+
+from tradeplat.paper.exchange import Side  # noqa: E402
+from tradeplat.paper.numeric import NumericPolicy  # noqa: E402
+
+BAD = "fills: invalid_fill_values"
+FAILED = "fills: replay failed, invalid or inconsistent fill"
+
+
+def corrupt(ex, i=0, **kw):
+    ex.fills[i] = replace(ex.fills[i], **kw)
+    return ex.reconcile()
+
+
+def no_fill_economics(p):
+    return not any(x.startswith("journal vs fills") or x.startswith("journal: entry and fill") for x in p)
+
+
+@pytest.mark.parametrize("kw", [
+    dict(qty=D(0)), dict(qty=D(-1)), dict(price=D(0)), dict(price=D(-5)), dict(qty="0.01"), dict(price=D("NaN")),
+    dict(qty=D("Infinity")), dict(side="BUY"), dict(fee=D(-1)), dict(fee="1"), dict(fee=D("NaN")), dict(symbol=""),
+    dict(symbol=7), dict(order_id=None)])
+def test_nonsense_fill_values_are_reported_not_raised(cfg, kw):
+    ex = history(cfg)
+    p = corrupt(ex, **kw)
+    assert BAD in p and FAILED not in p and no_fill_economics(p)
+    assert not any("journal:" in x and "replay incomplete" in x for x in p)  # the journal itself is still clean
+
+
+def test_oversell_and_overflow_fail_the_replay_with_one_fixed_finding(cfg):
+    ex = history(cfg)
+    p = corrupt(ex, -1, qty=ex.fills[-1].qty + 1)
+    assert FAILED in p and BAD not in p and no_fill_economics(p)
+    ex = history(cfg)
+    assert FAILED in corrupt(ex, 0, price=D("1e30"))
+
+
+def test_journal_versus_ledger_and_live_still_run_when_the_journal_verified(cfg):
+    ex, _ = _held(cfg)
+    ex.fills[0] = replace(ex.fills[0], qty=D(-1))
+    ex.positions["BTCUSDT"].qty += 1  # live disagrees with the (verified) journal
+    p = ex.reconcile()
+    assert BAD in p and "journal vs live: position" in p and "journal vs fills: position" not in p
+
+
+def test_structure_is_still_matched_when_fills_are_corrupt(cfg):
+    ex = history(cfg)
+    del ex.ledger.entries[1]
+    p = corrupt(ex, 0, qty=D(0))
+    assert BAD in p and "journal: fill without entry" in p
+    ex = history(cfg)
+    ex.fills[0] = replace(ex.fills[0], qty=D(0))
+    ex.fills.append(ex.fills[0])
+    assert "fills: duplicate_fill_id" in ex.reconcile()
+    ex = history(cfg)
+    ex.fills[0] = replace(ex.fills[0], fill_id=5)
+    p = ex.reconcile()
+    assert "fills: invalid_fill_identity" in p and BAD in p
+
+
+def test_both_histories_corrupt(cfg):
+    ex = history(cfg)
+    ex.ledger.entries[1] = replace(ex.ledger.entries[1], meta=())
+    p = corrupt(ex, 0, qty=D(0))
+    assert BAD in p and has(p, "journal: missing_provenance@1") and no_fill_economics(p)
+
+
+def test_corrupt_fill_findings_are_fixed_text_and_state_is_untouched(cfg):
+    ex = history(cfg)
+    ex.fills[0] = replace(ex.fills[0], qty=D("-7.77"), price=D("123456.789"))
+    before = (list(ex.ledger.entries), list(ex.fills), {k: vars(v).copy() for k, v in ex.positions.items()}, ex.cash)
+    p = ex.reconcile()
+    assert (list(ex.ledger.entries), list(ex.fills), {k: vars(v).copy() for k, v in ex.positions.items()},
+            ex.cash) == before
+    text = "\n".join(x for x in p if x.startswith("fills:"))
+    assert "7.77" not in text and "123456" not in text and ex.fills[0].fill_id not in text
+
+
+@pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
+def test_unexpected_exceptions_still_propagate(cfg, monkeypatch, exc):
+    ex = history(cfg)
+
+    def boom(*a, **k):
+        raise exc("x")
+    monkeypatch.setattr(NumericPolicy, "removed_cost", boom)
+    with pytest.raises(exc):
+        ex.reconcile()
+
+
+def test_a_valid_side_enum_value_is_accepted(cfg):
+    assert Side.BUY in (f.side for f in history(cfg).fills) and history(cfg).reconcile() == []
+
+
+def test_only_a_numeric_error_from_the_fill_replay_is_turned_into_a_finding(cfg, monkeypatch):
+    ex = history(cfg)
+
+    def boom(problems):
+        raise RuntimeError("programming error")
+    monkeypatch.setattr(ex, "_replay_fills", boom)
+    with pytest.raises(RuntimeError):
+        ex.reconcile()
+
+
+def test_live_state_checks_survive_a_failed_fill_replay(cfg):
+    ex, _ = _held(cfg)
+    ex.fills[0] = replace(ex.fills[0], qty=D(0))
+    ex.positions["BTCUSDT"].cost += 5  # the ledger asset balance no longer equals the live cost
+    p = ex.reconcile()
+    assert BAD in p and any("ledger asset" in x for x in p)
+
+
+@pytest.mark.parametrize("kw", [dict(fill_id=""), dict(order_id=""), dict(symbol=""), dict(fill_id=None),
+                                dict(order_id=3), dict(symbol=b"BTC")])
+def test_identity_fields_must_be_nonempty_strings(cfg, kw):
+    ex = history(cfg)
+    p = corrupt(ex, **kw)
+    assert BAD in p or "fills: invalid_fill_identity" in p
+    assert FAILED not in p and no_fill_economics(p)
+
+
+def test_duplicate_malformed_identities_are_reported_without_exceptions(cfg):
+    ex = history(cfg)
+    ex.fills[0] = replace(ex.fills[0], fill_id="")
+    ex.fills.append(ex.fills[0])
+    p = ex.reconcile()
+    assert BAD in p and "fills: duplicate_fill_id" in p
+
+
+def test_malformed_fills_never_reach_the_replay_but_a_valid_oversell_does(cfg, monkeypatch):
+    ex = history(cfg)
+    called = []
+    real = ex._replay_fills
+    monkeypatch.setattr(ex, "_replay_fills", lambda problems: called.append(1) or real(problems))
+    corrupt(ex, order_id="")
+    assert called == []
+    ex = history(cfg)
+    real = ex._replay_fills
+    monkeypatch.setattr(ex, "_replay_fills", lambda problems: called.append(2) or real(problems))
+    assert FAILED in corrupt(ex, -1, qty=ex.fills[-1].qty + 1) and called == [2]
