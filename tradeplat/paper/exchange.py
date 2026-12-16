@@ -28,6 +28,7 @@ from tradeplat.paper.events import (
 )
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
 from tradeplat.paper.gaps import BarGap, detect_gap
+from tradeplat.paper.journal_meta import deposit_meta, fill_meta
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
 from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
 from tradeplat.trading.risk import evaluate
@@ -100,6 +101,10 @@ class Submission:
     at: datetime
 
 
+class LifecycleError(ValueError):
+    """A fill does not belong to the lifecycle the position holds. Fixed text; the whole bar is rolled back."""
+
+
 class AccountingIntegrityError(ValueError):
     """The ledger and the fills disagree, or an exit cannot be tied to its entry: no accounting claim is made.
     `code` is a fixed identifier (never free text), the only thing a ReportingFailure keeps about it."""
@@ -136,6 +141,7 @@ class Pos:
     qty: Decimal = ZERO
     cost: Decimal = ZERO  # gross cost of what is held (fees are separate ledger lines)
     entry_fees: Decimal = ZERO  # entry fees posted for what is still held: an attribution, never a second posting
+    lifecycle_id: str = ""  # held lifecycle (entry order id); empty when flat; a projection
 
 
 @dataclass
@@ -171,7 +177,8 @@ class PaperExchange:
     def __post_init__(self) -> None:
         self.policy.check_initial_cash(self.initial_cash)
         self.ledger.post(Entry("deposit:initial", self.now, "initial balance",
-                               (Line(CASH, debit=self.initial_cash), Line(CAPITAL, credit=self.initial_cash))))
+                               (Line(CASH, debit=self.initial_cash), Line(CAPITAL, credit=self.initial_cash)),
+                               deposit_meta(amount=self.initial_cash, policy_fingerprint=self.policy.fingerprint)))
         self._peak = self.initial_cash
         self._policy_fp = self.policy.fingerprint
 
@@ -466,7 +473,7 @@ class PaperExchange:
         """Capture everything a bar can change and return an undo. Restores IN PLACE, so Order/Pos objects that callers
         hold stay the live objects (no swapping for copies). Only on_bar mutates these between snapshot and undo."""
         orders = [(o, dict(vars(o))) for o in self.orders.values()]
-        positions = {k: (v, v.qty, v.cost, v.entry_fees) for k, v in self.positions.items()}
+        positions = {k: (v, v.qty, v.cost, v.entry_fees, v.lifecycle_id) for k, v in self.positions.items()}
         budget_keys = set(self._fill_budgets)
         n_entries, n_fills, n_events = len(self.ledger.entries), len(self.fills), len(self.risk_events)
         n_failures, n_gaps = len(self.reporting_failures), len(self._bar_gaps)
@@ -475,8 +482,8 @@ class PaperExchange:
             for o, state in orders:
                 vars(o).update(state)
             self.positions.clear()
-            for k, (v, qty, cost, fees) in positions.items():
-                v.qty, v.cost, v.entry_fees = qty, cost, fees
+            for k, (v, qty, cost, fees, life) in positions.items():
+                v.qty, v.cost, v.entry_fees, v.lifecycle_id = qty, cost, fees, life
                 self.positions[k] = v
             for key in set(self._fill_budgets) - budget_keys:  # exactly the keys this bar added
                 del self._fill_budgets[key]
@@ -645,6 +652,19 @@ class PaperExchange:
         gross = pol.gross(o.side, qty, price)
         fee = pol.fee(gross, fee_rate)
         lines: tuple[Line, ...]
+        removed: Decimal | None = None
+        allocated: Decimal | None = None
+        if o.side is Side.BUY:  # lifecycle: a BUY from flat opens it, a further BUY must belong to the held one
+            if pos.qty == 0 and pos.lifecycle_id == "":
+                life = o.order_id
+            elif pos.qty > 0 and pos.lifecycle_id == o.order_id:
+                life = pos.lifecycle_id
+            else:
+                raise LifecycleError("entry fill does not belong to the held lifecycle")
+        elif pos.qty > 0 and pos.lifecycle_id and (o.parent_id is None or o.parent_id == pos.lifecycle_id):
+            life = pos.lifecycle_id  # exits never infer it from the symbol
+        else:
+            raise LifecycleError("exit fill does not belong to the held lifecycle")
         if o.side is Side.BUY:
             new_qty, new_cost = pos.qty + qty, pol.check_amount(pos.cost + gross, "position cost")
             new_fees = pol.check_amount(pos.entry_fees + fee, "entry fee pool")
@@ -656,15 +676,20 @@ class PaperExchange:
         else:
             removed = pol.removed_cost(pos.cost, qty, pos.qty)
             new_qty, new_cost = pos.qty - qty, pos.cost - removed
-            new_fees = pol.split_entry_fee(pos.entry_fees, qty, pos.qty)[1]  # what the part still held carries
+            allocated, new_fees = pol.split_entry_fee(pos.entry_fees, qty, pos.qty)  # the exited share; what stays held
             pnl = gross - removed
             lines = (Line(CASH, debit=gross - fee), Line(FEES, debit=fee), Line(asset(o.symbol), credit=removed),
                      Line(REALIZED, debit=-pnl if pnl < 0 else ZERO, credit=pnl if pnl > 0 else ZERO))
             lines = tuple(x for x in lines if x.debit or x.credit)
         pol.check_amount(self.cash + sum((x.debit - x.credit for x in lines if x.account == CASH), ZERO), "cash")
-        if not self.ledger.post(Entry(fill_id, bar.close_time, f"{o.side} {qty} {o.symbol} @ {price}", lines)):
+        meta = fill_meta(fill_id=fill_id, order_id=o.order_id, lifecycle_id=life, symbol=o.symbol, side=str(o.side),
+                         qty=qty, price=price, gross=gross, fee=fee, bar_key=bar.key,
+                         policy_fingerprint=pol.fingerprint, removed_cost=removed,
+                         allocated_entry_fee=allocated)  # already-prepared amounts, no new rounding
+        if not self.ledger.post(Entry(fill_id, bar.close_time, f"{o.side} {qty} {o.symbol} @ {price}", lines, meta)):
             return None  # this fill was already applied
         pos.qty, pos.cost, pos.entry_fees = new_qty, new_cost, new_fees  # commit: nothing below can fail
+        pos.lifecycle_id = life if new_qty > 0 else ""  # the journal kept it; the live position forgets it when flat
         o.filled_qty += qty
         o.status = Status.FILLED if o.remaining <= 0 or o.remaining < o.step_size else Status.PARTIALLY_FILLED
         fill = Fill(fill_id, o.order_id, o.symbol, o.side, qty, price, fee, bar.close_time)
@@ -700,6 +725,8 @@ class PaperExchange:
             if f.fee != self.policy.fee(gross, self.cfg.taker_fee_rate):
                 problems.append(f"{f.fill_id}: fee {f.fee} does not match the policy")
             if f.side is Side.BUY:
+                if p.qty == 0:
+                    p.lifecycle_id = f.order_id  # a BUY from flat opens the lifecycle named by its entry order
                 p.qty, p.cost, cash = p.qty + f.qty, p.cost + gross, cash - gross - f.fee
                 p.entry_fees, buy_fees = p.entry_fees + f.fee, buy_fees + f.fee
                 life = self._lifecycles.get(f.order_id)
@@ -715,6 +742,8 @@ class PaperExchange:
                 if parent is not None and parent not in self._lifecycles:
                     problems.append(f"{f.fill_id}: exit of an unknown lifecycle {parent}")
                 p.qty, p.cost, cash = p.qty - f.qty, p.cost - removed, cash + gross - f.fee
+                if p.qty == 0:
+                    p.lifecycle_id = ""
         if cash != self.cash:
             problems.append(f"cash: fills say {cash}, ledger says {self.cash}")
         if self.ledger.balance(FEES) != buy_fees + sell_fees:
@@ -730,6 +759,8 @@ class PaperExchange:
             if (r.qty, r.cost, r.entry_fees) != (live.qty, live.cost, live.entry_fees):
                 problems.append(f"{sym}: fills say {r.qty}/{r.cost}/{r.entry_fees}, "
                                 f"position says {live.qty}/{live.cost}/{live.entry_fees}")
+            if r.lifecycle_id != live.lifecycle_id:
+                problems.append(f"{sym}: live lifecycle {live.lifecycle_id!r}, fills say {r.lifecycle_id!r}")
             if live.qty == 0 and live.entry_fees != 0:
                 problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
             if self.ledger.balance(asset(sym)) != live.cost:
