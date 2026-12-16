@@ -67,15 +67,18 @@ def test_posted_cash_legs_equal_an_independent_fraction_calculation(cfg):
     assert ex.reconcile() == []
 
 
-def test_a_one_digit_context_stays_internally_consistent(cfg):
-    """Fill PRICING and sizing (fills.py) still read the ambient context (tracked for G4-B-C1-F), so a one-digit context
-    may size or price the fills differently; whatever is posted is exact and reconciles."""
+# precision 1 is excluded on purpose: the execution-time RISK check (valuation arithmetic, G4-B-D) still reads the
+# ambient context and refuses the entry there (stop_risk_exceeds_budget); fills.py itself is exact at any precision.
+@pytest.mark.parametrize(("prec", "rounding"), [(2, ROUND_DOWN), *CONTEXTS])
+def test_even_a_two_digit_context_gives_the_same_bars(cfg, prec, rounding):
+    ref, _ = _setup(cfg)
+    stop_scenario_bars(ref)
     ex, _ = _setup(cfg)
     with localcontext() as ctx:
-        ctx.prec, ctx.rounding = 1, ROUND_UP
+        ctx.prec, ctx.rounding = prec, rounding
         stop_scenario_bars(ex)
         assert ex.reconcile() == []
-    assert ex.ledger.is_balanced()  # (a one-digit context may even size the order to nothing: floor_qty, fills.py)
+    assert state(ex) == state(ref) and ex.fills[-1].side is Side.SELL
 
 
 def test_exact_helpers_add_and_subtract_without_rounding_or_context():
@@ -143,8 +146,7 @@ def test_partial_fills_accumulate_exactly_under_any_ambient_context(cfg, prec, r
     ref = _partial_scenario(cfg, close=close)
     ex = _partial_scenario(cfg, (prec, rounding), close=close)  # reconcile() inside checks every sum independently
     assert len(ex.fills) == (4 if close else 2)
-    if prec >= 28:  # a coarser context also changes the fill PRICES (fills.py, G4-B-C1-F), so the bars would differ
-        assert state(ex) == state(ref)
+    assert state(ex) == state(ref)  # prices, quantities, lines, meta, positions, orders and cash: the whole bar
 
 
 def test_a_fill_value_the_exact_arithmetic_refuses_is_a_fixed_finding_not_a_crash(cfg):
@@ -178,3 +180,42 @@ def test_quantities_and_filled_quantity_are_summed_exactly(cfg, prec, rounding):
     with localcontext() as ctx:
         ctx.prec, ctx.rounding = prec, rounding
         assert order.remaining == D("0.99753086")
+
+
+def test_a_participation_cap_that_rounds_up_in_decimal_must_not_buy_an_extra_step(cfg):
+    """Cap = 0.1 x volume = 0.0049999, below five steps of 0.001; a rounding context would read 0.00500."""
+    from tests.conftest import NOW, proposal_dict
+    from tests.test_paper_numeric import POL, _market
+    from tradeplat.core.schemas import TradeProposal
+    from tradeplat.paper.exchange import PaperExchange
+    from tradeplat.paper.fills import OrderType
+
+    def run(context):
+        ex = PaperExchange(cfg, D(10_000), NOW, POL)
+        ex.submit_entry(TradeProposal(**proposal_dict(proposed_position_size="0.010", proposed_take_profit="130000")),
+                        _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
+        with localcontext() as ctx:
+            if context:
+                ctx.prec, ctx.rounding = context
+            ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.049999"))
+        return ex
+
+    for context in (None, (3, ROUND_UP), (2, ROUND_CEILING)):
+        ex = run(context)
+        assert [f.qty for f in ex.fills] == [D("0.004")], context
+
+
+def test_an_exit_never_sells_more_than_its_own_remaining_quantity(cfg):
+    from dataclasses import replace
+
+    from tradeplat.paper.fills import OrderType as OT
+
+    ex, entry = _setup(cfg)
+    ex.on_bar(_bar(0, *ENTRY_BAR))
+    held = ex.positions["BTCUSDT"].qty
+    stop = next(o for o in ex.orders.values() if o.parent_id == entry.order_id and o.kind is OT.STOP_LOSS)
+    half = held / 2
+    ex.orders[stop.order_id] = replace(stop, qty=half)  # an exit that covers only part of the position
+    ex.on_bar(_bar(1, *STOP_GAP))
+    sold = [f for f in ex.fills if f.side is Side.SELL]
+    assert [f.qty for f in sold] == [half] and ex.positions["BTCUSDT"].qty == held - half

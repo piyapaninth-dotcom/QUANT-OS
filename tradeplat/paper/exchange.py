@@ -27,7 +27,7 @@ from tradeplat.paper.events import (
     record,
 )
 from tradeplat.paper.exact_units import ExactArithmeticError, add, sub, total
-from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
+from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_to_step
 from tradeplat.paper.gaps import BarGap, detect_gap
 from tradeplat.paper.journal_meta import deposit_meta, fill_meta
 from tradeplat.paper.journal_replay import replay_journal
@@ -502,7 +502,7 @@ class PaperExchange:
     def _run_bar(self, bar: Bar) -> list[Fill]:
         if self.entries_blocked:  # a halt (also a numeric one) or an integrity block: nothing may buy
             self._cancel_and_report(bar.close_time, bar.key, "entries_blocked_at_bar_start")
-        capacity = bar.volume * self.participation
+        capacity = Fraction(bar.volume) * Fraction(self.participation)  # exact: the cap need not sit on a step
         out: list[Fill] = []
         todo = sorted((o for o in self.orders.values() if o.symbol == bar.symbol and o.status in LIVE),
                       key=lambda o: (PRIORITY[o.kind], o.created_at, o.order_id))
@@ -522,7 +522,8 @@ class PaperExchange:
             slips = o.kind in (OrderType.MARKET, OrderType.STOP_LOSS)
             price = self.policy.fill_price(o.side, raw, self.cfg.slippage_bps, o.tick_size, slips)
             pos = self.positions.setdefault(o.symbol, Pos())
-            qty = floor_qty(min(o.remaining, capacity, pos.qty if o.side is Side.SELL else o.remaining), o.step_size)
+            wanted = Fraction(pos.qty if o.side is Side.SELL else o.remaining)
+            qty = floor_to_step(min(Fraction(o.remaining), capacity, wanted), o.step_size)
             if qty <= 0:
                 continue
             refused, budget = self._entry_violations(o, qty, price, bar) if o.side is Side.BUY else ([], ZERO)
@@ -538,7 +539,7 @@ class PaperExchange:
             if f is not None and o.kind is OrderType.STOP_LOSS:
                 self._record_stop_gap_loss(o, bar, f)
             if f is not None:
-                capacity -= qty
+                capacity -= Fraction(qty)
                 out.append(f)
         return out
 
