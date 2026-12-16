@@ -6,15 +6,18 @@ and the HTTP API are a later slice. Documented limits: OHLCV fill model (see fil
 notional is checked on the order, not on each partial fill.
 """
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from fractions import Fraction
+from typing import Any
 
 from tradeplat.core.config import RiskConfig, TradingMode
 from tradeplat.core.decimals import canonical_text
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, Position, RiskDecision, TradeProposal
+from tradeplat.core.timeframes import Timeframe
+from tradeplat.paper.bars import BarConflictError, BarError, BarOrderError, identify
 from tradeplat.paper.events import (
     ContractError,
     EventType,
@@ -154,7 +157,9 @@ class PaperExchange:
     _fill_budgets: dict[str, Decimal] = field(default_factory=dict)  # BUY fill id -> budget that authorized it
     halted: bool = False
     _seen_trades: set[str] = field(default_factory=set)
-    _bars: set[str] = field(default_factory=set)
+    _bars: dict[str, str] = field(default_factory=dict)  # committed bar key -> content fingerprint
+    _checkpoint: dict[tuple[str, str], datetime] = field(default_factory=dict)  # (symbol, timeframe) -> last open (UTC)
+    _bound_timeframe: dict[str, str] = field(default_factory=dict)  # symbol -> the one timeframe it has been fed
     _peak: Decimal = ZERO
     _marks: dict[str, Decimal] = field(default_factory=dict)  # last closed-bar price per symbol
     _policy_fp: str = ""  # policy identity at creation; reconcile refuses a different one
@@ -385,26 +390,58 @@ class PaperExchange:
 
     # ---- simulation ------------------------------------------------------------------------------------------
     def on_bar(self, bar: Bar) -> list[Fill]:
-        """Apply one CLOSED bar. Replaying the same bar changes nothing."""
+        """Apply one CLOSED bar. The bar is validated and given its canonical UTC identity first; a replay of a
+        committed bar changes nothing, a conflicting replay, an older unseen bar or another timeframe is refused, all
+        before anything is touched. Identity, checkpoint, binding and mark are published only when the whole bar
+        succeeded, inside the same rollback boundary."""
         if not bar.closed:
             raise ValueError("an open candle cannot fill orders")
-        if bar.key in self._bars:
+        ident = identify(bar)  # BarError: nothing exists yet, nothing was mutated
+        if (known := self._bars.get(ident.key)) is not None:
+            if known != ident.fingerprint:
+                raise BarConflictError("bar key was already committed with different content")
             return []
+        tf = Timeframe(bar.timeframe).value
+        if self._bound_timeframe.get(bar.symbol, tf) != tf:
+            raise BarOrderError("bar timeframe differs from the one this symbol has been fed")
+        stream, opened = (bar.symbol, tf), bar.open_time.astimezone(UTC)
+        if (last := self._checkpoint.get(stream)) is not None and opened < last:
+            raise BarOrderError("bar is older than the last committed bar of its stream")
+        bar = replace(bar, timeframe=tf, open_time=opened, close_time=bar.close_time.astimezone(UTC))  # caller's kept
+        if bar.key != ident.key:
+            raise BarError("bar identity is inconsistent")
+        prev_checkpoint = self._checkpoint.get(stream)
+        prev_bound = self._bound_timeframe.get(bar.symbol)
+        prev_mark = self._marks.get(bar.symbol)
         restore = self._snapshot()
-        self._bars.add(bar.key)
         try:
             fills = self._run_bar(bar)
-            self._marks[bar.symbol] = bar.close
+            self._marks[bar.symbol] = bar.close  # publication: any of these four writes may fail, all are undone below
+            self._bars[ident.key] = ident.fingerprint
+            self._checkpoint[stream] = opened
+            self._bound_timeframe[bar.symbol] = tf
             return fills
         except BaseException as exc:
             # whole-bar rollback: a failure after fill A and before fill B must not leave A applied
             restore()
-            self._bars.discard(bar.key)
+            self._bars.pop(ident.key, None)  # it was unknown on entry
+            self._put_back(self._checkpoint, stream, prev_checkpoint)
+            self._put_back(self._bound_timeframe, bar.symbol, prev_bound)
+            self._put_back(self._marks, bar.symbol, prev_mark)
             if isinstance(exc, NumericError):
                 self.halted = True  # fail closed: no new entries until an operator resumes
                 self._cancel_and_report(bar.close_time, bar.key, "numeric_halt")
                 self._record_numeric_halt(bar)
             raise
+
+    @staticmethod
+    def _put_back(table: dict[Any, Any], key: Any, old: Any) -> None:
+        """Return one registry entry to what it was (absent stays absent). Touches the table only if the write really
+        happened, so a table that refused the write is not asked to take a second one."""
+        if old is None:
+            table.pop(key, None)
+        elif table.get(key) != old:
+            table[key] = old
 
     def _snapshot(self) -> Callable[[], None]:
         """Capture everything a bar can change and return an undo. Restores IN PLACE, so Order/Pos objects that callers
