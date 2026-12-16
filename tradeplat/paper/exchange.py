@@ -29,6 +29,7 @@ from tradeplat.paper.events import (
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
 from tradeplat.paper.gaps import BarGap, detect_gap
 from tradeplat.paper.journal_meta import deposit_meta, fill_meta
+from tradeplat.paper.journal_replay import replay_journal
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
 from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
 from tradeplat.trading.risk import evaluate
@@ -718,7 +719,7 @@ class PaperExchange:
             problems.append("ledger does not balance")
         replay: dict[str, Pos] = {}
         cash = self.initial_cash
-        buy_fees = sell_fees = allocated = ZERO
+        buy_fees = sell_fees = allocated = pnl_fills = ZERO
         for f in self.fills:
             p = replay.setdefault(f.symbol, Pos())
             gross = self.policy.gross(f.side, f.qty, f.price)
@@ -738,6 +739,7 @@ class PaperExchange:
                 removed = self.policy.removed_cost(p.cost, f.qty, p.qty)
                 share, p.entry_fees = self.policy.split_entry_fee(p.entry_fees, f.qty, p.qty)
                 allocated, sell_fees = allocated + share, sell_fees + f.fee
+                pnl_fills += gross - removed  # gross realized: proceeds minus removed cost, fees are separate
                 parent = self.orders[f.order_id].parent_id if f.order_id in self.orders else None
                 if parent is not None and parent not in self._lifecycles:
                     problems.append(f"{f.fill_id}: exit of an unknown lifecycle {parent}")
@@ -765,4 +767,53 @@ class PaperExchange:
                 problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
             if self.ledger.balance(asset(sym)) != live.cost:
                 problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
+        problems.extend(self._journal_problems(replay, cash, buy_fees + sell_fees, allocated, pnl_fills))
         return problems
+
+    def _journal_problems(self, replay: dict[str, Pos], cash: Decimal, fees: Decimal, allocated: Decimal,
+                          pnl: Decimal) -> list[str]:
+        """Independent journal replay and its cross-checks. Fixed messages only (no ids, memo text or amounts).
+        Identity checks always run; economic comparisons run only when the journal itself verified. Read-only."""
+        out: list[str] = []
+        state = replay_journal(self.ledger.entries, self.policy, self.cfg.taker_fee_rate)
+        out.extend(f"journal: {p}" for p in state.problems)
+        seen: dict[str, Fill] = {}
+        for f in self.fills:  # the fill list is checked on its own: a repeated id is never a second economic event
+            if f.fill_id in seen:
+                out.append("fills: duplicate_fill_id" if seen[f.fill_id] == f else "fills: conflicting_fill_id")
+            else:
+                seen[f.fill_id] = f
+        entries: dict[str, Entry] = {}
+        for e in self.ledger.entries:
+            if e.entry_id != "deposit:initial":
+                entries.setdefault(e.entry_id, e)
+        if set(seen) - set(entries):
+            out.append("journal: fill without entry")
+        if set(entries) - set(seen):
+            out.append("journal: entry without fill")
+        elif set(entries) == set(seen) and list(entries) != list(seen):
+            out.append("journal: entry order differs from fill order")
+        if not state.verified:
+            out.append("journal: economic comparison skipped, journal not verified")
+            return out
+        for fid, f in seen.items():
+            m = dict(entries[fid].meta) if fid in entries else {}
+            if fid in entries and (m["order_id"], m["symbol"], m["side"], m["qty"], m["price"], m["fee"]) != (
+                    f.order_id, f.symbol, str(f.side), canonical_text(f.qty), canonical_text(f.price),
+                    canonical_text(f.fee)):
+                out.append("journal: entry and fill disagree")
+        ledger_pnl = -self.ledger.balance(REALIZED)  # profit is a credit
+        for label, journal, others in (
+                ("cash", state.cash, (("ledger", self.cash), ("fills", cash))),
+                ("fees", state.total_fees, (("ledger", self.ledger.balance(FEES)), ("fills", fees))),
+                ("realized pnl", state.realized_pnl, (("ledger", ledger_pnl), ("fills", pnl))),
+                ("allocated entry fees", state.allocated_entry_fees, (("fills", allocated),))):
+            out.extend(f"journal vs {src}: {label}" for src, value in others if value != journal)
+        jpos = {p.symbol: (p.qty, p.cost, p.entry_fee_pool, p.lifecycle_id) for p in state.positions}
+        for sym in set(jpos) | set(replay) | set(self.positions):
+            j = jpos.get(sym, (ZERO, ZERO, ZERO, ""))
+            for src, table in (("fills", replay), ("live", self.positions)):
+                p = table.get(sym, Pos())
+                if (p.qty, p.cost, p.entry_fees, p.lifecycle_id) != j:
+                    out.append(f"journal vs {src}: position")
+        return out
