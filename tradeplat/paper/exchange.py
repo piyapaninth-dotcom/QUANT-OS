@@ -193,6 +193,10 @@ class PaperExchange:
             o.status = Status.CANCELED
         if o.side is Side.BUY and o.filled_qty == 0:  # nothing bought: its protective orders have nothing to protect
             self._cancel_children(o.order_id)
+        elif o.side is Side.BUY and o.status is Status.CANCELED:  # remainder dropped: exits now cover what was bought
+            for c in self.orders.values():
+                if c.parent_id == o.order_id and c.status in LIVE and c.filled_qty == 0:
+                    c.qty = o.filled_qty
 
     def close_position(self, symbol: str, now: datetime, step_size: Decimal) -> Order:
         """Market-sell the whole position next bar. Every live order for the symbol (entry remainders and protective
@@ -236,6 +240,7 @@ class PaperExchange:
             self._bars.discard(bar.key)
             if isinstance(exc, NumericError):
                 self.halted = True  # fail closed: no new entries until an operator resumes
+                self._cancel_pending_entries()
             raise
 
     def _snapshot(self) -> Callable[[], None]:
@@ -287,10 +292,26 @@ class PaperExchange:
                 self.cancel(o.order_id)  # the unfilled remainder is dropped for good; a new entry needs a new proposal
                 continue
             f = self._apply(o, qty, price, bar)
+            if f is not None and o.kind is OrderType.STOP_LOSS:
+                self._record_stop_gap_loss(o, bar)
             if f is not None:
                 capacity -= qty
                 out.append(f)
         return out
+
+    def _record_stop_gap_loss(self, stop: Order, bar: Bar) -> None:
+        """Record only (owner decision: no automatic halt): when a stop closes its trade and the realized loss,
+        fees included, is above the per-trade budget, note it. The exit itself is never blocked."""
+        if self.positions[stop.symbol].qty != 0 or stop.parent_id is None:
+            return
+        kids = {c.order_id for c in self.orders.values() if c.parent_id == stop.parent_id}
+        paid = sum((self.policy.gross(f.side, f.qty, f.price) + f.fee for f in self.fills
+                    if f.order_id == stop.parent_id and f.side is Side.BUY), ZERO)
+        got = sum((self.policy.gross(f.side, f.qty, f.price) - f.fee for f in self.fills
+                   if f.order_id in kids and f.side is Side.SELL), ZERO)
+        if paid - got > self.cash * self.cfg.max_risk_per_trade_pct / Decimal(100):
+            self.risk_events.append(RiskEvent(stop.parent_id, bar.close_time, ("stop_gap_loss_exceeds_budget",),
+                                              "execution", bar.key))
 
     def _entry_violations(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> list[str]:
         """Re-run the shared M4 portfolio rules for THIS fill: actual rounded price, the combined resulting position,
@@ -299,10 +320,14 @@ class PaperExchange:
         pos = self.positions[o.symbol]
         gross = pol.gross(Side.BUY, qty, price)
         fee = pol.fee(gross, cfg.taker_fee_rate)
-        everyone, others = [], []
+        everyone, others, unmarked = [], [], []
         for sym, p in self.positions.items():
             if p.qty > 0:
-                value = p.qty * (price if sym == o.symbol else self._marks.get(sym, p.cost / p.qty))
+                mark = price if sym == o.symbol else self._marks.get(sym)
+                if mark is None:  # never guess another symbol's value from its cost
+                    unmarked.append(f"missing_mark:{sym}")
+                    continue
+                value = p.qty * mark
                 entry = Position(symbol=sym, notional=value, unrealized_pnl=value - p.cost)
                 everyone.append(entry)
                 if sym != o.symbol:
@@ -319,7 +344,7 @@ class PaperExchange:
         pf_others = PortfolioSnapshot(**common, positions=others)
         stop = next((c for c in self.orders.values()
                      if c.parent_id == o.order_id and c.kind is OrderType.STOP_LOSS), None)
-        v = cash_violations(gross + fee, free)
+        v = unmarked + cash_violations(gross + fee, free)
         v += exposure_violations(o.symbol, (pos.qty + qty) * price, pf_others, cfg)
         v += loss_limit_violations(pf_all, cfg)
         if stop is None or stop.price is None:

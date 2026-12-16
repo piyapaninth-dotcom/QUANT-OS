@@ -275,9 +275,9 @@ def test_numeric_halt_cancels_the_pending_entry_on_the_next_bar(cfg):
     ex, order = _setup(cfg, tiny)
     with pytest.raises(NumericError):
         ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
-    assert ex.halted and order.status.value == "OPEN"  # rolled back; cancelled only when the next bar runs
+    assert ex.halted and order.status.value == "CANCELED"  # rolled back, then cancelled at once: no live entry
     ex.on_bar(_bar(1, "100500", "101000", "99900", "100800"))
-    assert order.status.value == "CANCELED" and not ex.fills
+    assert not ex.fills and not any(o.status.value == "OPEN" for o in ex.orders.values())
 
 
 def test_gap_open_entry_beyond_stop_risk_is_refused_and_recorded_once(cfg):
@@ -347,3 +347,69 @@ def test_continuation_fill_is_judged_on_the_combined_stop_risk(cfg):
     ex, order, held = _partial_then_gap(cfg, "0.010", "108000", "0.05")  # remainder alone loses ~46, under 50
     assert order.status.value == "CANCELED" and ex.positions["BTCUSDT"].qty == held
     assert ex.risk_events[-1].violations == ("stop_risk_exceeds_budget",)
+
+
+def test_stop_gap_loss_beyond_budget_is_recorded_but_the_exit_still_fills_and_nothing_halts(cfg):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))  # gaps far through the 99000 stop: loses ~100 vs budget ~50
+    assert ex.positions["BTCUSDT"].qty == 0 and not ex.halted
+    assert [e.violations for e in ex.risk_events] == [("stop_gap_loss_exceeds_budget",)]
+    assert ex.risk_events[0].stage == "execution"
+
+
+def test_a_stop_that_fills_within_budget_records_nothing(cfg):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "100000", "100100", "98900", "99000"))  # touches the stop: loss ~13, budget ~50
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.risk_events == []
+
+
+def test_cancelled_remainder_resizes_protective_exits_to_the_held_quantity(cfg):
+    ex, order = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800", v="0.03"))
+    held = ex.positions["BTCUSDT"].qty
+    assert 0 < held < order.qty and all(o.qty == order.qty for o in ex.orders.values())
+    ex.halt()
+    exits = [o for o in ex.orders.values() if o.side is Side.SELL]
+    assert exits and all(o.qty == held and o.status.value == "OPEN" for o in exits)
+
+
+def test_stop_gap_loss_is_recorded_once_when_the_trade_is_finally_closed(cfg):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    ex.on_bar(_bar(1, "90000", "90500", "88000", "89000", v="0.03"))  # volume cap: only part of the stop can fill
+    assert 0 < ex.positions["BTCUSDT"].qty and ex.risk_events == []  # still open: judged only when it is closed
+    ex.on_bar(_bar(2, "89000", "89500", "88000", "88500"))
+    assert ex.positions["BTCUSDT"].qty == 0 and len(ex.risk_events) == 1
+
+
+def _candidate(ex, order, bar):
+    from tradeplat.paper.exchange import Pos
+
+    ex.positions.setdefault(order.symbol, Pos())  # the bar loop does this before the check
+    price = D("100500")
+    return ex._entry_violations(order, order.qty, price, bar)  # noqa: SLF001
+
+
+def test_entry_is_refused_when_another_held_symbol_has_no_mark(cfg):
+    import tradeplat.paper.exchange as mod
+
+    ex, order = _setup(cfg)
+    ex.positions["ETHUSDT"] = mod.Pos(D(1), D(3000))  # held, but no closed bar has ever priced it
+    assert "missing_mark:ETHUSDT" in _candidate(ex, order, _bar(0, "100500", "101000", "99900", "100800"))
+    ex._marks["ETHUSDT"] = D(3000)  # noqa: SLF001
+    assert "missing_mark:ETHUSDT" not in _candidate(ex, order, _bar(0, "100500", "101000", "99900", "100800"))
+
+
+def test_cash_check_excludes_only_the_orders_own_reservation(cfg):
+    import tradeplat.paper.exchange as mod
+
+    ex, order = _setup(cfg)  # entry reserves ~1001 of 10000
+    bar = _bar(0, "100500", "101000", "99900", "100800")
+    other = mod.Order("o2", "ETHUSDT", Side.BUY, OrderType.LIMIT, D(1), D(3000), D("0.001"), D("0.1"), NOW, NOW,
+                      reserved_cash=D(8700))
+    ex.orders["o2"] = other  # someone else holds 8700: free = 10000 - 8700 = 1300 >= cost 1005
+    assert "insufficient_cash" not in _candidate(ex, order, bar)  # counting its own reservation too would refuse
+    other.reserved_cash = D(9200)  # free = 800 < cost
+    assert "insufficient_cash" in _candidate(ex, order, bar)
