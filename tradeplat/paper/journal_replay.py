@@ -15,9 +15,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 
+from tradeplat.paper.exact_units import ExactArithmeticError, to_units
 from tradeplat.paper.fills import Side
 from tradeplat.paper.journal_meta import JOURNAL_SCHEMA, JournalMetaError, validate_meta
-from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, asset
+from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Line, asset
 from tradeplat.paper.numeric import NumericError, NumericPolicy
 
 ZERO = Decimal(0)
@@ -66,6 +67,21 @@ def _expected_lines(side: Side, symbol: str, gross: Decimal, fee: Decimal, remov
     return {k: v for k, v in out.items() if v}
 
 
+def _amounts_valid(e: Entry) -> bool:
+    """Every stored line is a Line of a named account with exact, representable, non-negative one-sided amounts. Checked
+    before any arithmetic, so a malformed line is a finding even when another malformed line would cancel it."""
+    for x in e.lines:
+        if not isinstance(x, Line) or not isinstance(x.account, str):
+            return False
+        try:
+            debit, credit = to_units(x.debit), to_units(x.credit)
+        except ExactArithmeticError:
+            return False
+        if debit < 0 or credit < 0 or (debit and credit):
+            return False
+    return True
+
+
 def replay_journal(entries: Sequence[Entry], policy: NumericPolicy, fee_rate: Decimal) -> JournalState:
     with localcontext() as ctx:
         ctx.prec = 80  # sums of 38-digit amounts must never round, whatever the caller's ambient context
@@ -105,6 +121,9 @@ def _replay(entries: Sequence[Entry], policy: NumericPolicy, fee_rate: Decimal) 
         m = dict(e.meta)
         if m["policy_fingerprint"] != policy.fingerprint:
             bad("policy_mismatch", m.get("symbol"))
+            continue
+        if not _amounts_valid(e):
+            bad("amount_invalid", m.get("symbol"))
             continue
         if sum((x.debit for x in e.lines), ZERO) != sum((x.credit for x in e.lines), ZERO):
             bad("unbalanced_entry", m.get("symbol"))
