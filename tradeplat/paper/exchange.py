@@ -27,6 +27,7 @@ from tradeplat.paper.events import (
     record,
 )
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_qty
+from tradeplat.paper.gaps import BarGap, detect_gap
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, Line, asset
 from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
 from tradeplat.trading.risk import evaluate
@@ -160,6 +161,8 @@ class PaperExchange:
     _bars: dict[str, str] = field(default_factory=dict)  # committed bar key -> content fingerprint
     _checkpoint: dict[tuple[str, str], datetime] = field(default_factory=dict)  # (symbol, timeframe) -> last open (UTC)
     _bound_timeframe: dict[str, str] = field(default_factory=dict)  # symbol -> the one timeframe it has been fed
+    _bar_gaps: list[BarGap] = field(default_factory=list)  # missing-bar observations, committed with their bar
+    _gap_ids: dict[str, str] = field(default_factory=dict)  # gap_id -> content fingerprint
     _peak: Decimal = ZERO
     _marks: dict[str, Decimal] = field(default_factory=dict)  # last closed-bar price per symbol
     _policy_fp: str = ""  # policy identity at creation; reconcile refuses a different one
@@ -407,6 +410,7 @@ class PaperExchange:
         stream, opened = (bar.symbol, tf), bar.open_time.astimezone(UTC)
         if (last := self._checkpoint.get(stream)) is not None and opened < last:
             raise BarOrderError("bar is older than the last committed bar of its stream")
+        gap = None if last is None else detect_gap(bar.symbol, tf, last, opened, Timeframe(tf).duration_ms, ident.key)
         bar = replace(bar, timeframe=tf, open_time=opened, close_time=bar.close_time.astimezone(UTC))  # caller's kept
         if bar.key != ident.key:
             raise BarError("bar identity is inconsistent")
@@ -419,6 +423,8 @@ class PaperExchange:
             self._marks[bar.symbol] = bar.close  # publication: any of these four writes may fail, all are undone below
             self._bars[ident.key] = ident.fingerprint
             self._checkpoint[stream] = opened
+            if gap is not None:
+                self._record_gap(gap)
             self._bound_timeframe[bar.symbol] = tf
             return fills
         except BaseException as exc:
@@ -433,6 +439,19 @@ class PaperExchange:
                 self._cancel_and_report(bar.close_time, bar.key, "numeric_halt")
                 self._record_numeric_halt(bar)
             raise
+
+    @property
+    def bar_gaps(self) -> tuple[BarGap, ...]:
+        """Missing-bar observations so far (a read-only copy). Data quality: reconcile() ignores them."""
+        return tuple(self._bar_gaps)
+
+    def _record_gap(self, gap: BarGap) -> None:
+        known = self._gap_ids.get(gap.gap_id)
+        if known is None:
+            self._gap_ids[gap.gap_id] = gap.fingerprint
+            self._bar_gaps.append(gap)
+        elif known != gap.fingerprint:
+            raise BarConflictError("gap was already recorded with different content")
 
     @staticmethod
     def _put_back(table: dict[Any, Any], key: Any, old: Any) -> None:
@@ -450,7 +469,7 @@ class PaperExchange:
         positions = {k: (v, v.qty, v.cost, v.entry_fees) for k, v in self.positions.items()}
         budget_keys = set(self._fill_budgets)
         n_entries, n_fills, n_events = len(self.ledger.entries), len(self.fills), len(self.risk_events)
-        n_failures = len(self.reporting_failures)
+        n_failures, n_gaps = len(self.reporting_failures), len(self._bar_gaps)
 
         def undo() -> None:
             for o, state in orders:
@@ -466,6 +485,9 @@ class PaperExchange:
             del self.ledger.entries[n_entries:], self.fills[n_fills:]
             forget_after(self.risk_events, self._event_ids, n_events)
             del self.reporting_failures[n_failures:]
+            for g in self._bar_gaps[n_gaps:]:  # exactly the gap ids this bar added
+                self._gap_ids.pop(g.gap_id, None)
+            del self._bar_gaps[n_gaps:]
         return undo
 
     def _run_bar(self, bar: Bar) -> list[Fill]:
