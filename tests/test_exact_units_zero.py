@@ -104,3 +104,63 @@ def test_a_huge_zero_is_refused_fast_everywhere(probes):
     assert probes["replay"][0] == "ok" and probes["replay"][1] != "[]"  # a finding, not a hang
     assert probes["reconcile"][0] == "ok" and probes["reconcile"][1] != "[]"
     assert str(E) not in probes["replay"][1] + probes["reconcile"][1]
+
+
+# ---- closure (C-C-C): exact diagnostics, read-only reconcile, other ledger paths (exponent 1001 is refused fast) ----
+import copy  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
+
+from tests.test_paper_numeric import _bar, _setup  # noqa: E402
+from tests.test_paper_regression import ENTRY_BAR  # noqa: E402
+from tradeplat.core.config import load_risk_config  # noqa: E402
+from tradeplat.paper.ledger import Entry, Ledger, LedgerError, Line  # noqa: E402
+
+BAD_ZERO = D("0E+1001")
+
+
+def _corrupted():
+    ex, _ = _setup(load_risk_config(ROOT / "config" / "risk.toml"))
+    ex.on_bar(_bar(0, *ENTRY_BAR))
+    e = ex.ledger.entries[1]
+    first = Line(e.lines[0].account, debit=BAD_ZERO, credit=e.lines[0].credit)
+    ex.ledger.entries[1] = Entry(e.entry_id, e.at, e.memo, (first, *e.lines[1:]), e.meta)
+    return ex, e.lines[0].account
+
+
+def test_reconcile_reports_exactly_the_fixed_findings_for_an_unsafe_zero_line():
+    ex, account = _corrupted()
+    assert ex.reconcile() == ["ledger: invalid_amount", "journal: amount_invalid@1", "journal: replay_incomplete",
+                              "journal: comparison_skipped"]
+    text = " ".join(ex.reconcile())
+    assert "1001" not in text and account not in text and ex.ledger.entries[1].entry_id not in text
+
+
+def test_reconcile_is_read_only_on_a_corrupted_journal():
+    ex, _ = _corrupted()
+    before = {k: copy.deepcopy(v) for k, v in vars(ex).items() if k != "ledger"}
+    ledger_before = (copy.deepcopy(ex.ledger.entries), copy.deepcopy(ex.ledger._by_id))
+    assert ex.reconcile() and ex.reconcile() == ex.reconcile()
+    assert {k: v for k, v in vars(ex).items() if k != "ledger"} == before
+    assert (ex.ledger.entries, ex.ledger._by_id) == ledger_before
+
+
+def test_the_other_ledger_paths_refuse_an_unsafe_zero_with_the_fixed_ledger_error():
+    ex, account = _corrupted()
+    since = datetime(2000, 1, 1, tzinfo=UTC)
+    assert ex.ledger.realized_net_since(since) is not None  # it only reads P&L and fee lines: the cash line is not one
+    for call in (ex.ledger.is_balanced, lambda: ex.ledger.balance(account)):
+        with pytest.raises(LedgerError) as e:
+            call()
+        assert str(e.value) == "invalid amount"
+    led = Ledger()
+    led.entries.append(Entry("f", since, "m", (Line("FEES", debit=BAD_ZERO), Line("CASH", credit=D(1)))))
+    with pytest.raises(LedgerError, match="^invalid amount$"):
+        led.realized_net_since(since)
+
+
+def test_ordinary_zero_forms_in_a_ledger_still_behave_normally():
+    led = Ledger()
+    at = datetime(2020, 1, 1, tzinfo=UTC)
+    lines = (Line("CASH", debit=D(5), credit=D("0E+3")), Line("CAPITAL", credit=D(5), debit=D("-0")))
+    assert led.post(Entry("e1", at, "m", lines))
+    assert led.balance("CASH") == 5 and led.is_balanced() and led.realized_net_since(at) == 0
