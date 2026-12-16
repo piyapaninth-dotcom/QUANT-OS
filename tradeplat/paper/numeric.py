@@ -15,7 +15,7 @@ from tradeplat.core.decimals import canonical_text, fits_exact_decimal
 from tradeplat.paper.fills import Side
 
 BPS = Fraction(10_000)
-RULES = "round-against-trader/v1"  # buys up, sells down, fees up, quote-only taker fee
+RULES = "round-against-trader/v2"  # v1 + entry fees attributed to exits by split_entry_fee (remaining share up)
 MAX_UNITS_DIGITS = 28  # ledger sums use Python's default 28-digit context: bounded balances keep them exact
 
 

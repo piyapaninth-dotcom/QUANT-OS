@@ -29,6 +29,7 @@ from tradeplat.trading.rules import (
     cash_violations,
     exposure_violations,
     loss_limit_violations,
+    risk_budget,
     stop_risk_violations,
 )
 
@@ -93,10 +94,22 @@ class Submission:
     at: datetime
 
 
+@dataclass(frozen=True)
+class Lifecycle:
+    """Approval evidence for one position, fixed at submission and never changed by fills, cancels or exits."""
+    entry_order_id: str  # one lifecycle per symbol at a time (M4 symbol_already_held), so the entry order identifies it
+    symbol: str
+    submission_equity: Decimal  # equity of the very snapshot M4 judged the proposal against
+    submission_budget: Decimal  # risk_budget(submission_equity): what this trade was approved to lose
+    risk_config_sha256: str
+    submitted_at: datetime
+
+
 @dataclass
 class Pos:
     qty: Decimal = ZERO
-    cost: Decimal = ZERO
+    cost: Decimal = ZERO  # gross cost of what is held (fees are separate ledger lines)
+    entry_fees: Decimal = ZERO  # entry fees posted for what is still held: an attribution, never a second posting
 
 
 @dataclass
@@ -114,6 +127,8 @@ class PaperExchange:
     risk_events: list[RiskEvent] = field(default_factory=list)
     _event_ids: dict[str, str] = field(default_factory=dict)  # event_id -> content fingerprint
     _submissions: dict[str, Submission] = field(default_factory=dict)  # trade_id -> its one outcome
+    _lifecycles: dict[str, Lifecycle] = field(default_factory=dict)  # entry order id -> approval evidence
+    _fill_budgets: dict[str, Decimal] = field(default_factory=dict)  # BUY fill id -> budget that authorized it
     halted: bool = False
     _seen_trades: set[str] = field(default_factory=set)
     _bars: set[str] = field(default_factory=set)
@@ -181,7 +196,8 @@ class PaperExchange:
             if prior.fingerprint != fp:
                 raise ContractError(f"trade id {p.trade_id} was already submitted with different content")
             return prior.decision.model_copy(deep=True), self.orders[prior.order_id] if prior.order_id else None
-        decision = evaluate(p, self.portfolio_snapshot(marks, now), mkt, self.cfg,
+        snap = self.portfolio_snapshot(marks, now)
+        decision = evaluate(p, snap, mkt, self.cfg,
                             mode=self.mode, kill_switch=self.halted, now=now)
         violations = list(decision.violations)
         if any(o.symbol == p.symbol and o.side is Side.BUY and o.status in LIVE for o in self.orders.values()):
@@ -203,11 +219,13 @@ class PaperExchange:
                                                          ("tp", OrderType.TAKE_PROFIT, p.proposed_take_profit))]
         sub = Submission(fp, decision.model_copy(deep=True), orders[0].order_id if orders else None,
                          event.event_id if event else None, now)
-        self._commit_submission(p, sub, orders, event, (mkt.rules.tick_size, mkt.rules.step_size))
+        life = (Lifecycle(orders[0].order_id, p.symbol, snap.equity, risk_budget(snap.equity, self.cfg),
+                          decision.risk_config_sha256, now) if orders else None)
+        self._commit_submission(p, sub, orders, event, (mkt.rules.tick_size, mkt.rules.step_size), life)
         return decision, orders[0] if orders else None
 
     def _commit_submission(self, p: TradeProposal, sub: Submission, orders: list[Order], event: RiskEvent | None,
-                           rules: tuple[Decimal, Decimal]) -> None:
+                           rules: tuple[Decimal, Decimal], life: Lifecycle | None = None) -> None:
         """Write a prepared submission all-or-nothing: registry, event, orders, seen-trade set and symbol rules."""
         n_events, old_rules = len(self.risk_events), self._rules.get(p.symbol)
         was_seen = p.trade_id in self._seen_trades
@@ -219,6 +237,8 @@ class PaperExchange:
             if orders:
                 self._seen_trades.add(p.trade_id)
                 self._rules[p.symbol] = rules
+            if life is not None:
+                self._lifecycles[life.entry_order_id] = life
             self._submissions[p.trade_id] = sub
         except BaseException:
             forget_after(self.risk_events, self._event_ids, n_events)
@@ -231,6 +251,8 @@ class PaperExchange:
             else:
                 self._rules[p.symbol] = old_rules
             self._submissions.pop(p.trade_id, None)
+            if life is not None:
+                self._lifecycles.pop(life.entry_order_id, None)
             raise
 
     def cancel(self, order_id: str) -> None:
@@ -293,16 +315,19 @@ class PaperExchange:
         """Capture everything a bar can change and return an undo. Restores IN PLACE, so Order/Pos objects that callers
         hold stay the live objects (no swapping for copies). Only on_bar mutates these between snapshot and undo."""
         orders = [(o, dict(vars(o))) for o in self.orders.values()]
-        positions = {k: (v, v.qty, v.cost) for k, v in self.positions.items()}
+        positions = {k: (v, v.qty, v.cost, v.entry_fees) for k, v in self.positions.items()}
+        budget_keys = set(self._fill_budgets)
         n_entries, n_fills, n_events = len(self.ledger.entries), len(self.fills), len(self.risk_events)
 
         def undo() -> None:
             for o, state in orders:
                 vars(o).update(state)
             self.positions.clear()
-            for k, (v, qty, cost) in positions.items():
-                v.qty, v.cost = qty, cost
+            for k, (v, qty, cost, fees) in positions.items():
+                v.qty, v.cost, v.entry_fees = qty, cost, fees
                 self.positions[k] = v
+            for key in set(self._fill_budgets) - budget_keys:  # exactly the keys this bar added
+                del self._fill_budgets[key]
             for e in self.ledger.entries[n_entries:]:
                 del self.ledger._by_id[e.entry_id]
             del self.ledger.entries[n_entries:], self.fills[n_fills:]
@@ -333,19 +358,27 @@ class PaperExchange:
             qty = floor_qty(min(o.remaining, capacity, pos.qty if o.side is Side.SELL else o.remaining), o.step_size)
             if qty <= 0:
                 continue
-            if o.side is Side.BUY and (refused := self._entry_violations(o, qty, price, bar)):
+            refused, budget = self._entry_violations(o, qty, price, bar) if o.side is Side.BUY else ([], ZERO)
+            if refused:
                 record(self.risk_events, self._event_ids, RiskEvent(
                     o.order_id, bar.close_time, tuple(sorted(refused)), "execution", bar.key,
                     EventType.ENTRY_REFUSED_AT_FILL))
                 self.cancel(o.order_id)  # the unfilled remainder is dropped for good; a new entry needs a new proposal
                 continue
             f = self._apply(o, qty, price, bar)
+            if f is not None and o.side is Side.BUY:
+                self._note_budget(f.fill_id, budget)  # the exact budget that authorized this fill
             if f is not None and o.kind is OrderType.STOP_LOSS:
                 self._record_stop_gap_loss(o, bar)
             if f is not None:
                 capacity -= qty
                 out.append(f)
         return out
+
+    def _note_budget(self, fill_id: str, budget: Decimal) -> None:
+        known = self._fill_budgets.setdefault(fill_id, budget)
+        if known != budget:
+            raise ContractError(f"fill {fill_id} already has a different execution budget")
 
     def _record_stop_gap_loss(self, stop: Order, bar: Bar) -> None:
         """Record only (owner decision: no automatic halt): when a stop closes its trade and the realized loss,
@@ -362,7 +395,7 @@ class PaperExchange:
                 stop.parent_id, bar.close_time, ("stop_gap_loss_exceeds_budget",), "execution", bar.key,
                 EventType.STOP_GAP_LOSS))
 
-    def _entry_violations(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> list[str]:
+    def _entry_violations(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> tuple[list[str], Decimal]:
         """Re-run the shared M4 portfolio rules for THIS fill: actual rounded price, the combined resulting position,
         current cash and marks. Nothing here changes state, so a refusal leaves no trace except the event."""
         pol, cfg = self.policy, self.cfg
@@ -396,11 +429,12 @@ class PaperExchange:
         v = unmarked + cash_violations(gross + fee, free)
         v += exposure_violations(o.symbol, (pos.qty + qty) * price, pf_others, cfg)
         v += loss_limit_violations(pf_all, cfg)
+        budget = risk_budget(equity, cfg)  # computed once: the same number decides the check and is kept as evidence
         if stop is None or stop.price is None:
-            return v + ["no_stop_loss"]
-        paid = sum((f.fee for f in self.fills if f.order_id == o.order_id), ZERO) + fee
-        return v + stop_risk_violations(pos.cost + gross, paid, pos.qty + qty, stop.price, cfg.taker_fee_rate,
-                                        equity * cfg.max_risk_per_trade_pct / Decimal(100))
+            return v + ["no_stop_loss"], budget
+        # fees carried by what is held (not by what already left) plus this fill's fee
+        return v + stop_risk_violations(pos.cost + gross, pos.entry_fees + fee, pos.qty + qty, stop.price,
+                                        cfg.taker_fee_rate, budget), budget
 
     def _apply(self, o: Order, qty: Decimal, price: Decimal, bar: Bar) -> Fill | None:
         """Prepare, validate, then commit. Every number is computed and bounds-checked before any state changes, so a
@@ -413,6 +447,7 @@ class PaperExchange:
         lines: tuple[Line, ...]
         if o.side is Side.BUY:
             new_qty, new_cost = pos.qty + qty, pol.check_amount(pos.cost + gross, "position cost")
+            new_fees = pol.check_amount(pos.entry_fees + fee, "entry fee pool")
             if gross + fee > self.cash:  # reservation should prevent this; fail safe, never overdraw
                 o.status = Status.CANCELED
                 self._cancel_children(o.order_id)
@@ -421,6 +456,7 @@ class PaperExchange:
         else:
             removed = pol.removed_cost(pos.cost, qty, pos.qty)
             new_qty, new_cost = pos.qty - qty, pos.cost - removed
+            new_fees = pol.split_entry_fee(pos.entry_fees, qty, pos.qty)[1]  # what the part still held carries
             pnl = gross - removed
             lines = (Line(CASH, debit=gross - fee), Line(FEES, debit=fee), Line(asset(o.symbol), credit=removed),
                      Line(REALIZED, debit=-pnl if pnl < 0 else ZERO, credit=pnl if pnl > 0 else ZERO))
@@ -428,7 +464,7 @@ class PaperExchange:
         pol.check_amount(self.cash + sum((x.debit - x.credit for x in lines if x.account == CASH), ZERO), "cash")
         if not self.ledger.post(Entry(fill_id, bar.close_time, f"{o.side} {qty} {o.symbol} @ {price}", lines)):
             return None  # this fill was already applied
-        pos.qty, pos.cost = new_qty, new_cost  # commit: nothing below can fail
+        pos.qty, pos.cost, pos.entry_fees = new_qty, new_cost, new_fees  # commit: nothing below can fail
         o.filled_qty += qty
         o.status = Status.FILLED if o.remaining <= 0 or o.remaining < o.step_size else Status.PARTIALLY_FILLED
         fill = Fill(fill_id, o.order_id, o.symbol, o.side, qty, price, fee, bar.close_time)
@@ -455,6 +491,7 @@ class PaperExchange:
             problems.append("ledger does not balance")
         replay: dict[str, Pos] = {}
         cash = self.initial_cash
+        buy_fees = sell_fees = allocated = ZERO
         for f in self.fills:
             p = replay.setdefault(f.symbol, Pos())
             gross = self.policy.gross(f.side, f.qty, f.price)
@@ -462,15 +499,37 @@ class PaperExchange:
                 problems.append(f"{f.fill_id}: fee {f.fee} does not match the policy")
             if f.side is Side.BUY:
                 p.qty, p.cost, cash = p.qty + f.qty, p.cost + gross, cash - gross - f.fee
+                p.entry_fees, buy_fees = p.entry_fees + f.fee, buy_fees + f.fee
+                life = self._lifecycles.get(f.order_id)
+                if life is None or life.symbol != f.symbol:  # never inferred from the symbol alone
+                    problems.append(f"{f.fill_id}: not part of a known lifecycle")
+                if f.fill_id not in self._fill_budgets:
+                    problems.append(f"{f.fill_id}: no execution budget recorded")
             else:
                 removed = self.policy.removed_cost(p.cost, f.qty, p.qty)
+                share, p.entry_fees = self.policy.split_entry_fee(p.entry_fees, f.qty, p.qty)
+                allocated, sell_fees = allocated + share, sell_fees + f.fee
+                parent = self.orders[f.order_id].parent_id if f.order_id in self.orders else None
+                if parent is not None and parent not in self._lifecycles:
+                    problems.append(f"{f.fill_id}: exit of an unknown lifecycle {parent}")
                 p.qty, p.cost, cash = p.qty - f.qty, p.cost - removed, cash + gross - f.fee
         if cash != self.cash:
             problems.append(f"cash: fills say {cash}, ledger says {self.cash}")
+        if self.ledger.balance(FEES) != buy_fees + sell_fees:
+            problems.append(f"fees: fills say {buy_fees + sell_fees}, ledger says {self.ledger.balance(FEES)}")
+        held_pool = sum((p.entry_fees for p in replay.values()), ZERO)
+        if buy_fees != allocated + held_pool:
+            problems.append(f"entry fees {buy_fees} != attributed to exits {allocated} + still held {held_pool}")
+        buy_ids = {f.fill_id for f in self.fills if f.side is Side.BUY}
+        if set(self._fill_budgets) != buy_ids:
+            problems.append("execution budgets do not match the accepted entry fills")
         for sym in set(replay) | set(self.positions):
             r, live = replay.get(sym, Pos()), self.positions.get(sym, Pos())
-            if (r.qty, r.cost) != (live.qty, live.cost):
-                problems.append(f"{sym}: fills say {r.qty}/{r.cost}, position says {live.qty}/{live.cost}")
+            if (r.qty, r.cost, r.entry_fees) != (live.qty, live.cost, live.entry_fees):
+                problems.append(f"{sym}: fills say {r.qty}/{r.cost}/{r.entry_fees}, "
+                                f"position says {live.qty}/{live.cost}/{live.entry_fees}")
+            if live.qty == 0 and live.entry_fees != 0:
+                problems.append(f"{sym}: flat position still carries entry fees {live.entry_fees}")
             if self.ledger.balance(asset(sym)) != live.cost:
                 problems.append(f"{sym}: ledger asset {self.ledger.balance(asset(sym))} != cost {live.cost}")
         return problems

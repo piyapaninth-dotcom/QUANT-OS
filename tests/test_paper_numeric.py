@@ -12,6 +12,7 @@ from tradeplat.core.schemas import MarketSnapshot, SymbolRules, TradeProposal
 from tradeplat.paper.events import ContractError
 from tradeplat.paper.exchange import PaperExchange
 from tradeplat.paper.fills import Bar, OrderType, Side
+from tradeplat.paper.ledger import FEES
 from tradeplat.paper.numeric import NumericError, NumericPolicy, require_multiple, to_decimal
 
 H = timedelta(hours=1)
@@ -427,12 +428,12 @@ class _FailSet(set):
 
 def _everything(ex):
     return (list(ex.orders), [dict(vars(o)) for o in ex.orders.values()], list(ex.risk_events), dict(ex._event_ids),
-            set(ex._seen_trades), dict(ex._rules), dict(ex._submissions), ex._reserved())
+            set(ex._seen_trades), dict(ex._rules), dict(ex._submissions), dict(ex._lifecycles), ex._reserved())
 
 
 @pytest.mark.parametrize(("size", "target", "nth"), [
     ("0.010", "orders", 1), ("0.010", "orders", 2), ("0.010", "orders", 3),  # entry, stop, take-profit writes
-    ("0.010", "seen", 0), ("0.010", "rules", 1), ("0.010", "submissions", 1),
+    ("0.010", "seen", 0), ("0.010", "rules", 1), ("0.010", "submissions", 1), ("0.010", "lifecycles", 1),
     ("5", "event", 0), ("5", "submissions", 1)])
 def test_a_failure_at_any_write_boundary_restores_everything(cfg, monkeypatch, size, target, nth):
     import tradeplat.paper.exchange as mod
@@ -449,6 +450,7 @@ def test_a_failure_at_any_write_boundary_restores_everything(cfg, monkeypatch, s
     with pytest.raises(RuntimeError):
         _submit(ex, size=size)
     ex.orders, ex._rules, ex._submissions = dict(ex.orders), dict(ex._rules), dict(ex._submissions)
+    ex._lifecycles = dict(ex._lifecycles)
     ex._seen_trades = set(ex._seen_trades)
     assert _everything(ex) == before
     monkeypatch.undo()
@@ -491,6 +493,258 @@ def test_proposal_identity_edges(cfg):
         TradeProposal(**base))  # a genuinely different instant is a different proposal
     with pytest.raises(ValueError):
         TradeProposal(**{**base, "confidence_score": float("nan")})  # refused before it can be hashed
+
+
+def _fee_scenario(cfg):
+    """Entry bought in two partial fills, then a manual close sold in two partial fills."""
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    d, order = ex.submit_entry(TradeProposal(**proposal_dict(proposed_position_size="0.010",
+                                                             proposed_take_profit="130000")),
+                               _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
+    ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))  # cap 0.004
+    ex.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.04"))  # another 0.004
+    ex.close_position("BTCUSDT", NOW + 2 * H, D("0.001"))  # cancels the unfilled 0.002 remainder
+    ex.on_bar(_bar(2, "100300", "100500", "99500", "100200", v="0.03"))  # sells 0.003
+    ex.on_bar(_bar(3, "100300", "100500", "99500", "100200", v="5"))  # sells the rest
+    return ex, d, order
+
+
+def test_fee_pool_follows_partial_entries_and_exits_and_conserves(cfg):
+    from fractions import Fraction
+
+    ex, _, _ = _fee_scenario(cfg)
+    buys = [f for f in ex.fills if f.side is Side.BUY]
+    sells = [f for f in ex.fills if f.side is Side.SELL]
+    assert [f.qty for f in buys] == [D("0.004"), D("0.004")] and [f.qty for f in sells] == [D("0.003"), D("0.005")]
+    # replay the pool by hand: add each entry fee, then take the held share (exact proportion, rounded up)
+    pool = buys[0].fee + buys[1].fee
+    exact_left = Fraction(pool) * Fraction(5, 8)  # 0.005 of 0.008 stays after the first exit
+    left = D(-(-exact_left * 10**8 // 1)) / 10**8  # ceil to the 1e-8 quantum
+    share = pool - left
+    pos = ex.positions["BTCUSDT"]
+    assert pos.qty == 0 and pos.entry_fees == 0  # the last exit takes whatever is left: no dust
+    assert share + left == pool == buys[0].fee + buys[1].fee  # attributed + held = posted, once
+    assert ex.ledger.balance(FEES) == sum((f.fee for f in ex.fills), D(0))  # the ledger was never touched by it
+    assert ex.reconcile() == []
+
+
+def test_the_pool_after_the_first_partial_exit_is_the_rounded_up_share(cfg):
+    from fractions import Fraction
+
+    # a scenario stopped after the first partial exit
+    ex2 = PaperExchange(cfg, D(10_000), NOW, POL)
+    ex2.submit_entry(TradeProposal(**proposal_dict(proposed_position_size="0.010", proposed_take_profit="130000")),
+                     _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
+    ex2.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))
+    ex2.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.04"))
+    pool = sum((f.fee for f in ex2.fills), D(0))
+    assert ex2.positions["BTCUSDT"].entry_fees == pool  # two entry fees, none attributed away yet
+    ex2.close_position("BTCUSDT", NOW + 2 * H, D("0.001"))
+    ex2.on_bar(_bar(2, "100300", "100500", "99500", "100200", v="0.03"))
+    exact_left = Fraction(pool) * Fraction(5, 8)
+    expected = D(-(-exact_left * 10**8 // 1)) / 10**8
+    assert ex2.positions["BTCUSDT"].qty == D("0.005") and ex2.positions["BTCUSDT"].entry_fees == expected
+    assert ex2.reconcile() == []
+    ex2.positions["BTCUSDT"].entry_fees += D("1e-8")  # a pool that is off by one quantum on an OPEN position
+    assert any("position says" in p for p in ex2.reconcile())
+
+
+def test_lifecycle_evidence_is_fixed_at_submission_and_survives_everything(cfg):
+    from dataclasses import FrozenInstanceError
+
+    ex, decision, order = _fee_scenario(cfg)
+    life = ex._lifecycles[order.order_id]
+    assert (life.symbol, life.submission_equity, life.submission_budget, life.submitted_at) == (
+        "BTCUSDT", D(10_000), D("50"), NOW)
+    assert life.risk_config_sha256 == decision.risk_config_sha256
+    assert ex.cash != D(10_000) and ex.positions["BTCUSDT"].qty == 0  # equity moved and the trade is closed
+    assert ex._lifecycles == {order.order_id: life}  # still exactly what was approved
+    with pytest.raises(FrozenInstanceError):
+        life.submission_budget = D(1)  # type: ignore[misc]
+
+
+def test_each_buy_fill_keeps_the_exact_budget_that_authorized_it(cfg, monkeypatch):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    seen = []
+    real = ex._entry_violations
+    monkeypatch.setattr(ex, "_entry_violations", lambda *a, **k: seen.append(real(*a, **k)[1]) or real(*a, **k))
+    ex.submit_entry(TradeProposal(**proposal_dict(proposed_position_size="0.010", proposed_take_profit="130000")),
+                    _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
+    ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))
+    ex.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.04"))
+    buys = [f.fill_id for f in ex.fills if f.side is Side.BUY]
+    assert list(ex._fill_budgets) == buys and list(ex._fill_budgets.values()) == seen
+    assert seen[0] == D("50.0") and seen[1] != seen[0]  # each fill keeps the budget of ITS OWN snapshot
+
+
+def test_a_refused_entry_leaves_no_budget_record(cfg):
+    ex, order = _setup(cfg)
+    order.kind, order.price = OrderType.MARKET, None
+    ex.on_bar(_bar(0, "108000", "109000", "107000", "108500"))  # refused at the fill
+    assert ex._fill_budgets == {} and ex.risk_events
+
+
+def test_a_second_budget_for_the_same_fill_is_a_conflict(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    ex._note_budget("f1", D("50"))
+    ex._note_budget("f1", D("50"))  # identical: nothing happens
+    with pytest.raises(ContractError):
+        ex._note_budget("f1", D("49"))
+    assert ex._fill_budgets == {"f1": D("50")}
+
+
+def test_the_stop_risk_check_charges_only_the_fees_still_held(cfg):
+    import tradeplat.paper.exchange as mod
+
+    ex, order = _setup(cfg)
+    bar = _bar(0, "100500", "101000", "99900", "100800")
+    ex.positions["BTCUSDT"] = mod.Pos(D("0.001"), D("100.5"), D(0))
+    assert "stop_risk_exceeds_budget" not in _candidate(ex, order, bar)
+    ex.positions["BTCUSDT"] = mod.Pos(D("0.001"), D("100.5"), D(100))  # an absurd pool must show up in the check
+    assert "stop_risk_exceeds_budget" in _candidate(ex, order, bar)
+
+
+def test_failure_after_the_pool_changed_restores_it_in_place_and_the_retry_matches(cfg, monkeypatch):
+    import tradeplat.paper.exchange as mod
+
+    ex, order = _setup(cfg)
+    ex.positions["BTCUSDT"] = pos = mod.Pos()
+    real = mod.Fill
+    monkeypatch.setattr(mod, "Fill", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
+    bar = _bar(0, "100500", "101000", "99900", "100800")
+    with pytest.raises(RuntimeError):
+        ex.on_bar(bar)  # fails after the ledger post and the position, pool update
+    assert ex.positions["BTCUSDT"] is pos and (pos.qty, pos.cost, pos.entry_fees) == (0, 0, 0)
+    assert ex._fill_budgets == {}
+    monkeypatch.setattr(mod, "Fill", real)
+    assert len(ex.on_bar(bar)) == 1
+    assert ex.positions["BTCUSDT"] is pos and pos.entry_fees == ex.fills[0].fee and ex.reconcile() == []
+
+
+def test_failure_after_the_budget_was_recorded_removes_exactly_that_key(cfg, monkeypatch):
+    ex, order = _setup(cfg)
+    real = ex._note_budget
+
+    def note_then_fail(fill_id, budget):
+        real(fill_id, budget)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(ex, "_note_budget", note_then_fail)
+    with pytest.raises(RuntimeError):
+        ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    assert ex._fill_budgets == {} and not ex.fills and order.filled_qty == 0
+    monkeypatch.setattr(ex, "_note_budget", real)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    assert len(ex._fill_budgets) == 1 and ex.reconcile() == []
+
+
+def test_accounting_rules_are_v2_and_the_fingerprint_changed():
+    import hashlib
+
+    from tradeplat.core.decimals import canonical_text
+    from tradeplat.paper.numeric import RULES
+
+    assert RULES == "round-against-trader/v2"
+    parts = [canonical_text(x) for x in (POL.quote_quantum, POL.max_initial_cash, POL.max_notional, POL.max_balance)]
+    v1 = hashlib.sha256("|".join(("round-against-trader/v1", *parts)).encode()).hexdigest()
+    assert POL.fingerprint != v1
+    assert POL.fingerprint == hashlib.sha256("|".join((RULES, *parts)).encode()).hexdigest()
+
+
+def test_reconcile_catches_a_bad_pool_a_missing_budget_and_an_unknown_lifecycle(cfg):
+    ex, _, order = _fee_scenario(cfg)
+    assert ex.reconcile() == []
+    ex.positions["BTCUSDT"].entry_fees = D("0.00000001")
+    assert any("carries entry fees" in p or "position says" in p for p in ex.reconcile())
+    ex.positions["BTCUSDT"].entry_fees = D(0)
+    first = next(iter(ex._fill_budgets))
+    saved = ex._fill_budgets.pop(first)
+    assert any("no execution budget" in p for p in ex.reconcile())
+    ex._fill_budgets[first] = saved
+    del ex._lifecycles[order.order_id]
+    assert any("known lifecycle" in p for p in ex.reconcile())
+
+
+def _two_lifecycles(cfg):
+    """A: partial entry, remainder cancelled, partial manual close, final close. B: new entry, still open."""
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    _, a = ex.submit_entry(TradeProposal(**proposal_dict(proposed_position_size="0.010",
+                                                         proposed_take_profit="130000")),
+                           _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
+    ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))  # buys 0.004
+    ex.cancel(a.order_id)  # the remainder is dropped; exits now cover 0.004
+    ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    ex.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.02"))  # sells 0.002
+    ex.on_bar(_bar(2, "100200", "100500", "99500", "100200", v="5"))  # sells the other 0.002
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.positions["BTCUSDT"].entry_fees == 0
+    snapshot_a = (ex._lifecycles[a.order_id], dict(ex._fill_budgets), len(ex.fills))
+    _, b = ex.submit_entry(TradeProposal(**proposal_dict(trade_id="t-00000002", proposed_position_size="0.010",
+                                                         proposed_take_profit="130000")),
+                           _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
+    ex.on_bar(_bar(3, "100000", "100500", "99500", "100200", v="0.04"))  # buys 0.004
+    return ex, a, b, snapshot_a
+
+
+def test_a_new_lifecycle_on_the_same_symbol_inherits_nothing(cfg):
+    ex, a, b, (life_a, budgets_a, n_fills_a) = _two_lifecycles(cfg)
+    assert a.order_id != b.order_id and set(ex._lifecycles) == {a.order_id, b.order_id}
+    first_b = ex.fills[n_fills_a]
+    assert first_b.order_id == b.order_id
+    assert ex.positions["BTCUSDT"].entry_fees == first_b.fee  # only B's own fee: nothing carried over from A
+    assert ex._lifecycles[a.order_id] == life_a  # A is exactly as approved
+    assert {k: v for k, v in ex._fill_budgets.items() if k in budgets_a} == budgets_a
+    assert set(ex._fill_budgets) - set(budgets_a) == {first_b.fill_id}  # B's budget is its own
+    assert ex.reconcile() == []
+    ex.on_bar(_bar(4, "100200", "100500", "99500", "100200", v="0.04"))  # B buys another 0.004
+    assert ex.positions["BTCUSDT"].entry_fees == sum((f.fee for f in ex.fills if f.order_id == b.order_id), D(0))
+    assert ex.reconcile() == []
+
+
+def test_entry_fees_reconcile_across_completed_and_open_lifecycles(cfg):
+    ex, a, b, _ = _two_lifecycles(cfg)
+    ex.on_bar(_bar(4, "100200", "100500", "99500", "100200", v="0.04"))
+    pool, shares, buy_fees, sell_fees = {}, D(0), D(0), D(0)  # a replay written separately from reconcile()
+    held = {}
+    for f in ex.fills:
+        if f.side is Side.BUY:
+            held[f.symbol] = held.get(f.symbol, D(0)) + f.qty
+            pool[f.symbol] = pool.get(f.symbol, D(0)) + f.fee
+            buy_fees += f.fee
+        else:
+            share, pool[f.symbol] = POL.split_entry_fee(pool[f.symbol], f.qty, held[f.symbol])
+            held[f.symbol] -= f.qty
+            shares += share
+            sell_fees += f.fee
+    assert buy_fees == shares + sum(pool.values(), D(0))  # every entry fee attributed exactly once, both lifecycles
+    assert ex.ledger.balance(FEES) == buy_fees + sell_fees
+    assert pool["BTCUSDT"] == ex.positions["BTCUSDT"].entry_fees
+    ex.close_position("BTCUSDT", NOW + 5 * H, D("0.001"))
+    ex.on_bar(_bar(5, "100200", "100500", "99500", "100200", v="50"))
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.positions["BTCUSDT"].entry_fees == 0  # flat: zero pool
+    assert ex.reconcile() == []
+
+
+def test_a_failed_bar_leaves_neither_a_fill_nor_a_budget_and_the_retry_leaves_exactly_one(cfg, monkeypatch):
+    ex, order = _setup(cfg)
+    real = ex._note_budget
+
+    def note_then_fail(fill_id, budget):
+        real(fill_id, budget)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(ex, "_note_budget", note_then_fail)
+    bar = _bar(0, "100500", "101000", "99900", "100800")
+    with pytest.raises(RuntimeError):
+        ex.on_bar(bar)
+    assert not ex.fills and not ex._fill_budgets and len(ex.ledger.entries) == 1 and not ex.risk_events
+    monkeypatch.setattr(ex, "_note_budget", real)
+    ex.on_bar(bar)
+    state = (list(ex.fills), dict(ex._fill_budgets), len(ex.ledger.entries), list(ex.risk_events))
+    assert len(ex.fills) == 1 and list(ex._fill_budgets) == [ex.fills[0].fill_id]
+    assert len(ex.ledger.entries) == 2 and ex.risk_events == []  # the deposit and one fill, nothing doubled
+    assert ex.on_bar(bar) == []  # replaying the committed bar changes nothing
+    assert state == (list(ex.fills), dict(ex._fill_budgets), len(ex.ledger.entries), list(ex.risk_events))
+    assert ex.reconcile() == []
 
 
 def _partial_then_gap(cfg, size, open1, vol0="0.1"):
@@ -558,7 +812,7 @@ def _candidate(ex, order, bar):
 
     ex.positions.setdefault(order.symbol, Pos())  # the bar loop does this before the check
     price = D("100500")
-    return ex._entry_violations(order, order.qty, price, bar)  # noqa: SLF001
+    return ex._entry_violations(order, order.qty, price, bar)[0]  # noqa: SLF001 - the violations only
 
 
 def test_entry_is_refused_when_another_held_symbol_has_no_mark(cfg):
