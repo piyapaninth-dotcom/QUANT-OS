@@ -96,7 +96,7 @@ def test_halt_needs_a_timezone_aware_time_and_changes_nothing_otherwise(cfg):
 
 def test_an_event_is_recorded_only_for_a_cancellation_that_really_happened(cfg, monkeypatch):
     ex, order = _setup(cfg)
-    monkeypatch.setattr(ex, "cancel", lambda oid: None)  # a cancellation that silently does nothing
+    monkeypatch.setattr(ex, "cancel", lambda oid, *a, **k: None)  # a cancellation that silently does nothing
     ex.halt(now=NOW)
     assert ex.risk_events == [] and order.status.value == "OPEN" and ex.halted  # no event claimed, entries blocked
 
@@ -117,10 +117,10 @@ def test_direct_halt_restores_everything_when_a_later_cancellation_fails(cfg, mo
     before = _snap(ex)
     real = ex.cancel
 
-    def cancel(order_id):
+    def cancel(order_id, *a, **k):
         if order_id == second.order_id:
             raise RuntimeError("injected")
-        real(order_id)
+        real(order_id, *a, **k)
     monkeypatch.setattr(ex, "cancel", cancel)
     with pytest.raises(RuntimeError):
         ex.halt(now=NOW)
@@ -137,11 +137,11 @@ def test_halt_cannot_clear_an_integrity_block(cfg):
 # ---- no event for ordinary cancellations -----------------------------------------------------------------------------
 def test_ordinary_cancellations_make_no_halt_event(cfg):
     ex, order = _setup(cfg)
-    ex.cancel(order.order_id)
+    ex.cancel(order.order_id, action_id="a", at=NOW, actor="test")
     assert ex.risk_events == []
     ex2, _ = _setup(cfg)
     ex2.on_bar(_bar(0, *ENTRY_BAR))
-    ex2.close_position("BTCUSDT", NOW + 2 * HOUR, D("0.001"))
+    ex2.close_position("BTCUSDT", NOW + 2 * HOUR, action_id=str(NOW + 2 * HOUR), actor="t")
     ex2.on_bar(_bar(1, "100800", "101000", "100000", "100800", v="50"))
     assert HALT not in _kinds(ex2) and NUM not in _kinds(ex2)
     ex3, o3 = _setup(cfg)
@@ -217,10 +217,10 @@ def test_a_cancellation_failure_during_integrity_handling_keeps_the_exit_and_sti
     stuck = _eth(ex)
     real = ex.cancel
 
-    def cancel(order_id):
+    def cancel(order_id, *a, **k):
         if order_id == stuck.order_id:
             raise RuntimeError("secret /path")
-        real(order_id)
+        real(order_id, *a, **k)
     ex.on_bar(_bar(0, *ENTRY_BAR))
     del ex.ledger._by_id[ex.fills[0].fill_id]
     monkeypatch.setattr(ex, "cancel", cancel)
@@ -263,7 +263,7 @@ def test_a_numeric_failure_rolls_back_then_records_the_halt_events_and_reraises(
 def test_a_cancellation_failure_after_a_numeric_failure_does_not_replace_it(cfg, monkeypatch):
     ex, order = _setup(cfg)
     monkeypatch.setattr(mod, "Fill", _numeric_boom)
-    monkeypatch.setattr(ex, "cancel", lambda oid: (_ for _ in ()).throw(RuntimeError("secret /x")))
+    monkeypatch.setattr(ex, "cancel", lambda oid, *a, **k: (_ for _ in ()).throw(RuntimeError("secret /x")))
     with pytest.raises(NumericError):
         ex.on_bar(_bar(0, *ENTRY_BAR))
     assert ex.halted and order.status.value == "OPEN"  # not claimed as cancelled; entries stay blocked
@@ -318,8 +318,8 @@ def _stuck_remainder(cfg, monkeypatch):
     assert ex.positions["BTCUSDT"].qty == D("0.004") and entry.status.value == "PARTIALLY_FILLED"
     ex.halted = True  # entries blocked (halt() itself would refuse to leave a half-done cancellation)
     real = ex.cancel
-    monkeypatch.setattr(ex, "cancel", lambda oid: (_ for _ in ()).throw(RuntimeError("secret"))
-                        if oid == entry.order_id else real(oid))
+    monkeypatch.setattr(ex, "cancel", lambda oid, *a, **k: (_ for _ in ()).throw(RuntimeError("secret"))
+                        if oid == entry.order_id else real(oid, *a, **k))
     return ex, entry
 
 

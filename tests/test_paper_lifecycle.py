@@ -72,7 +72,7 @@ def test_live_lifecycle_is_set_on_entry_kept_and_cleared_when_flat(cfg):
 
 def test_manual_close_carries_the_held_lifecycle(cfg):
     ex, order = _held(cfg)
-    ex.close_position("BTCUSDT", _bar(1, *ENTRY_BAR).open_time, D("0.001"))
+    ex.close_position("BTCUSDT", _bar(1, *ENTRY_BAR).open_time, action_id=str(_bar(1, *ENTRY_BAR).open_time), actor="t")
     ex.on_bar(_bar(1, *ENTRY_BAR))
     sell = [dict(e.meta) for e in ex.ledger.entries if dict(e.meta).get("side") == "SELL"][-1]
     assert sell["order_id"].startswith("close:") and sell["lifecycle_id"] == LIFE

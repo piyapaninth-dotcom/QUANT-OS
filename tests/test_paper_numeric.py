@@ -319,7 +319,7 @@ def test_failure_after_a_refusal_rolls_the_risk_event_back_too(cfg, monkeypatch)
     order.kind, order.price = OrderType.MARKET, None
     bar = _bar(0, "108000", "109000", "107000", "108500")
     real_cancel = ex.cancel
-    monkeypatch.setattr(ex, "cancel", lambda _id: (_ for _ in ()).throw(RuntimeError("injected")))
+    monkeypatch.setattr(ex, "cancel", lambda _id, *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
     with pytest.raises(RuntimeError):
         ex.on_bar(bar)
     assert ex.risk_events == [] and order.status.value == "OPEN"
@@ -351,7 +351,7 @@ def test_accepted_retry_returns_the_original_without_deciding_again(cfg, monkeyp
     d2, o2 = _submit(ex, now=later, mkt=_market("0.001", "0.1"))  # new clock: the original still answers
     assert o2 is o1 and d2 == d1 and d2.evaluated_at == d1.evaluated_at and not calls
     assert len(ex.orders) == 3 and ex.risk_events == []
-    ex.cancel(o1.order_id)  # the order moves on; the decision stays historical
+    ex.cancel(o1.order_id, action_id="a", at=NOW, actor="test")  # the order moves on; the decision stays historical
     d3, o3 = _submit(ex)
     assert o3 is o1 and o3.status.value == "CANCELED" and d3.approved and len(ex.orders) == 3
 
@@ -460,7 +460,7 @@ def test_a_failure_at_any_write_boundary_restores_everything(cfg, monkeypatch, s
 def test_a_failed_submission_restores_an_existing_symbol_rule(cfg):
     ex = PaperExchange(cfg, D(10_000), NOW, POL)
     _, first = _submit(ex)  # rules for BTCUSDT: tick 0.1, step 0.001
-    ex.cancel(first.order_id)
+    ex.cancel(first.order_id, action_id="a", at=NOW, actor="test")
     old = dict(ex._rules)
     ex._submissions = _FailOn(ex._submissions, 1)
     with pytest.raises(RuntimeError):
@@ -503,7 +503,7 @@ def _fee_scenario(cfg):
                                _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
     ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))  # cap 0.004
     ex.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.04"))  # another 0.004
-    ex.close_position("BTCUSDT", NOW + 2 * H, D("0.001"))  # cancels the unfilled 0.002 remainder
+    ex.close_position("BTCUSDT", NOW + 2 * H, action_id=str(NOW + 2 * H), actor="t")  # cancels the 0.002 remainder
     ex.on_bar(_bar(2, "100300", "100500", "99500", "100200", v="0.03"))  # sells 0.003
     ex.on_bar(_bar(3, "100300", "100500", "99500", "100200", v="5"))  # sells the rest
     return ex, d, order
@@ -539,7 +539,7 @@ def test_the_pool_after_the_first_partial_exit_is_the_rounded_up_share(cfg):
     ex2.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.04"))
     pool = sum((f.fee for f in ex2.fills), D(0))
     assert ex2.positions["BTCUSDT"].entry_fees == pool  # two entry fees, none attributed away yet
-    ex2.close_position("BTCUSDT", NOW + 2 * H, D("0.001"))
+    ex2.close_position("BTCUSDT", NOW + 2 * H, action_id=str(NOW + 2 * H), actor="t")
     ex2.on_bar(_bar(2, "100300", "100500", "99500", "100200", v="0.03"))
     exact_left = Fraction(pool) * Fraction(5, 8)
     expected = D(-(-exact_left * 10**8 // 1)) / 10**8
@@ -672,8 +672,8 @@ def _two_lifecycles(cfg):
                                                          proposed_take_profit="130000")),
                            _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW, marks={})
     ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))  # buys 0.004
-    ex.cancel(a.order_id)  # the remainder is dropped; exits now cover 0.004
-    ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    ex.cancel(a.order_id, action_id="a", at=NOW, actor="test")  # the remainder is dropped; exits now cover 0.004
+    ex.close_position("BTCUSDT", NOW + H, action_id=str(NOW + H), actor="t")
     ex.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.02"))  # sells 0.002
     ex.on_bar(_bar(2, "100200", "100500", "99500", "100200", v="5"))  # sells the other 0.002
     assert ex.positions["BTCUSDT"].qty == 0 and ex.positions["BTCUSDT"].entry_fees == 0
@@ -718,7 +718,7 @@ def test_entry_fees_reconcile_across_completed_and_open_lifecycles(cfg):
     assert buy_fees == shares + sum(pool.values(), D(0))  # every entry fee attributed exactly once, both lifecycles
     assert ex.ledger.balance(FEES) == buy_fees + sell_fees
     assert pool["BTCUSDT"] == ex.positions["BTCUSDT"].entry_fees
-    ex.close_position("BTCUSDT", NOW + 5 * H, D("0.001"))
+    ex.close_position("BTCUSDT", NOW + 5 * H, action_id=str(NOW + 5 * H), actor="t")
     ex.on_bar(_bar(5, "100200", "100500", "99500", "100200", v="50"))
     assert ex.positions["BTCUSDT"].qty == 0 and ex.positions["BTCUSDT"].entry_fees == 0  # flat: zero pool
     assert ex.reconcile() == []
@@ -824,7 +824,7 @@ def test_a_take_profit_partial_then_a_stop_final_counts_every_exit(cfg):
 def test_a_manual_close_with_a_big_loss_is_not_a_stop_gap_event(cfg):
     ex, order = _setup(cfg)
     ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
-    close = ex.close_position("BTCUSDT", NOW + H, D("0.001"))
+    close = ex.close_position("BTCUSDT", NOW + H, action_id=str(NOW + H), actor="t")
     assert all(o.status.value == "CANCELED" for o in ex.orders.values() if o.parent_id == order.order_id)
     ex.on_bar(_bar(1, "90000", "90500", "88000", "89000"))  # the stop level was crossed, but the stop is gone
     assert [ex.orders[f.order_id].kind for f in ex.fills if f.side is Side.SELL] == [OrderType.MARKET]

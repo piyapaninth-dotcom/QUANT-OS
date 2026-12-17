@@ -132,7 +132,7 @@ def _partial_scenario(cfg, context=None, *, close=True):
         ex.on_bar(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))
         ex.on_bar(_bar(1, "100200", "100500", "99500", "100200", v="0.04"))
         if close:
-            ex.close_position("BTCUSDT", NOW + 2 * h, D("0.001"))
+            ex.close_position("BTCUSDT", NOW + 2 * h, action_id=str(NOW + 2 * h), actor="t")
             ex.on_bar(_bar(2, "100300", "100500", "99500", "100200", v="0.03"))
             ex.on_bar(_bar(3, "100300", "100500", "99500", "100200", v="5"))
         assert ex.reconcile() == []

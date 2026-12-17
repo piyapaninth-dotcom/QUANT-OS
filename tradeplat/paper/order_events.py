@@ -28,9 +28,9 @@ CANCEL_REASONS = frozenset({
     "parent_unfilled", "overdraw", "manual_close", "operator"})
 
 _FIELDS: dict[OrderEventType, tuple[str, ...]] = {  # the exact content names of each type, name-sorted
-    OrderEventType.ORDER_CREATED: ("kind", "original_qty", "original_reserved_cash", "side", "step_size", "symbol",
-                                   "tick_size"),
-    OrderEventType.ORDER_CANCELED: ("cause_ref", "filled_qty_at_cancel", "reason"),
+    OrderEventType.ORDER_CREATED: ("actor", "kind", "original_qty", "original_reserved_cash", "side", "step_size",
+                                   "symbol", "tick_size"),
+    OrderEventType.ORDER_CANCELED: ("actor", "cause_ref", "filled_qty_at_cancel", "reason"),
     OrderEventType.ORDER_EXPIRED: ("bar_key", "expires_at"),
     OrderEventType.ORDER_RESIZED: ("new_qty", "old_qty", "reason"),
 }
@@ -77,6 +77,11 @@ class OrderEventLog:
         self._ids: dict[str, str] = {}
         self._count: dict[str, int] = {}
         self._ended: set[str] = set()
+
+    def __eq__(self, other: object) -> bool:  # the log is its events: equal events, equal log (state comparisons)
+        return isinstance(other, OrderEventLog) and self.events == other.events
+
+    __hash__ = None  # type: ignore[assignment]
 
     def next_ordinal(self, order_id: str) -> int:
         return self._count.get(order_id, 0)

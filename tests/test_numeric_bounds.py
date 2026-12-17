@@ -61,7 +61,8 @@ def sale_exceeding_the_bound_by_one_quantum(cfg):
     def run(policy):
         ex, _ = _setup(cfg, policy)
         ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
-        ex.close_position("BTCUSDT", _bar(1, "120000", "121000", "119000", "120500").open_time, D("0.001"))
+        ex.close_position("BTCUSDT", _bar(1, "120000", "121000", "119000", "120500").open_time, action_id="c",
+                          actor="x")
         return ex
 
     ref = run(POL)

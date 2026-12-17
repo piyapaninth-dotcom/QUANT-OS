@@ -93,7 +93,7 @@ def test_partial_entries_partial_exit_and_two_lifecycles(cfg):
 
 def test_manual_close_verifies(cfg):
     ex, _ = _held(cfg)
-    ex.close_position("BTCUSDT", _bar(1, *ENTRY_BAR).open_time, D("0.001"))
+    ex.close_position("BTCUSDT", _bar(1, *ENTRY_BAR).open_time, action_id=str(_bar(1, *ENTRY_BAR).open_time), actor="t")
     ex.on_bar(_bar(1, *ENTRY_BAR))
     assert run(ex, cfg).verified
 

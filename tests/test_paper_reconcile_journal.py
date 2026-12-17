@@ -21,7 +21,7 @@ def test_clean_histories_reconcile_clean(cfg):
     for ex in (_setup(cfg)[0], _held(cfg)[0], history(cfg)):
         assert ex.reconcile() == []
     ex, _ = _held(cfg)
-    ex.close_position("BTCUSDT", _bar(1, *ENTRY_BAR).open_time, D("0.001"))
+    ex.close_position("BTCUSDT", _bar(1, *ENTRY_BAR).open_time, action_id=str(_bar(1, *ENTRY_BAR).open_time), actor="t")
     ex.on_bar(_bar(1, *ENTRY_BAR))
     assert ex.reconcile() == []
 

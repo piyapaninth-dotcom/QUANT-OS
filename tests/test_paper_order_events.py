@@ -1,4 +1,5 @@
 """OrderEvent: identity, validation and the append-only log (M5-G4-C-D1). Pure module, no exchange wiring yet."""
+# ruff: noqa: E501
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -8,9 +9,9 @@ from tradeplat.paper.order_events import CANCEL_REASONS, OrderEvent, OrderEventL
 from tradeplat.paper.order_events import OrderEventType as T
 
 AT = datetime(2026, 1, 1, 12, tzinfo=UTC)
-CREATED = (("kind", "MARKET"), ("original_qty", "1"), ("original_reserved_cash", "100"), ("side", "BUY"),
+CREATED = (("actor", "submission"), ("kind", "MARKET"), ("original_qty", "1"), ("original_reserved_cash", "100"), ("side", "BUY"),
            ("step_size", "0.001"), ("symbol", "BTCUSDT"), ("tick_size", "0.01"))
-CANCELED = (("cause_ref", "bar1"), ("filled_qty_at_cancel", "0"), ("reason", "halt"))
+CANCELED = (("actor", "system"), ("cause_ref", "bar1"), ("filled_qty_at_cancel", "0"), ("reason", "halt"))
 
 
 def created(oid="o1", at=AT):
@@ -18,8 +19,8 @@ def created(oid="o1", at=AT):
 
 
 def canceled(oid="o1", n=1, reason="halt"):
-    return OrderEvent(oid, T.ORDER_CANCELED, n, AT, (("cause_ref", "bar1"), ("filled_qty_at_cancel", "0"),
-                                                      ("reason", reason)))
+    return OrderEvent(oid, T.ORDER_CANCELED, n, AT, (("actor", "system"), ("cause_ref", "bar1"),
+                                                      ("filled_qty_at_cancel", "0"), ("reason", reason)))
 
 
 def test_fixed_vector():  # literal hex: any change to the identity rule must be deliberate

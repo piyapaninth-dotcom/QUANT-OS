@@ -76,7 +76,7 @@ def sc_partial_entry_manual_close(cfg):
         out = []
         for i, b in enumerate(bs):
             if i == 2:
-                e.close_position("BTCUSDT", NOW + 2 * H, D("0.001"))
+                e.close_position("BTCUSDT", NOW + 2 * H, action_id=str(NOW + 2 * H), actor="t")
             e.on_bar(b)
             out.append(b)
         return out

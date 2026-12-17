@@ -93,8 +93,8 @@ def test_two_lifecycles_on_one_symbol_stay_consistent_after_every_bar(cfg):
     a = _entry(ex, "t-00000001")
     step(_bar(0, "100000", "100500", "99500", "100200", v="0.04"))  # partial entry 0.004
     step(_bar(1, "100200", "100500", "99500", "100200", v="0.04"))  # another 0.004
-    ex.cancel(a.order_id)  # drop the unfilled 0.002
-    ex.close_position("BTCUSDT", NOW + 2 * H, D("0.001"))
+    ex.cancel(a.order_id, action_id="a", at=NOW, actor="test")  # drop the unfilled 0.002
+    ex.close_position("BTCUSDT", NOW + 2 * H, action_id=str(NOW + 2 * H), actor="t")
     step(_bar(2, "100300", "100500", "99500", "100200", v="0.03"))  # partial exit 0.003
     step(_bar(3, "100300", "100500", "99500", "100200", v="5"))  # final exit
     pos = ex.positions["BTCUSDT"]
@@ -107,8 +107,8 @@ def test_two_lifecycles_on_one_symbol_stay_consistent_after_every_bar(cfg):
     assert first_b.order_id == b.order_id and pos.entry_fees == first_b.fee  # nothing inherited from A
     assert {k: v for k, v in ex._fill_budgets.items() if k in a_budgets} == a_budgets
     assert ex._lifecycles[a.order_id] == a_life and set(ex._fill_budgets) - set(a_budgets) == {first_b.fill_id}
-    ex.cancel(b.order_id)
-    ex.close_position("BTCUSDT", NOW + 5 * H, D("0.001"))
+    ex.cancel(b.order_id, action_id="a", at=NOW, actor="test")
+    ex.close_position("BTCUSDT", NOW + 5 * H, action_id=str(NOW + 5 * H), actor="t")
     step(_bar(5, "100200", "100500", "99500", "100200", v="0.02"))
     step(_bar(6, "100200", "100500", "99500", "100200", v="5"))
     assert pos.qty == 0 and set(ex._lifecycles) == {a.order_id, b.order_id}

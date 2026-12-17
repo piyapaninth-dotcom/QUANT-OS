@@ -33,6 +33,7 @@ from tradeplat.paper.journal_meta import deposit_meta, fill_meta
 from tradeplat.paper.journal_replay import replay_journal
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, LedgerError, Line, asset
 from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
+from tradeplat.paper.order_events import OrderEvent, OrderEventLog, OrderEventType
 from tradeplat.trading.risk import evaluate
 from tradeplat.trading.rules import (
     cash_violations,
@@ -91,6 +92,8 @@ def _free_cash(cash: Fraction, held: Fraction, quantum: Decimal) -> Decimal:
     exact comparison, so at fill time this loses nothing."""
     q = _fr(quantum)
     return _dec(max(cash - held, Fraction(0)) // q * q)
+# the risk-event reason text of a bar-time cancellation -> its closed OrderEvent cancel reason
+_CANCEL_REASON = {"entries_blocked_at_bar_start": "entries_blocked"}
 # Within one bar the intra-bar order is unknown: stops are served first, so SL beats TP when both are hit.
 PRIORITY = {OrderType.STOP_LOSS: 0, OrderType.MARKET: 1, OrderType.TAKE_PROFIT: 2, OrderType.LIMIT: 3}
 
@@ -112,6 +115,22 @@ class Order:
     reserved_cash: Decimal = ZERO
     filled_qty: Decimal = ZERO
     status: Status = Status.OPEN
+    original_qty: Decimal = ZERO  # the definition at creation, never changed (qty is the effective quantity)
+    terminal_reason: str | None = None  # "COMPLETE" or "DUST" once FILLED (order-status-v1)
+    residual_qty: Decimal = ZERO  # what a DUST order left unfilled: below one step, terminal
+
+    def __post_init__(self) -> None:
+        if self.original_qty == 0:
+            self.original_qty = self.qty
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "original_qty" and self.__dict__.get(name, ZERO) != 0 and value != self.__dict__[name]:
+            raise AttributeError("original_qty is immutable")
+        object.__setattr__(self, name, value)
+
+    @property
+    def effective_qty(self) -> Decimal:
+        return self.qty
 
     @property
     def remaining(self) -> Decimal:
@@ -144,6 +163,7 @@ class Submission:
     peak_after: Decimal | None = None
     equity_used: Decimal | None = None
     marks_used: tuple[tuple[str, Decimal], ...] = ()
+    risk_config_sha256: str = ""  # the exchange-level risk configuration this outcome was decided under
 
 
 class LifecycleError(ValueError):
@@ -212,6 +232,7 @@ class PaperExchange:
     fills: list[Fill] = field(default_factory=list)
     positions: dict[str, Pos] = field(default_factory=dict)
     risk_events: list[RiskEvent] = field(default_factory=list)
+    order_events: OrderEventLog = field(default_factory=OrderEventLog)  # append-only order definitions and endings
     reporting_failures: list[ReportingFailure] = field(default_factory=list)
     _event_ids: dict[str, str] = field(default_factory=dict)  # event_id -> content fingerprint
     _submissions: dict[str, Submission] = field(default_factory=dict)  # trade_id -> its one outcome
@@ -227,6 +248,7 @@ class PaperExchange:
     _peak: Decimal = ZERO
     _marks: dict[str, Decimal] = field(default_factory=dict)  # last closed-bar price per symbol
     _policy_fp: str = ""  # policy identity at creation; reconcile refuses a different one
+    _risk_config_sha256: str = ""  # risk configuration identity at creation; a submission refuses a different one
     _rules: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)  # symbol -> (tick, step)
 
     def __post_init__(self) -> None:
@@ -236,6 +258,7 @@ class PaperExchange:
                                deposit_meta(amount=self.initial_cash, policy_fingerprint=self.policy.fingerprint)))
         self._peak = self.initial_cash
         self._policy_fp = self.policy.fingerprint
+        self._risk_config_sha256 = self.cfg.sha256
 
     # ---- state -----------------------------------------------------------------------------------------------
     @property
@@ -251,7 +274,7 @@ class PaperExchange:
         was_halted, restore = self.halted, self._snapshot()
         try:
             self.halted = True
-            done, failed = self._cancel_live_entries()
+            done, failed = self._cancel_live_entries(now, "halt", "direct_halt")
             if failed:
                 raise failed[0][1]
             for o in done:
@@ -261,14 +284,15 @@ class PaperExchange:
             self.halted = was_halted
             raise
 
-    def _cancel_live_entries(self) -> tuple[list[Order], list[tuple[Order, Exception]]]:
+    def _cancel_live_entries(self, at: datetime, reason: str,
+                             cause_ref: str) -> tuple[list[Order], list[tuple[Order, Exception]]]:
         """Cancel every live BUY on its own, so one failure does not stop the rest. Returns the orders that really
         moved to CANCELED and the ones whose cancellation raised."""
         done: list[Order] = []
         failed: list[tuple[Order, Exception]] = []
         for o in [x for x in self.orders.values() if x.side is Side.BUY and x.status in LIVE]:
             try:
-                self.cancel(o.order_id)
+                self.cancel(o.order_id, action_id=cause_ref, at=at, actor="system", reason=reason)
             except Exception as exc:  # noqa: BLE001 - reported by the caller; BaseException still propagates
                 failed.append((o, exc))
                 continue
@@ -286,7 +310,7 @@ class PaperExchange:
         """Fail-closed cleanup inside or after a bar: it never raises an ordinary Exception, so it can neither reverse a
         valid protective exit nor replace the error being handled. A cancellation that raised is a diagnostic failure
         (the entry stays blocked by `entries_blocked`); an event is recorded only for a confirmed cancellation."""
-        done, failed = self._cancel_live_entries()
+        done, failed = self._cancel_live_entries(at, _CANCEL_REASON.get(reason, reason), bar_key)
         for o, exc in failed:
             self._note_diagnostic(o.order_id, bar_key, f"cancel_failed:{type(exc).__name__}")
         for o in done:
@@ -366,6 +390,8 @@ class PaperExchange:
         """Risk-check a long entry; if approved, create the entry order plus its stop-loss/take-profit orders."""
         if kind not in (OrderType.MARKET, OrderType.LIMIT):
             raise ValueError("an entry is a MARKET or LIMIT order")
+        if self.cfg.sha256 != self._risk_config_sha256:
+            raise ValueError("the risk configuration changed since the exchange was created")
         fp = proposal_fingerprint(p)
         if (prior := self._submissions.get(p.trade_id)) is not None:  # one trade id = one submission, ever
             if prior.fingerprint != fp:
@@ -394,7 +420,7 @@ class PaperExchange:
                                                          ("tp", OrderType.TAKE_PROFIT, p.proposed_take_profit))]
         sub = Submission(fp, decision.model_copy(deep=True), orders[0].order_id if orders else None,
                          event.event_id if event else None, now, self._peak, snap.peak_equity, equity,
-                         tuple(sorted(marks.items())))
+                         tuple(sorted(marks.items())), self._risk_config_sha256)
         life = (Lifecycle(orders[0].order_id, p.symbol, snap.equity, risk_budget(snap.equity, self.cfg),
                           decision.risk_config_sha256, now) if orders else None)
         self._commit_submission(p, sub, orders, event, (mkt.rules.tick_size, mkt.rules.step_size), life)
@@ -404,6 +430,7 @@ class PaperExchange:
                            rules: tuple[Decimal, Decimal], life: Lifecycle | None = None) -> None:
         """Write a prepared submission all-or-nothing: registry, event, orders, seen-trade set and symbol rules."""
         n_events, old_rules = len(self.risk_events), self._rules.get(p.symbol)
+        n_order_events = len(self.order_events.events)
         was_seen = p.trade_id in self._seen_trades
         old_peak = self._peak
         try:
@@ -412,6 +439,7 @@ class PaperExchange:
                 record(self.risk_events, self._event_ids, event)
             for o in orders:
                 self.orders[o.order_id] = o
+                self._emit_created(o, sub.at)
             if orders:
                 self._seen_trades.add(p.trade_id)
                 self._rules[p.symbol] = rules
@@ -421,6 +449,7 @@ class PaperExchange:
         except BaseException:
             self._peak = old_peak
             forget_after(self.risk_events, self._event_ids, n_events)
+            self.order_events.truncate_to(n_order_events)
             for o in orders:
                 self.orders.pop(o.order_id, None)
             if not was_seen:
@@ -434,39 +463,99 @@ class PaperExchange:
                 self._lifecycles.pop(life.entry_order_id, None)
             raise
 
-    def cancel(self, order_id: str) -> None:
-        o = self.orders[order_id]
-        if o.status in LIVE:
-            o.status = Status.CANCELED
-        if o.side is Side.BUY and o.filled_qty == 0:  # nothing bought: its protective orders have nothing to protect
-            self._cancel_children(o.order_id)
-        elif o.side is Side.BUY and o.status is Status.CANCELED:  # remainder dropped: exits now cover what was bought
-            for c in self.orders.values():
-                if c.parent_id == o.order_id and c.status in LIVE and c.filled_qty == 0:
-                    c.qty = o.filled_qty
+    def _emit(self, o: Order, etype: OrderEventType, at: datetime, /, **data: str) -> None:
+        """Append one order event; the ordinal is the committed count of this order's events."""
+        self.order_events.append(OrderEvent(o.order_id, etype, self.order_events.next_ordinal(o.order_id), at,
+                                            tuple(sorted(data.items()))))
 
-    def close_position(self, symbol: str, now: datetime, step_size: Decimal) -> Order:
+    def _emit_created(self, o: Order, at: datetime, actor: str = "submission") -> None:
+        self._emit(o, OrderEventType.ORDER_CREATED, at, actor=actor, kind=str(o.kind),
+                   original_qty=canonical_text(o.original_qty),
+                   original_reserved_cash=canonical_text(o.reserved_cash), side=str(o.side),
+                   step_size=canonical_text(o.step_size), symbol=o.symbol, tick_size=canonical_text(o.tick_size))
+
+    def _cancel_order(self, o: Order, reason: str, cause_ref: str, at: datetime, actor: str = "system") -> None:
+        """Record the cancellation, then change the status (the event first, so a refused event leaves no status)."""
+        self._emit(o, OrderEventType.ORDER_CANCELED, at, actor=actor, cause_ref=cause_ref,
+                   filled_qty_at_cancel=canonical_text(o.filled_qty), reason=reason)
+        o.status = Status.CANCELED
+
+    def _undoing(self, orders: list[Order]) -> Callable[[], None]:
+        """A local undo for a multi-order change: statuses, quantities and the order events written since."""
+        saved, n = [(o, dict(vars(o))) for o in orders], len(self.order_events.events)
+
+        def undo() -> None:
+            for o, state in saved:
+                vars(o).update(state)
+            self.order_events.truncate_to(n)
+        return undo
+
+    @staticmethod
+    def _who(action_id: str, actor: str, at: datetime) -> None:
+        if not (isinstance(action_id, str) and action_id and isinstance(actor, str) and actor):
+            raise ValueError("an action needs a non-empty action_id and actor")
+        if at.utcoffset() is None:
+            raise ValueError("an action needs a timezone-aware time")
+
+    def cancel(self, order_id: str, *, action_id: str, at: datetime, actor: str, reason: str = "operator") -> None:
+        """All or nothing. The action is identified by `action_id` (the cause reference of every event it writes),
+        stamped with `at` and attributed to `actor`; there is no implicit time."""
+        self._who(action_id, actor, at)
+        o = self.orders[order_id]
+        undo = self._undoing([o, *(c for c in self.orders.values() if c.parent_id == o.order_id)])
+        try:
+            if o.status in LIVE:
+                self._cancel_order(o, reason, action_id, at, actor)
+            if o.side is Side.BUY and o.filled_qty == 0:  # nothing bought: exits protect nothing
+                self._cancel_children(o.order_id, "parent_unfilled", action_id, at, actor)
+            elif o.side is Side.BUY and o.status is Status.CANCELED:  # remainder dropped: exits cover what was bought
+                for c in self.orders.values():
+                    if c.parent_id == o.order_id and c.status in LIVE and c.filled_qty == 0 and c.qty != o.filled_qty:
+                        self._emit(c, OrderEventType.ORDER_RESIZED, at, new_qty=canonical_text(o.filled_qty),
+                                   old_qty=canonical_text(c.qty), reason="parent_partial_cancel")
+                        c.qty = o.filled_qty
+        except BaseException:
+            undo()
+            raise
+
+    def close_position(self, symbol: str, now: datetime, *, action_id: str, actor: str) -> Order:
         """Market-sell the whole position next bar. Every live order for the symbol (entry remainders and protective
-        exits) is cancelled first, so nothing can add to the position or double-sell it. Calling it again while a
-        manual close is still live returns that same order."""
+        exits) is cancelled first, so nothing can add to the position or double-sell it. The close order is
+        `close:<symbol>:<action_id>`: the same action returns the same order, and so does a manual close still live.
+        Tick and step come from the held lifecycle's own entry order, never from the caller or the symbol registry.
+        All or nothing."""
+        self._who(action_id, actor, now)
+        oid = f"close:{symbol}:{action_id}"
+        if oid in self.orders:
+            return self.orders[oid]
         pos = self.positions.get(symbol)
         if pos is None or pos.qty <= 0:
             raise ValueError(f"no position in {symbol}")
         for o in self.orders.values():
             if o.symbol == symbol and o.side is Side.SELL and o.kind is OrderType.MARKET and o.status in LIVE:
                 return o
-        for o in self.orders.values():
-            if o.symbol == symbol and o.status in LIVE:
-                o.status = Status.CANCELED
-        order = Order(f"close:{symbol}:{now.isoformat()}", symbol, Side.SELL, OrderType.MARKET, pos.qty, None,
-                      step_size, self._rules[symbol][0], now, now)
+        entry = self.orders.get(pos.lifecycle_id)
+        if entry is None:
+            raise ValueError(f"the position in {symbol} has no entry order to take its rules from")
+        live = [o for o in self.orders.values() if o.symbol == symbol and o.status in LIVE]
+        order = Order(oid, symbol, Side.SELL, OrderType.MARKET, pos.qty, None, entry.step_size, entry.tick_size,
+                      now, now)
+        undo = self._undoing(live)
+        try:
+            for o in live:
+                self._cancel_order(o, "manual_close", action_id, now, actor)
+            self._emit_created(order, now, actor)
+        except BaseException:
+            undo()
+            raise
         self.orders[order.order_id] = order
         return order
 
-    def _cancel_children(self, parent_id: str) -> None:
+    def _cancel_children(self, parent_id: str, reason: str, cause_ref: str, at: datetime,
+                         actor: str = "system") -> None:
         for o in self.orders.values():
             if o.parent_id == parent_id and o.status in LIVE:
-                o.status = Status.CANCELED
+                self._cancel_order(o, reason, cause_ref, at, actor)
 
     # ---- simulation ------------------------------------------------------------------------------------------
     def on_bar(self, bar: Bar) -> list[Fill]:
@@ -547,6 +636,7 @@ class PaperExchange:
         budget_keys = set(self._fill_budgets)
         n_entries, n_fills, n_events = len(self.ledger.entries), len(self.fills), len(self.risk_events)
         n_failures, n_gaps = len(self.reporting_failures), len(self._bar_gaps)
+        n_order_events = len(self.order_events.events)
 
         def undo() -> None:
             for o, state in orders:
@@ -561,6 +651,7 @@ class PaperExchange:
                 del self.ledger._by_id[e.entry_id]
             del self.ledger.entries[n_entries:], self.fills[n_fills:]
             forget_after(self.risk_events, self._event_ids, n_events)
+            self.order_events.truncate_to(n_order_events)
             del self.reporting_failures[n_failures:]
             for g in self._bar_gaps[n_gaps:]:  # exactly the gap ids this bar added
                 self._gap_ids.pop(g.gap_id, None)
@@ -580,9 +671,11 @@ class PaperExchange:
             if o.side is Side.BUY and self.entries_blocked:  # a cancellation that failed must not let it fill
                 continue
             if o.expires_at is not None and bar.open_time >= o.expires_at:
+                self._emit(o, OrderEventType.ORDER_EXPIRED, bar.close_time, bar_key=bar.key,
+                           expires_at=o.expires_at.astimezone(UTC).isoformat())
                 o.status = Status.EXPIRED
                 if o.side is Side.BUY and o.filled_qty == 0:
-                    self._cancel_children(o.order_id)
+                    self._cancel_children(o.order_id, "parent_unfilled", bar.key, bar.close_time)
                 continue
             raw = fill_price(o.side, o.kind, o.price, bar, Decimal(0))
             if raw is None:
@@ -599,7 +692,8 @@ class PaperExchange:
                 record(self.risk_events, self._event_ids, RiskEvent(
                     o.order_id, bar.close_time, tuple(sorted(refused)), "execution", bar.key,
                     EventType.ENTRY_REFUSED_AT_FILL))
-                self.cancel(o.order_id)  # the unfilled remainder is dropped for good; a new entry needs a new proposal
+                self.cancel(o.order_id, action_id=bar.key, at=bar.close_time, actor="system",
+                            reason="refused_at_fill")  # the remainder is dropped for good
                 continue
             f = self._apply(o, qty, price, bar)
             if f is not None and o.side is Side.BUY:
@@ -744,8 +838,8 @@ class PaperExchange:
             new_fees = pol.check_amount(add(pos.entry_fees, fee), "entry fee pool")
             outlay = add(gross, fee)
             if outlay > self.cash:  # reservation should prevent this; fail safe, never overdraw
-                o.status = Status.CANCELED
-                self._cancel_children(o.order_id)
+                self._cancel_order(o, "overdraw", fill_id, bar.close_time)
+                self._cancel_children(o.order_id, "overdraw", fill_id, bar.close_time)
                 return None
             lines = (Line(asset(o.symbol), debit=gross), Line(FEES, debit=fee), Line(CASH, credit=outlay))
         else:
@@ -767,6 +861,8 @@ class PaperExchange:
         pos.lifecycle_id = life if new_qty > 0 else ""  # the journal kept it; the live position forgets it when flat
         o.filled_qty = add(o.filled_qty, qty)
         o.status = Status.FILLED if o.remaining <= 0 or o.remaining < o.step_size else Status.PARTIALLY_FILLED
+        if o.status is Status.FILLED:  # order-status-v1: a residual below one step is dust, terminal and recorded
+            o.terminal_reason, o.residual_qty = ("COMPLETE", ZERO) if o.remaining <= 0 else ("DUST", o.remaining)
         fill = Fill(fill_id, o.order_id, o.symbol, o.side, qty, price, fee, bar.close_time)
         self.fills.append(fill)
         if o.side is Side.BUY:
@@ -778,7 +874,7 @@ class PaperExchange:
         elif pos.qty == 0:  # flat: cancel the sibling exit and any unfilled entry remainder
             for c in self.orders.values():
                 if c.symbol == o.symbol and c.status in LIVE and c.order_id != o.order_id:
-                    c.status = Status.CANCELED
+                    self._cancel_order(c, "sibling_flat", fill_id, bar.close_time)
         return fill
 
     # ---- audit -----------------------------------------------------------------------------------------------
