@@ -11,9 +11,13 @@ revision (down_revision = ("0007", "0008")); do NOT renumber either (D-023, item
 Four new tables, nothing existing is touched. No order, balance or execution credential column exists: the journal
 stores canonical evidence records of a SIMULATED exchange.
 
-NO TRIGGERS. Unlike 0006 this revision adds no append-only triggers: tamper EVIDENCE comes from the hash chain and
-the independent recovery check (tradeplat/paper/recovery.py), not from the database. A privileged role can still edit
-rows; verify_chain / reconstruct will report it. Add triggers (both dialects) in a later revision if wanted.
+APPEND-ONLY. Triggers refuse UPDATE, DELETE and (PostgreSQL) TRUNCATE on paper_journal_entries,
+paper_journal_evidence and paper_journal_conflicts. paper_journal_head is the one mutable row: a trigger refuses DELETE,
+TRUNCATE, a change of journal_id or genesis_hash, and any backwards move of head_seq or writer_epoch. A privileged role
+(the table owner, a superuser) can still drop the triggers: this is tamper EVIDENCE for ordinary code paths,
+and the hash
+chain plus tradeplat/paper/recovery.py remain the independent check. Triggers are written twice (SQLite RAISE(ABORT),
+PostgreSQL plpgsql); the PostgreSQL branch has NOT been run (none available where this was written).
 
 SINGLE WRITER. The writer takes a PostgreSQL advisory lock and compare-and-sets paper_journal_head
 (head_seq, head_hash, writer_epoch) in the same transaction that inserts the unit's entry and evidence rows.
@@ -109,6 +113,47 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("conflict_id", name=op.f("pk_paper_journal_conflicts")),
         ck("paper_journal_conflicts", "code_set", "length(trim(code)) > 0"),
     )
+    _triggers(op.get_context().dialect.name)
+
+
+APPEND_ONLY = ("paper_journal_entries", "paper_journal_evidence", "paper_journal_conflicts")
+
+
+def _triggers(dialect: str) -> None:
+    if dialect == "sqlite":
+        for table in APPEND_ONLY:
+            for action in ("UPDATE", "DELETE"):
+                op.execute(f"CREATE TRIGGER trg_{table}_no_{action.lower()} BEFORE {action} ON {table} "
+                           f"BEGIN SELECT RAISE(ABORT, '{table} is append-only - {action} refused'); END")
+        op.execute("CREATE TRIGGER trg_paper_journal_head_no_delete BEFORE DELETE ON paper_journal_head "
+                   "BEGIN SELECT RAISE(ABORT, 'paper_journal_head is never deleted'); END")
+        op.execute("CREATE TRIGGER trg_paper_journal_head_guard BEFORE UPDATE ON paper_journal_head "
+                   "WHEN NEW.journal_id IS NOT OLD.journal_id OR NEW.genesis_hash IS NOT OLD.genesis_hash "
+                   "OR NEW.head_seq < OLD.head_seq OR NEW.writer_epoch < OLD.writer_epoch "
+                   "BEGIN SELECT RAISE(ABORT, 'paper_journal_head update refused - identity is fixed and the head "
+                   "only moves forward'); END")
+    elif dialect == "postgresql":
+        op.execute("CREATE FUNCTION paper_journal_reject() RETURNS trigger LANGUAGE plpgsql AS $fn$ "
+                   "BEGIN RAISE EXCEPTION USING MESSAGE = TG_TABLE_NAME || ' is append-only - ' || TG_OP "
+                   "|| ' refused', "
+                   "ERRCODE = 'integrity_constraint_violation'; END $fn$")
+        for table in (*APPEND_ONLY, "paper_journal_head"):
+            op.execute(f"CREATE TRIGGER trg_{table}_no_truncate BEFORE TRUNCATE ON {table} "
+                       "FOR EACH STATEMENT EXECUTE FUNCTION paper_journal_reject()")
+        for table in APPEND_ONLY:
+            op.execute(f"CREATE TRIGGER trg_{table}_no_change BEFORE UPDATE OR DELETE ON {table} "
+                       "FOR EACH ROW EXECUTE FUNCTION paper_journal_reject()")
+        op.execute("CREATE FUNCTION paper_journal_head_guard() RETURNS trigger LANGUAGE plpgsql AS $fn$ "
+                   "BEGIN IF TG_OP = 'DELETE' THEN RAISE EXCEPTION USING MESSAGE = 'paper_journal_head is never "
+                   "deleted', ERRCODE = 'integrity_constraint_violation'; END IF; "
+                   "IF NEW.journal_id IS DISTINCT FROM OLD.journal_id OR NEW.genesis_hash IS DISTINCT FROM "
+                   "OLD.genesis_hash OR NEW.head_seq < OLD.head_seq OR NEW.writer_epoch < OLD.writer_epoch THEN "
+                   "RAISE EXCEPTION USING MESSAGE = 'paper_journal_head update refused - identity is fixed and the "
+                   "head only moves forward', ERRCODE = 'integrity_constraint_violation'; END IF; RETURN NEW; END $fn$")
+        op.execute("CREATE TRIGGER trg_paper_journal_head_guard BEFORE UPDATE OR DELETE ON paper_journal_head "
+                   "FOR EACH ROW EXECUTE FUNCTION paper_journal_head_guard()")
+    else:
+        raise RuntimeError(f"migration 0008 has no trigger definitions for {dialect}: refusing to create the journal")
 
 
 def downgrade() -> None:
@@ -120,3 +165,6 @@ def downgrade() -> None:
                                    f"stop every writer, then run alembic with -x {CONFIRM}=yes")
     for table in TABLES:
         op.drop_table(table)
+    if op.get_context().dialect.name == "postgresql":
+        for function in ("paper_journal_head_guard", "paper_journal_reject"):
+            op.execute(f"DROP FUNCTION IF EXISTS {function}()")

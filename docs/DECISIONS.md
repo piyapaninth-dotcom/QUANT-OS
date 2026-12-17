@@ -520,5 +520,5 @@ Made under the owner delegation of D-023; local only.
 4. **In-place rollback kept.** The exchange keeps its snapshot-and-undo rollback with the journal commit as the last step, rather than building state aside and swapping it.
 5. **Valuation unit.** `record_valuation()` is the only way, apart from a submission, to move the peak; it is idempotent per action id.
 6. **Operator actions** are bound to the journal head and a state fingerprint; the plain `resume()` is closed for a journaled exchange.
-7. **Migration 0008 has no triggers** and no PostgreSQL repository yet; tamper evidence is the chain plus recovery verification.
+7. **Migration 0008 has append-only triggers** (entries, evidence, conflicts; a forward-only head row), written for SQLite and PostgreSQL, the PostgreSQL branch unrun; there is no PostgreSQL repository yet.
 
