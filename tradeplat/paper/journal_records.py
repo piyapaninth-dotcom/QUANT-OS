@@ -1,0 +1,85 @@
+"""Canonical evidence records for the journal (M5-G4-C-J1). Pure: builders read plain attributes, import no exchange.
+
+A record is a canonical list (repo encoder: Decimals as canonical text objects, UTC ISO times). `ident` is the record's
+own identity (existing identities are kept: event_id, entry_id, fill_id, gap_id); `fingerprint` hashes the whole record.
+"""
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from tradeplat.core.decimals import canonical_text
+from tradeplat.strategies.canonical import sha256_hex
+
+_SAFE_MESSAGE = re.compile(r"[A-Za-z0-9_:.\-]{1,80}")  # a fixed code or an exception class name, never raw text
+
+
+def _t(t: datetime) -> str:
+    return t.astimezone(UTC).isoformat()
+
+
+def _d(x: Decimal) -> str:
+    return canonical_text(x)
+
+
+@dataclass(frozen=True)
+class Evidence:
+    stream: str
+    ident: str
+    record: tuple[Any, ...]
+
+    @property
+    def fingerprint(self) -> str:
+        return sha256_hex(list(self.record))
+
+    def record_ident(self) -> str:
+        """The identity the record itself carries: record[1], except a reporting failure, which is its content hash."""
+        return sha256_hex(list(self.record)) if self.stream == "reporting_failure" else str(self.record[1])
+
+
+def order_event(e: Any) -> Evidence:
+    rec = ("order_event", e.event_id, e.fingerprint, e.order_id, e.kind.value, e.ordinal, _t(e.at),
+           [list(p) for p in e.data])
+    return Evidence("order_event", e.event_id, rec)
+
+
+def ledger_entry(e: Any) -> Evidence:
+    rec = ("ledger_entry", e.entry_id, _t(e.at), e.memo, [[x.account, _d(x.debit), _d(x.credit)] for x in e.lines],
+           [list(p) for p in e.meta])
+    return Evidence("ledger_entry", e.entry_id, rec)
+
+
+def fill(f: Any) -> Evidence:
+    rec = ("fill", f.fill_id, f.order_id, f.symbol, str(f.side), _d(f.qty), _d(f.price), _d(f.fee), _t(f.at))
+    return Evidence("fill", f.fill_id, rec)
+
+
+def fill_budget(fill_id: str, budget: Decimal) -> Evidence:
+    return Evidence("fill_budget", fill_id, ("fill_budget", fill_id, _d(budget)))
+
+
+def risk_event(e: Any) -> Evidence:
+    rec = ("risk_event", e.event_id, e.fingerprint, e.kind.value, e.trade_id, e.stage, e.bar_key, _t(e.at),
+           sorted(e.violations), [list(p) for p in e.evidence])
+    return Evidence("risk_event", e.event_id, rec)
+
+
+def bar_gap(g: Any) -> Evidence:
+    rec = ("bar_gap", g.gap_id, g.fingerprint, g.symbol, g.timeframe, g.revealed_by_bar_key,
+           _t(g.first_missing_open), g.missing_intervals, g.aligned_to_stream)
+    return Evidence("bar_gap", g.gap_id, rec)
+
+
+def lifecycle(entry_order_id: str, symbol: str, submission_equity: Decimal, submission_budget: Decimal,
+              risk_config_sha256: str, submitted_at: datetime) -> Evidence:
+    return Evidence("lifecycle", entry_order_id, ("lifecycle", entry_order_id, symbol, _d(submission_equity),
+                                                  _d(submission_budget), risk_config_sha256, _t(submitted_at)))
+
+
+def reporting_failure(kind: str, subject_id: str, bar_key: str, message: str) -> Evidence:
+    """Only the established sanitized contract is stored: a fixed code or an exception class name, never raw text."""
+    if not _SAFE_MESSAGE.fullmatch(message):
+        raise ValueError("reporting failure message is not a sanitized code")
+    rec = ("reporting_failure", kind, subject_id, bar_key, message)
+    return Evidence("reporting_failure", sha256_hex(list(rec)), rec)
