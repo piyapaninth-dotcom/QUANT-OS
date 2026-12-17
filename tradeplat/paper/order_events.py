@@ -8,8 +8,10 @@ clock, a database or the ambient Decimal context (content values are already can
 """
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 
+from tradeplat.core.decimals import canonical_text
 from tradeplat.paper.events import ContractError
 from tradeplat.strategies.canonical import sha256_hex
 
@@ -28,12 +30,52 @@ CANCEL_REASONS = frozenset({
     "parent_unfilled", "overdraw", "manual_close", "operator"})
 
 _FIELDS: dict[OrderEventType, tuple[str, ...]] = {  # the exact content names of each type, name-sorted
-    OrderEventType.ORDER_CREATED: ("actor", "kind", "original_qty", "original_reserved_cash", "side", "step_size",
+    OrderEventType.ORDER_CREATED: ("actor", "created_at", "expires_at", "initial_active_from", "kind", "lifecycle_id",
+                                   "original_qty", "original_reserved_cash", "parent_id", "price", "side", "step_size",
                                    "symbol", "tick_size"),
     OrderEventType.ORDER_CANCELED: ("actor", "cause_ref", "filled_qty_at_cancel", "reason"),
     OrderEventType.ORDER_EXPIRED: ("bar_key", "expires_at"),
     OrderEventType.ORDER_RESIZED: ("new_qty", "old_qty", "reason"),
 }
+NULL = "null"  # an absent optional value is written explicitly, never left out
+_KINDS = frozenset({"MARKET", "LIMIT", "STOP_LOSS", "TAKE_PROFIT"})
+_TEXT = ("actor", "lifecycle_id", "symbol")  # non-empty text
+_DECIMALS = ("original_qty", "original_reserved_cash", "step_size", "tick_size")  # canonical Decimal text
+_TIMES = ("created_at", "expires_at", "initial_active_from")  # canonical UTC ISO text, or null where optional
+
+
+def _canonical_decimal(text: str) -> bool:
+    try:
+        return canonical_text(Decimal(text)) == text
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def _canonical_time(text: str) -> bool:
+    try:
+        t = datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    return t.tzinfo is not None and t.astimezone(UTC).isoformat() == text
+
+
+def _check_created(c: dict[str, str], at: datetime) -> None:
+    """The immutable definition must be complete and canonical, so replay needs nothing from the live exchange."""
+    if any(not c[k] or c[k] == NULL for k in _TEXT):
+        raise ContractError("a creation event needs non-empty actor, lifecycle_id and symbol")
+    if c["kind"] not in _KINDS or c["side"] not in ("BUY", "SELL"):
+        raise ContractError("unknown order kind or side")
+    if not all(_canonical_decimal(c[k]) for k in _DECIMALS):
+        raise ContractError("creation decimals must be canonical text")
+    if not (c["price"] == NULL or _canonical_decimal(c["price"])) or (c["parent_id"] != NULL and not c["parent_id"]):
+        raise ContractError("price must be canonical or null and parent_id non-empty or null")
+    if not _canonical_time(c["created_at"]) or any(
+            c[k] != NULL and not _canonical_time(c[k]) for k in ("expires_at", "initial_active_from")):
+        raise ContractError("creation times must be canonical UTC text (null only where optional)")
+    if datetime.fromisoformat(c["created_at"]) != at:
+        raise ContractError("created_at must be the event time")
+
+
 _TERMINAL = (OrderEventType.ORDER_CANCELED, OrderEventType.ORDER_EXPIRED)
 
 
@@ -56,6 +98,8 @@ class OrderEvent:
         if names != _FIELDS[self.kind]:  # sorted, unique, complete and nothing extra, all at once
             raise ContractError(f"{self.kind} needs exactly {_FIELDS[self.kind]}")
         content = dict(self.data)
+        if self.kind is OrderEventType.ORDER_CREATED:
+            _check_created(content, self.at)
         if self.kind is OrderEventType.ORDER_CANCELED and content["reason"] not in CANCEL_REASONS:
             raise ContractError("unknown cancel reason")
         if self.kind is OrderEventType.ORDER_RESIZED and content["reason"] != "parent_partial_cancel":

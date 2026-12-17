@@ -9,13 +9,21 @@ from tradeplat.paper.order_events import CANCEL_REASONS, OrderEvent, OrderEventL
 from tradeplat.paper.order_events import OrderEventType as T
 
 AT = datetime(2026, 1, 1, 12, tzinfo=UTC)
-CREATED = (("actor", "submission"), ("kind", "MARKET"), ("original_qty", "1"), ("original_reserved_cash", "100"), ("side", "BUY"),
-           ("step_size", "0.001"), ("symbol", "BTCUSDT"), ("tick_size", "0.01"))
+def created_data(at=AT, **over):
+    d = {"actor": "submission", "created_at": at.astimezone(UTC).isoformat(), "expires_at": "null",
+         "initial_active_from": at.astimezone(UTC).isoformat(),
+         "kind": "MARKET", "lifecycle_id": "o1", "original_qty": "1", "original_reserved_cash": "100",
+         "parent_id": "null", "price": "null", "side": "BUY", "step_size": "0.001", "symbol": "BTCUSDT",
+         "tick_size": "0.01"} | over
+    return tuple(sorted(d.items()))
+
+
+CREATED = created_data()
 CANCELED = (("actor", "system"), ("cause_ref", "bar1"), ("filled_qty_at_cancel", "0"), ("reason", "halt"))
 
 
 def created(oid="o1", at=AT):
-    return OrderEvent(oid, T.ORDER_CREATED, 0, at, CREATED)
+    return OrderEvent(oid, T.ORDER_CREATED, 0, at, created_data(at))
 
 
 def canceled(oid="o1", n=1, reason="halt"):
@@ -44,11 +52,26 @@ def test_time_is_the_same_instant_in_any_offset():
     dict(ordinal=-1), dict(ordinal=True), dict(ordinal=1.0), dict(at=datetime(2026, 1, 1)),
     dict(data=(("b", "1"), ("a", "2"))), dict(data=(("a", "1"), ("a", "2"))), dict(data=(("a", 1),)),
     dict(data=CREATED[:-1]), dict(data=CREATED + (("zz", "x"),)),
+    dict(data=created_data(lifecycle_id="")), dict(data=created_data(actor="null")), dict(data=created_data(kind="STOP")),
+    dict(data=created_data(side="HOLD")), dict(data=created_data(original_qty="1.0")),
+    dict(data=created_data(original_qty="abc")), dict(data=created_data(price="100.00")),
+    dict(data=created_data(price="")), dict(data=created_data(parent_id="")), dict(data=created_data(created_at="x")),
+    dict(data=created_data(created_at="2026-01-01T13:00:00+00:00")),  # not the event time
+    dict(data=created_data(expires_at="2026-01-01T12:00:00")),  # no timezone
+    dict(data=created_data(expires_at="2026-01-01T19:00:00+07:00")),  # not canonical UTC text
+    dict(data=created_data(initial_active_from="")),
 ])
 def test_malformed_events_are_refused(bad):
     args = dict(order_id="o1", kind=T.ORDER_CREATED, ordinal=0, at=AT, data=CREATED) | bad
     with pytest.raises(ContractError):
         OrderEvent(**args)
+
+
+def test_a_complete_definition_with_optional_values_is_accepted():
+    e = OrderEvent("o1:sl", T.ORDER_CREATED, 0, AT, created_data(
+        kind="STOP_LOSS", side="SELL", parent_id="o1", price="99000", initial_active_from="null",
+        expires_at="2026-01-02T00:00:00+00:00"))
+    assert dict(e.data)["parent_id"] == "o1" and dict(e.data)["initial_active_from"] == "null"
 
 
 def test_cancel_reason_is_a_closed_set():

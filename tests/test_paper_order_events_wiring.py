@@ -10,6 +10,7 @@ import tradeplat.paper.exchange as exm
 from tests.conftest import NOW, proposal_dict
 from tests.test_paper_execution_failures import reservations
 from tests.test_paper_numeric import POL, _bar, _market, _setup
+from tradeplat.core.decimals import canonical_text
 from tradeplat.core.schemas import TradeProposal
 from tradeplat.paper.exchange import PaperExchange, Status
 from tradeplat.paper.fills import OrderType
@@ -74,14 +75,45 @@ def fail_on_append(monkeypatch, ex, nth):
 
 
 # ---- creation ----------------------------------------------------------------------------------------------------
-def test_an_accepted_submission_creates_three_orders_with_their_original_definition(cfg):
+def test_an_accepted_submission_creates_three_orders_with_their_complete_definition(cfg):
     ex, o = _setup(cfg)
     assert [e.order_id for e in ex.order_events.events] == [E, SL, TP]
-    [(k, d)] = trail(ex, E)
-    assert k == "CREATED" and d == {"actor": "submission", "kind": "LIMIT", "original_qty": "0.01", "original_reserved_cash": "1001.5",
-                                     "side": "BUY", "step_size": "0.001", "symbol": "BTCUSDT", "tick_size": "0.1"}
-    assert trail(ex, SL)[0][1]["side"] == "SELL" and trail(ex, SL)[0][1]["original_reserved_cash"] == "0"
+    t0 = NOW.isoformat()
+    base = {"actor": "submission", "created_at": t0, "expires_at": "null", "lifecycle_id": E, "step_size": "0.001",
+            "symbol": "BTCUSDT", "tick_size": "0.1", "original_qty": "0.01"}
+    assert dict(ex.order_events.events[0].data) == base | {
+        "initial_active_from": t0, "kind": "LIMIT", "original_reserved_cash": "1001.5", "parent_id": "null",
+        "price": "100000", "side": "BUY"}
+    assert dict(ex.order_events.events[1].data) == base | {
+        "initial_active_from": "null", "kind": "STOP_LOSS", "original_reserved_cash": "0", "parent_id": E,
+        "price": "99000", "side": "SELL"}
+    assert dict(ex.order_events.events[2].data) == base | {
+        "initial_active_from": "null", "kind": "TAKE_PROFIT", "original_reserved_cash": "0", "parent_id": E,
+        "price": "103000", "side": "SELL"}
     consistent(ex)
+
+
+def test_a_market_entry_with_an_expiry_records_a_null_price_and_the_expiry(cfg):
+    ex = PaperExchange(cfg, D(10_000), NOW, POL)
+    ex.submit_entry(TradeProposal(**proposal_dict()), _market("0.001", "0.1"), kind=OrderType.MARKET, now=NOW,
+                    marks={}, expires_at=NOW + H)
+    d = dict(ex.order_events.events[0].data)
+    assert d["price"] == "null" and d["expires_at"] == (NOW + H).isoformat() and d["kind"] == "MARKET"
+
+
+def test_every_created_event_matches_its_live_order_and_links_to_an_existing_parent(cfg):
+    ex, _ = _setup(cfg)
+    ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
+    c = ex.close_position("BTCUSDT", NOW + 2 * H, action_id="m1", actor="ops")
+    for e in ex.order_events.events:
+        if e.kind is not T.ORDER_CREATED:
+            continue
+        d, o = dict(e.data), ex.orders[e.order_id]
+        assert d["parent_id"] == (o.parent_id or "null") and d["lifecycle_id"] == E
+        assert d["original_qty"] == canonical_text(o.original_qty)
+        assert d["parent_id"] == "null" or d["parent_id"] in ex.orders
+        assert d["kind"] == o.kind.value and d["side"] == o.side.value
+    assert dict(ex.order_events.events[-1].data)["actor"] == "ops" and c.order_id == ex.order_events.events[-1].order_id
 
 
 def test_a_rejected_submission_creates_no_order_event(cfg):
@@ -250,6 +282,8 @@ def test_a_refusal_at_fill_cancels_the_entry_with_the_bar_as_cause(cfg):
     play(ex)
     [(k, d)] = [x for x in trail(ex, E) if x[0] == "CANCELED"]
     assert d["reason"] == "refused_at_fill" and d["filled_qty_at_cancel"] == "0"
+    risk = [e for e in ex.risk_events if e.kind.value == "ENTRY_REFUSED_AT_FILL"]  # the cause names a real RiskEvent
+    assert [(e.trade_id, e.bar_key) for e in risk] == [(E, d["cause_ref"])]
     assert reasons(ex, f"{E.split(':')[0]}:sl") == ["parent_unfilled"]
     consistent(ex)
 
@@ -261,6 +295,8 @@ def test_an_overdraw_cancels_the_entry_and_its_exits(cfg, monkeypatch):
     ex.on_bar(_bar(0, "100500", "101000", "99900", "100800"))
     monkeypatch.undo()
     assert reasons(ex, E) == ["overdraw"] and reasons(ex, SL) == ["overdraw"] and not ex.fills
+    refs = {d["cause_ref"] for e in ex.order_events.events if e.kind is T.ORDER_CANCELED for d in [dict(e.data)]}
+    assert refs == {f"attempt:{E}:{_bar(0, '1', '1', '1', '1').key}"}  # an attempt, never a claimed fill
     consistent(ex)
 
 

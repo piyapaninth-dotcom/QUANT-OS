@@ -33,7 +33,7 @@ from tradeplat.paper.journal_meta import deposit_meta, fill_meta
 from tradeplat.paper.journal_replay import replay_journal
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, LedgerError, Line, asset
 from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
-from tradeplat.paper.order_events import OrderEvent, OrderEventLog, OrderEventType
+from tradeplat.paper.order_events import NULL, OrderEvent, OrderEventLog, OrderEventType
 from tradeplat.trading.risk import evaluate
 from tradeplat.trading.rules import (
     cash_violations,
@@ -439,7 +439,7 @@ class PaperExchange:
                 record(self.risk_events, self._event_ids, event)
             for o in orders:
                 self.orders[o.order_id] = o
-                self._emit_created(o, sub.at)
+                self._emit_created(o, sub.at, orders[0].order_id)
             if orders:
                 self._seen_trades.add(p.trade_id)
                 self._rules[p.symbol] = rules
@@ -468,10 +468,15 @@ class PaperExchange:
         self.order_events.append(OrderEvent(o.order_id, etype, self.order_events.next_ordinal(o.order_id), at,
                                             tuple(sorted(data.items()))))
 
-    def _emit_created(self, o: Order, at: datetime, actor: str = "submission") -> None:
-        self._emit(o, OrderEventType.ORDER_CREATED, at, actor=actor, kind=str(o.kind),
-                   original_qty=canonical_text(o.original_qty),
-                   original_reserved_cash=canonical_text(o.reserved_cash), side=str(o.side),
+    def _emit_created(self, o: Order, at: datetime, lifecycle_id: str, actor: str = "submission") -> None:
+        """The complete immutable definition: replay must not need the live order, its parent or any registry."""
+        def when(t: datetime | None) -> str:
+            return NULL if t is None else t.astimezone(UTC).isoformat()
+        self._emit(o, OrderEventType.ORDER_CREATED, at, actor=actor, created_at=when(o.created_at),
+                   expires_at=when(o.expires_at), initial_active_from=when(o.active_from), kind=str(o.kind),
+                   lifecycle_id=lifecycle_id, original_qty=canonical_text(o.original_qty),
+                   original_reserved_cash=canonical_text(o.reserved_cash), parent_id=o.parent_id or NULL,
+                   price=NULL if o.price is None else canonical_text(o.price), side=str(o.side),
                    step_size=canonical_text(o.step_size), symbol=o.symbol, tick_size=canonical_text(o.tick_size))
 
     def _cancel_order(self, o: Order, reason: str, cause_ref: str, at: datetime, actor: str = "system") -> None:
@@ -544,7 +549,7 @@ class PaperExchange:
         try:
             for o in live:
                 self._cancel_order(o, "manual_close", action_id, now, actor)
-            self._emit_created(order, now, actor)
+            self._emit_created(order, now, entry.order_id, actor)
         except BaseException:
             undo()
             raise
@@ -838,8 +843,8 @@ class PaperExchange:
             new_fees = pol.check_amount(add(pos.entry_fees, fee), "entry fee pool")
             outlay = add(gross, fee)
             if outlay > self.cash:  # reservation should prevent this; fail safe, never overdraw
-                self._cancel_order(o, "overdraw", fill_id, bar.close_time)
-                self._cancel_children(o.order_id, "overdraw", fill_id, bar.close_time)
+                self._cancel_order(o, "overdraw", f"attempt:{fill_id}", bar.close_time)  # no fill was applied
+                self._cancel_children(o.order_id, "overdraw", f"attempt:{fill_id}", bar.close_time)
                 return None
             lines = (Line(asset(o.symbol), debit=gross), Line(FEES, debit=fee), Line(CASH, credit=outlay))
         else:
