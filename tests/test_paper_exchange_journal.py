@@ -246,7 +246,7 @@ def test_the_evidence_positions_inside_each_unit_are_fixed(cfg):
     ex.halt(now=NOW + 3 * H)
     assert streams(j, 0) == ["ledger_entry"]
     assert streams(j, 1) == ["order_event"] * 3 + ["symbol_rule", "lifecycle", "submission"]
-    assert streams(j, 2) == ["ledger_entry", "fill", "fill_budget", "bar"]  # per fill: ledger, fill, budget; footer last
+    assert streams(j, 2) == ["fill", "ledger_entry", "fill_budget", "bar"]  # per fill: fill, ledger, budget; footer last
     assert streams(j, 3) == ["order_event", "action"]
     assert streams(j, 4) == ["order_event", "order_event", "action"] and j.entries[4].unit.evidence[0].record[4] == "ORDER_CANCELED"
     assert streams(j, 5) == ["action"]  # a halt with nothing to cancel still records the state change
@@ -260,3 +260,30 @@ def test_a_halt_that_cancels_orders_the_risk_event_before_the_order_events(cfg):
     ex.halt(now=NOW + H)
     s = streams(j, 2)
     assert s.index("risk_event") < s.index("order_event") and s[-1] == "action"
+
+
+def test_every_fill_in_every_bar_unit_is_followed_by_its_own_ledger_entry_then_its_budget(cfg):
+    ex, j = make(cfg)
+    submit(ex)
+    ex.on_bar(_bar(0, *BAR0))
+    ex.close_position("BTCUSDT", NOW + 2 * H, action_id="m1", actor="ops")
+    ex.on_bar(_bar(2, "100800", "101000", "100500", "100900"))
+    seen = 0
+    for en in j.entries:
+        ev = en.unit.evidence
+        for i, e in enumerate(ev):
+            if e.stream == "fill":
+                seen += 1
+                assert ev[i + 1].stream == "ledger_entry" and ev[i + 1].ident == e.ident
+                if ev[i + 2].stream == "fill_budget":  # only entry fills carry a budget
+                    assert ev[i + 2].ident == e.ident
+    assert seen == len(ex.fills) >= 2  # shortcut: one symbol cannot hold two same-bar entries under the risk rules
+
+
+def test_genesis_is_the_operator_unit_keyed_genesis_at_sequence_one_with_a_pinned_hash(cfg):
+    ex, j = make(cfg)
+    en = j.entries[0]
+    assert (en.seq, en.unit.unit_type, en.unit.unit_key, en.prev_hash) == (1, "operator", "genesis", j.genesis)
+    assert [e.stream for e in en.unit.evidence] == ["ledger_entry"]
+    assert en.unit.content_hash == "086d4672de03d67b1ab3c2de4e853fa40d0bb42b3cf97f6aaa0434a9bec064f9"
+    assert en.entry_hash == "b7aa76dc09128fb0ab0bb874336bc9de4e8a6e992aab25a0c84fcfacebe1032a"

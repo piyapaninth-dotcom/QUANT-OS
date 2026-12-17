@@ -290,14 +290,14 @@ class PaperExchange:
                 set(self._fill_budgets), len(self._bar_gaps), len(self.reporting_failures))
 
     def _evidence_since(self, m: tuple[int, int, int, int, set[str], int, int]) -> tuple[jr.Evidence, ...]:
-        """New evidence in one fixed order: risk events, order events, then per fill its ledger entry, the fill and the
+        """New evidence in one fixed order: risk events, order events, then per fill the fill, its ledger entry and the
         budget that authorized it, then gaps and reporting failures. Within each stream the list order is kept."""
         n_oe, n_risk, n_led, n_fills, budgets, n_gaps, n_fail = m
         out = [jr.risk_event(e) for e in self.risk_events[n_risk:]]
         out += [jr.order_event(e) for e in self.order_events.events[n_oe:]]
         seen = set()
         for f in self.fills[n_fills:]:
-            out += [jr.ledger_entry(self.ledger._by_id[f.fill_id]), jr.fill(f)]
+            out += [jr.fill(f), jr.ledger_entry(self.ledger._by_id[f.fill_id])]
             seen.add(f.fill_id)
             if f.fill_id in self._fill_budgets and f.fill_id not in budgets:
                 out.append(jr.fill_budget(f.fill_id, self._fill_budgets[f.fill_id]))
