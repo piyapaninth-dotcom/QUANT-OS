@@ -496,3 +496,16 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 **H. Accepted limitations.** Front truncation of the candle history changes a breakout logical key (tested limit). Config hashes depend on class names. `operation_id` is not stored, so operation keys cannot be fully recomputed from storage. A privileged database role can disable the triggers: the triggers are tamper evidence, not a security boundary. Confidence is uncalibrated; thresholds and weights are provisional; no real-market performance validation exists. CI tested thread concurrency and a simulated commit loss (an engine commit hook); a real connection loss during COMMIT and multi-process races were not tested.
 
 **I. Boundaries.** Strategies and the signal repository create no orders, touch no balances, bypass no risk check, read no secrets and use no network. A signal is research output, not a risk approval. Real-network provider transports stay disabled (D-020). Nothing here authorises live trading.
+
+## D-023: M5 paper-exchange persistence decisions delegated to the engineering side (2026-12-17)
+
+**Status.** The product owner delegated these open decisions ("decide for me whatever decisions"). They are design decisions for the paper-only exchange; none enables live trading. Nothing is pushed or merged; no migration has been applied to any database.
+
+1. **Operator authority.** A trading resume or an integrity-block clearance is an operator action by an identity on an allow-list configured by the deployment (`QUANT_OPERATOR_IDS`, comma separated; empty = nobody may resume). Authentication of that identity belongs to the API layer, not to the exchange library; the library only records the actor and refuses an actor that is not on the list. A resume record is bound to one verified `journal_seq` and one state fingerprint. Clearing an integrity block is a separate action with its own reason and is never implied by a resume or a load.
+2. **Maximum mark age.** Reuse the existing risk-config data-age limit for prices (`max_data_age_seconds.price`, 60 s at the time of writing). A mark older than that cannot advance the high-water mark and a submission valued on it is refused.
+3. **Numeric limits.** The current numeric policy (quote quantum 1e-8, max initial cash 1e9, max notional 1e9, max balance 1e12; storage NUMERIC(38,18)) is accepted as the real paper limits. They are part of the policy fingerprint, so a change is visible.
+4. **High-water mark.** Advanced only by a committed submission today; the public `portfolio_snapshot()` becomes read-only and explicit valuation units are the only other way to advance it.
+5. **Single writer.** One writer per exchange journal: a PostgreSQL advisory lock plus a `writer_epoch` compare-and-set in the head row (stale writers are refused).
+6. **Checkpoints.** Accelerators only. One every 500 journal units; keep the last three plus the genesis. A checkpoint that does not match the journal is discarded.
+7. **Migration order.** The M5 journal migration is revision `0008_paper_journal` chained after `0006`; M2's `0007` stays independent (no cross-table foreign keys), and the two heads are joined by an Alembic merge revision when both are on `main`.
+8. **External anchoring.** None for the paper exchange (the head hash lives only in the database). Revisit before any non-paper use.
