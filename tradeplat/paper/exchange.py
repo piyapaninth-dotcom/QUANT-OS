@@ -138,6 +138,12 @@ class Submission:
     order_id: str | None  # the entry order, or None when it was rejected
     event_id: str | None  # the rejection event, or None when it was accepted
     at: datetime
+    # The high-water-mark transition this submission committed (also for a rejection) and what it was computed from.
+    # The marks are CALLER-SUPPLIED: they record what informed the decision, not that the prices were authentic.
+    peak_before: Decimal | None = None
+    peak_after: Decimal | None = None
+    equity_used: Decimal | None = None
+    marks_used: tuple[tuple[str, Decimal], ...] = ()
 
 
 class LifecycleError(ValueError):
@@ -326,6 +332,12 @@ class PaperExchange:
                     if o.side is Side.BUY and o.status in LIVE), Fraction(0))
 
     def portfolio_snapshot(self, marks: dict[str, Decimal], now: datetime) -> PortfolioSnapshot:
+        snap, _ = self._valued(marks, now)
+        self._peak = snap.peak_equity  # the high-water mark advances only once the whole snapshot was built
+        return snap
+
+    def _valued(self, marks: dict[str, Decimal], now: datetime) -> tuple[PortfolioSnapshot, Decimal]:
+        """The snapshot and the equity it was built from. Mutates nothing: the caller decides when the peak advances."""
         positions = []
         cash = _fr(self.cash)
         equity_f = cash
@@ -345,8 +357,7 @@ class PaperExchange:
             peak_equity=peak, realized_pnl_today=self.ledger.realized_net_since(day),
             realized_pnl_week=self.ledger.realized_net_since(week), positions=positions,
             seen_trade_ids=set(self._seen_trades))
-        self._peak = peak  # the high-water mark advances only once the whole snapshot was built
-        return snap
+        return snap, equity
 
     # ---- orders ----------------------------------------------------------------------------------------------
     def submit_entry(self, p: TradeProposal, mkt: MarketSnapshot, *, kind: OrderType, now: datetime,
@@ -360,7 +371,7 @@ class PaperExchange:
             if prior.fingerprint != fp:
                 raise ContractError(f"trade id {p.trade_id} was already submitted with different content")
             return prior.decision.model_copy(deep=True), self.orders[prior.order_id] if prior.order_id else None
-        snap = self.portfolio_snapshot(marks, now)
+        snap, equity = self._valued(marks, now)  # the peak advances only inside the committed submission
         decision = evaluate(p, snap, mkt, self.cfg,
                             mode=self.mode, kill_switch=self.entries_blocked, now=now)
         violations = list(decision.violations)
@@ -382,7 +393,8 @@ class PaperExchange:
                                 for suffix, k, level in (("sl", OrderType.STOP_LOSS, p.proposed_stop_loss),
                                                          ("tp", OrderType.TAKE_PROFIT, p.proposed_take_profit))]
         sub = Submission(fp, decision.model_copy(deep=True), orders[0].order_id if orders else None,
-                         event.event_id if event else None, now)
+                         event.event_id if event else None, now, self._peak, snap.peak_equity, equity,
+                         tuple(sorted(marks.items())))
         life = (Lifecycle(orders[0].order_id, p.symbol, snap.equity, risk_budget(snap.equity, self.cfg),
                           decision.risk_config_sha256, now) if orders else None)
         self._commit_submission(p, sub, orders, event, (mkt.rules.tick_size, mkt.rules.step_size), life)
@@ -393,7 +405,9 @@ class PaperExchange:
         """Write a prepared submission all-or-nothing: registry, event, orders, seen-trade set and symbol rules."""
         n_events, old_rules = len(self.risk_events), self._rules.get(p.symbol)
         was_seen = p.trade_id in self._seen_trades
+        old_peak = self._peak
         try:
+            self._peak = sub.peak_after if sub.peak_after is not None else old_peak
             if event is not None:
                 record(self.risk_events, self._event_ids, event)
             for o in orders:
@@ -405,6 +419,7 @@ class PaperExchange:
                 self._lifecycles[life.entry_order_id] = life
             self._submissions[p.trade_id] = sub
         except BaseException:
+            self._peak = old_peak
             forget_after(self.risk_events, self._event_ids, n_events)
             for o in orders:
                 self.orders.pop(o.order_id, None)
