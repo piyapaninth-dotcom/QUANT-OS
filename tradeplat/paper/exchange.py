@@ -424,9 +424,33 @@ class PaperExchange:
                     if o.side is Side.BUY and o.status in LIVE), Fraction(0))
 
     def portfolio_snapshot(self, marks: dict[str, Decimal], now: datetime) -> PortfolioSnapshot:
+        """Read-only. The high-water mark moves only inside a committed submission or record_valuation()."""
         snap, _ = self._valued(marks, now)
-        self._peak = snap.peak_equity  # the high-water mark advances only once the whole snapshot was built
         return snap
+
+    def record_valuation(self, marks: dict[str, Decimal], now: datetime, *, action_id: str) -> PortfolioSnapshot:
+        """Value the account and commit the new high-water mark as its own journal unit (key = action_id, so the same
+        action never advances it twice). All or nothing: a failed build or commit leaves the peak where it was."""
+        if not action_id or now.utcoffset() is None:
+            raise ValueError("a valuation needs an action id and a timezone-aware time")
+        snap, _ = self._valued(marks, now)
+        old = self._peak
+        if any(u.unit_type == "valuation" and u.unit_key == action_id for u in self._journal_units()):
+            return snap  # the same action: its peak transition is already committed
+        restore = self._snapshot()
+        try:
+            with self._unit("valuation", action_id) as extra:
+                self._peak = snap.peak_equity
+                extra.append(jr.valuation(action_id, now, old, snap.peak_equity, snap.equity,
+                                          tuple(sorted(marks.items()))))
+        except BaseException:
+            restore()
+            self._peak = old
+            raise
+        return snap
+
+    def _journal_units(self) -> list[JournalUnit]:
+        return [e.unit for e in self.journal.entries] if self.journal is not None else []
 
     def _valued(self, marks: dict[str, Decimal], now: datetime) -> tuple[PortfolioSnapshot, Decimal]:
         """The snapshot and the equity it was built from. Mutates nothing: the caller decides when the peak advances."""

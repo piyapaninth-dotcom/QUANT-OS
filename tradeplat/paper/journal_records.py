@@ -109,3 +109,10 @@ def bar(key: str, fingerprint: str, symbol: str, timeframe: str, opened: datetim
 def action(key: str, kind: str, actor: str, at: datetime, subject: str) -> Evidence:
     """Who did what, and when: the provenance an order event alone cannot carry (a close that cancels nothing)."""
     return Evidence("action", key, ("action", key, kind, actor, _t(at), subject))
+
+
+def valuation(key: str, at: datetime, peak_before: Decimal, peak_after: Decimal, equity: Decimal,
+              marks: tuple[tuple[str, Decimal], ...]) -> Evidence:
+    """An explicit high-water-mark transition, the only one apart from a committed submission."""
+    return Evidence("valuation", key, ("valuation", key, _t(at), _d(peak_before), _d(peak_after), _d(equity),
+                                       [[s, _d(p)] for s, p in marks]))

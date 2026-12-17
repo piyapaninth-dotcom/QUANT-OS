@@ -133,14 +133,15 @@ def test_the_high_water_mark_advances_exactly_never_falls_and_survives_a_failed_
     ex = held(cfg)
     start = ex._peak
     up = {"BTCUSDT": D("200000.123456789")}
-    s = ex.portfolio_snapshot(up, NOW)
+    assert ex.portfolio_snapshot(up, NOW).equity > start and ex._peak == start  # a snapshot is read-only
+    s = ex.record_valuation(up, NOW, action_id="v1")
     assert ex._peak == s.equity > start
     high = ex._peak
-    ex.portfolio_snapshot({"BTCUSDT": D("1000")}, NOW)  # a lower equity never lowers it
+    ex.record_valuation({"BTCUSDT": D("1000")}, NOW, action_id="v2")  # a lower equity never lowers it
     assert ex._peak == high
     monkeypatch.setattr(ex.ledger, "realized_net_since", lambda _t: (_ for _ in ()).throw(RuntimeError("x")))
     with pytest.raises(RuntimeError):
-        ex.portfolio_snapshot({"BTCUSDT": D("900000")}, NOW)  # would be a new high, but the snapshot failed
+        ex.record_valuation({"BTCUSDT": D("900000")}, NOW, action_id="v3")  # would be a new high, but it failed
     assert ex._peak == high
 
 

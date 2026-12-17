@@ -102,10 +102,12 @@ def test_a_failure_inside_the_commit_of_a_rejection_restores_the_peak_as_well(cf
     assert state(ex) == before
 
 
-def test_the_public_snapshot_still_advances_the_peak_as_before(cfg):
+def test_the_public_snapshot_reports_the_would_be_peak_but_never_moves_it(cfg):
     ex = held(cfg)
+    before = ex._peak
     snap = ex.portfolio_snapshot(MARKS, NOW)
-    assert snap.peak_equity == D("14500") and ex._peak == D("14500")
+    assert snap.peak_equity == D("14500") and ex._peak == before != D("14500")
+    assert ex.record_valuation(MARKS, NOW, action_id="v1").peak_equity == D("14500") and ex._peak == D("14500")
 
 
 def test_equity_used_is_recorded_separately_from_a_peak_that_did_not_move(cfg):
