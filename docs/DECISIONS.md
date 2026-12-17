@@ -509,3 +509,16 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 6. **Checkpoints.** Accelerators only. One every 500 journal units; keep the last three plus the genesis. A checkpoint that does not match the journal is discarded.
 7. **Migration order.** The M5 journal migration is revision `0008_paper_journal` chained after `0006`; M2's `0007` stays independent (no cross-table foreign keys), and the two heads are joined by an Alembic merge revision when both are on `main`.
 8. **External anchoring.** None for the paper exchange (the head hash lives only in the database). Revisit before any non-paper use.
+
+## D-024: Journal integration choices made while building M5 (2026-12-17)
+
+Made under the owner delegation of D-023; local only.
+
+1. **Genesis is not a new unit type.** The genesis identity is the chain predecessor of sequence 1; the initial deposit is ordinary ledger evidence in the `operator` unit keyed `genesis` at sequence 1.
+2. **Per-fill evidence order** is fill, its ledger entry, its budget (budgets exist for entry fills only).
+3. **Direct halt identity.** A halt unit is keyed by an explicit action id or `halt@<time>`; the shared text `direct_halt` is no longer the cancel cause.
+4. **In-place rollback kept.** The exchange keeps its snapshot-and-undo rollback with the journal commit as the last step, rather than building state aside and swapping it.
+5. **Valuation unit.** `record_valuation()` is the only way, apart from a submission, to move the peak; it is idempotent per action id.
+6. **Operator actions** are bound to the journal head and a state fingerprint; the plain `resume()` is closed for a journaled exchange.
+7. **Migration 0008 has no triggers** and no PostgreSQL repository yet; tamper evidence is the chain plus recovery verification.
+

@@ -139,7 +139,8 @@ def refused(engine, table, row, match=None):
 def test_0006_follows_0005_and_is_the_only_head():
     scripts = ScriptDirectory.from_config(alembic_config())
     assert scripts.get_revision("0006").down_revision == "0005"
-    assert scripts.get_heads() == ["0006"]
+    assert scripts.get_revision("0008").down_revision == "0006"  # the M5 journal follows 0006
+    assert scripts.get_heads() == ["0008"]
 
 
 def test_tables_and_columns_match_the_models(db):
@@ -192,7 +193,8 @@ def test_existing_tables_are_unchanged_by_0006(tmp_path):
         engine = create_engine(url)
         try:
             insp = inspect(engine)
-            names = sorted(set(insp.get_table_names()) - {"alembic_version"} - set(NEW))
+            journal = {t for t in insp.get_table_names() if t.startswith("paper_journal_")}  # 0008, not 0006
+            names = sorted(set(insp.get_table_names()) - {"alembic_version"} - set(NEW) - journal)
             return {t: ([(c["name"], str(c["type"]), c["nullable"]) for c in insp.get_columns(t)],
                         sorted(u["name"] for u in insp.get_unique_constraints(t)),
                         sorted(c["name"] for c in insp.get_check_constraints(t)),
