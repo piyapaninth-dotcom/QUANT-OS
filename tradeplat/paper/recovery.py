@@ -6,17 +6,20 @@ and builds a projection of the state from it. Three separate questions, never me
 * may_resume_entries - new entries could be allowed now. It NEVER clears a halt or an integrity block by itself:
   resuming is an explicit operator act (J4). Protective exits depend only on the first two.
 """
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from tradeplat.core.decimals import canonical_text
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.paper.fills import Side
 from tradeplat.paper.journal import GenesisIdentity, InMemoryJournal
 from tradeplat.paper.ledger import CASH, FEES, asset
 from tradeplat.paper.order_events import OrderEvent, OrderEventType
 from tradeplat.paper.order_replay import OrderProjection, replay_order_state
+from tradeplat.strategies.canonical import sha256_hex
 
 
 @dataclass
@@ -44,13 +47,25 @@ class Recovered:
     checkpoints: dict[tuple[str, str], datetime] = field(default_factory=dict)
     gap_ids: tuple[str, ...] = ()
     halted: bool = False
-    integrity_failure: bool = False
+    integrity_failure: bool = False  # at least one accounting-integrity failure is not cleared
+    integrity_ids: tuple[str, ...] = ()  # identities of the uncleared failures
+    halt_seq: int = 0  # journal sequence of the latest halt unit
+    operator_actions: tuple[str, ...] = ()  # keys of the honored resume and clearance units
     submissions: tuple[str, ...] = ()
     problems: list[str] = field(default_factory=list)
 
     @property
     def cash(self) -> Decimal:
         return self.accounts.get(CASH, Decimal(0))
+
+
+def state_fingerprint(seq: int, head_hash: str, accounts: dict[str, Decimal], qty: dict[str, Decimal], peak: Decimal,
+                      halted: bool, integrity_ids: tuple[str, ...]) -> str:
+    """What an operator authorization is bound to: the journal head and the money-relevant state at it."""
+    return sha256_hex(["QUANT-STATE-v1", seq, head_hash,
+                       [[a, canonical_text(v)] for a, v in sorted(accounts.items()) if v != 0],
+                       [[sym, canonical_text(q)] for sym, q in sorted(qty.items()) if q != 0],
+                       canonical_text(peak), halted, sorted(integrity_ids)])
 
 
 def _t(s: str) -> datetime:
@@ -84,9 +99,11 @@ def load_eligible(journal: InMemoryJournal, genesis: GenesisIdentity) -> list[st
     return out
 
 
-def reconstruct(journal: InMemoryJournal, genesis: GenesisIdentity) -> Recovered:
+def reconstruct(journal: InMemoryJournal, genesis: GenesisIdentity, allowed: frozenset[str] | None = None) -> Recovered:
     """Rebuild the projection from evidence alone. Problems are collected, never raised; a problem means the
-    projection must not be trusted."""
+    projection must not be trusted. With `allowed` (the operator allow-list) an operator unit by anyone else is a
+    problem and is not honored. A resume or clearance is honored only if it is bound to the head just before it and to
+    the state fingerprint there; loading therefore never resumes anything on its own."""
     r = Recovered(peak=genesis.initial_cash)
     events: list[OrderEvent] = []
     fills: list[_RFill] = []
@@ -94,9 +111,35 @@ def reconstruct(journal: InMemoryJournal, genesis: GenesisIdentity) -> Recovered
     life: list[str] = []
     gaps: list[str] = []
     subs: list[str] = []
+    failures: set[str] = set()
+    cleared: set[str] = set()
+    honored: list[str] = []
     for en in journal.entries:
         if en.unit.unit_type == "halt":
             r.halted = True
+            r.halt_seq = en.seq
+        for ev in en.unit.evidence:
+            if ev.stream in ("operator_resume", "integrity_clearance"):
+                rec = ev.record
+                live_ids = tuple(sorted(failures - cleared))
+                want = state_fingerprint(en.seq - 1, en.prev_hash, r.accounts, qty, r.peak, r.halted, live_ids)
+                why = None
+                if allowed is not None and rec[2] not in allowed:
+                    why = "unauthorized"
+                elif rec[5] != en.seq - 1 or rec[6] != want:
+                    why = "binding"
+                elif ev.stream == "operator_resume" and (not r.halted or rec[7] != r.halt_seq or live_ids):
+                    why = "resume_state"
+                elif ev.stream == "integrity_clearance" and (not live_ids or tuple(rec[7]) != live_ids):
+                    why = "clearance_state"
+                if why is not None:
+                    r.problems.append(f"operator:{why}:{ev.ident}")
+                elif ev.stream == "operator_resume":
+                    r.halted = False
+                    honored.append(ev.ident)
+                else:
+                    cleared |= set(live_ids)
+                    honored.append(ev.ident)
         for ev in en.unit.evidence:
             rec, st = ev.record, ev.stream
             try:
@@ -121,7 +164,7 @@ def reconstruct(journal: InMemoryJournal, genesis: GenesisIdentity) -> Recovered
                     gaps.append(ev.ident)
                 elif st == "reporting_failure":
                     if rec[1] == "accounting_integrity":
-                        r.integrity_failure = True
+                        failures.add(ev.ident)
                 elif st == "submission":
                     subs.append(ev.ident)
                     if rec[8] is not None:
@@ -137,6 +180,9 @@ def reconstruct(journal: InMemoryJournal, genesis: GenesisIdentity) -> Recovered
             except (ValueError, KeyError, TypeError, IndexError, ArithmeticError):
                 r.problems.append(f"evidence:unreadable:{st}")
     r.lifecycles, r.gap_ids, r.submissions = tuple(life), tuple(gaps), tuple(subs)
+    r.integrity_ids = tuple(sorted(failures - cleared))
+    r.integrity_failure = bool(r.integrity_ids)
+    r.operator_actions = tuple(honored)
     for sym, q in qty.items():
         r.positions[sym] = (q, r.accounts.get(asset(sym), Decimal(0)))
     if sum(r.accounts.values(), Decimal(0)) != 0:
@@ -150,6 +196,14 @@ def reconstruct(journal: InMemoryJournal, genesis: GenesisIdentity) -> Recovered
     # the order of the events is proven by the verified chain, so the replay's own caveat is the only one tolerated
     r.problems += [f"orders:{d.code}" for d in res.diagnostics if d.code != "ORDERING_UNPROVEN"]
     return r
+
+
+def head_fingerprint(journal: InMemoryJournal, r: Recovered) -> tuple[int, str]:
+    """(journal head sequence, fingerprint of the projected state at it): what an authorization must quote."""
+    seq = len(journal.entries)
+    head = journal.entries[-1].entry_hash if journal.entries else journal.genesis
+    qty = {sym: q for sym, (q, _) in r.positions.items()}
+    return seq, state_fingerprint(seq, head, r.accounts, qty, r.peak, r.halted, r.integrity_ids)
 
 
 def state_verified(r: Recovered, live: Any) -> list[str]:
@@ -208,3 +262,9 @@ def protective_exits_allowed(load_problems: list[str], state_problems: list[str]
     """Exits that only reduce risk stay available through a halt, stale marks and a missing mark; they need a sound
     history and a verified state, nothing more."""
     return not load_problems and not state_problems
+
+
+def operator_allowlist(environ: Mapping[str, str]) -> frozenset[str]:
+    """QUANT_OPERATOR_IDS (comma separated). Empty or missing authorizes nobody. This is authorization only: who the
+    caller really is must be established by the API layer's authentication before an id is passed in."""
+    return frozenset(x.strip() for x in environ.get("QUANT_OPERATOR_IDS", "").split(",") if x.strip())

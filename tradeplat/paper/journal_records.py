@@ -116,3 +116,25 @@ def valuation(key: str, at: datetime, peak_before: Decimal, peak_after: Decimal,
     """An explicit high-water-mark transition, the only one apart from a committed submission."""
     return Evidence("valuation", key, ("valuation", key, _t(at), _d(peak_before), _d(peak_after), _d(equity),
                                        [[s, _d(p)] for s, p in marks]))
+
+
+_REASON = re.compile(r"[A-Za-z0-9_:.,\- ]{1,200}")
+
+
+def _operator(stream: str, key: str, actor: str, at: datetime, reason: str, bound_seq: int, state_fp: str,
+              extra: Any) -> Evidence:
+    if not actor or not _REASON.fullmatch(reason) or bound_seq < 1:
+        raise ValueError("an operator action needs an actor, a plain reason and a verified journal sequence")
+    return Evidence(stream, key, (stream, key, actor, _t(at), reason, bound_seq, state_fp, extra))
+
+
+def operator_resume(key: str, actor: str, at: datetime, reason: str, bound_seq: int, state_fp: str,
+                    halt_seq: int) -> Evidence:
+    """Explicit permission to take new entries again, bound to the journal head it was given for and its halt."""
+    return _operator("operator_resume", key, actor, at, reason, bound_seq, state_fp, halt_seq)
+
+
+def integrity_clearance(key: str, actor: str, at: datetime, reason: str, bound_seq: int, state_fp: str,
+                        examined: tuple[str, ...]) -> Evidence:
+    """A separate act: the integrity failures (by identity) the operator examined and clears."""
+    return _operator("integrity_clearance", key, actor, at, reason, bound_seq, state_fp, sorted(examined))

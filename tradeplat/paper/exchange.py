@@ -37,6 +37,7 @@ from tradeplat.paper.journal_replay import replay_journal
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, LedgerError, Line, asset
 from tradeplat.paper.numeric import RULES, NumericError, NumericPolicy, exact, to_decimal
 from tradeplat.paper.order_events import NULL, OrderEvent, OrderEventLog, OrderEventType
+from tradeplat.paper.recovery import head_fingerprint, load_eligible, reconstruct, state_verified
 from tradeplat.trading.risk import evaluate
 from tradeplat.trading.rules import (
     cash_violations,
@@ -173,6 +174,10 @@ class LifecycleError(ValueError):
     """A fill does not belong to the lifecycle the position holds. Fixed text; the whole bar is rolled back."""
 
 
+class OperatorError(ValueError):
+    """An operator action was refused; `args[0]` is a fixed code (unauthorized, stale_authorization, ...)."""
+
+
 class AccountingIntegrityError(ValueError):
     """The ledger and the fills disagree, or an exit cannot be tied to its entry: no accounting claim is made.
     `code` is a fixed identifier (never free text), the only thing a ReportingFailure keeps about it."""
@@ -256,6 +261,7 @@ class PaperExchange:
     journal: InMemoryJournal | None = None  # when set, every committed operation is also one journal unit
     _epoch: int = 0  # the writer epoch this exchange holds on the journal
     _unit_depth: int = 0
+    _cleared: set[str] = field(default_factory=set)  # integrity failures an operator examined and cleared
 
     def __post_init__(self) -> None:
         self.policy.check_initial_cash(self.initial_cash)
@@ -407,13 +413,20 @@ class PaperExchange:
     def integrity_blocked(self) -> bool:
         """An accounting-integrity failure is on record. Derived from the record itself, so it can never outlive the
         failure it explains (a rolled-back bar takes both away). Nothing clears it automatically."""
-        return any(rf.kind == "accounting_integrity" for rf in self.reporting_failures)
+        return any(rf.kind == "accounting_integrity" and self._failure_id(rf) not in self._cleared
+                   for rf in self.reporting_failures)
+
+    @staticmethod
+    def _failure_id(rf: ReportingFailure) -> str:
+        return jr.reporting_failure(rf.kind, rf.subject_id, rf.bar_key, rf.message).ident
 
     @property
     def entries_blocked(self) -> bool:
         return self.halted or self.integrity_blocked
 
     def resume(self) -> None:
+        if self.journal is not None:  # with a journal, a resume is an audited operator act (resume_entries)
+            raise ValueError("a journaled exchange resumes only through resume_entries")
         if self.integrity_blocked:  # an ordinary resume must not wave through a corrupted-accounting condition
             raise AccountingIntegrityError("integrity_block_unresolved")
         self.halted = False
@@ -474,6 +487,90 @@ class PaperExchange:
             realized_pnl_week=self.ledger.realized_net_since(week), positions=positions,
             seen_trade_ids=set(self._seen_trades))
         return snap, equity
+
+    # ---- operator actions (journaled) ---------------------------------------------------------------------------
+    def authorization_basis(self, genesis_allowed: frozenset[str] | None = None) -> tuple[int, str, list[str]]:
+        """(journal head sequence, state fingerprint, problems). An authorization quotes the first two; any problem
+        (history not loadable, projection different from this live state) means none can be granted."""
+        if self.journal is None:
+            raise ValueError("no journal")
+        gi = self.genesis_identity()
+        r = reconstruct(self.journal, gi, genesis_allowed)
+        problems = load_eligible(self.journal, gi) + state_verified(r, self)
+        seq, fp = head_fingerprint(self.journal, r)
+        return seq, fp, problems
+
+    def _operator_gate(self, actor: str, allowed: frozenset[str], action_id: str, bound_seq: int,
+                       state_fp: str) -> None:
+        if self.journal is None:
+            raise ValueError("no journal")
+        if not action_id or actor not in allowed:  # an empty allow-list authorizes nobody
+            raise OperatorError("unauthorized")
+        seq, fp, problems = self.authorization_basis(allowed)
+        if problems:
+            raise OperatorError("state_not_verified")
+        if bound_seq != seq or state_fp != fp:
+            raise OperatorError("stale_authorization")
+
+    def _operator_commit(self, key: str, ev: jr.Evidence) -> bool:
+        """True if this action was already committed identically (nothing to do); a conflicting retry raises."""
+        unit = JournalUnit("operator", key, (ev,))
+        known = next((e for e in (self.journal.entries if self.journal else []) if e.unit.unit_key == key
+                      and e.unit.unit_type == "operator"), None)
+        if known is not None:
+            self._commit_unit(unit)  # identical: replayed; different: JournalConflict (the retry is refused)
+            return True
+        self._commit_unit(unit)
+        return False
+
+    def resume_entries(self, *, actor: str, allowed: frozenset[str], action_id: str, at: datetime, reason: str,
+                       bound_seq: int, state_fingerprint: str) -> None:
+        """Lift a halt. Needs an allow-listed actor, the journal head and state fingerprint the operator looked at
+        (a changed state makes the authorization stale), a verified state and no unresolved integrity failure."""
+        if at.utcoffset() is None:
+            raise ValueError("an operator action needs a timezone-aware time")
+        key = f"resume:{action_id}"
+        halt_seq = self._last_halt_seq()
+        if self._already(key):
+            self._operator_commit(key, jr.operator_resume(key, actor, at, reason, bound_seq, state_fingerprint,
+                                                          halt_seq))  # replay or conflict, decided by the journal
+            return
+        self._operator_gate(actor, allowed, action_id, bound_seq, state_fingerprint)
+        if not self.halted:
+            raise OperatorError("not_halted")
+        if self.integrity_blocked:
+            raise OperatorError("integrity_block_unresolved")
+        self._operator_commit(key, jr.operator_resume(key, actor, at, reason, bound_seq, state_fingerprint, halt_seq))
+        self.halted = False  # only after the evidence is committed
+
+    def clear_integrity(self, *, actor: str, allowed: frozenset[str], action_id: str, at: datetime, reason: str,
+                        bound_seq: int, state_fingerprint: str, examined: tuple[str, ...]) -> None:
+        """A separate act from resuming: clear the integrity failures the operator examined (by identity). The ledger
+        and fills must be consistent; only the failure reports themselves may remain."""
+        if at.utcoffset() is None:
+            raise ValueError("an operator action needs a timezone-aware time")
+        key = f"integrity:{action_id}"
+        ev = jr.integrity_clearance(key, actor, at, reason, bound_seq, state_fingerprint, examined)
+        if self._already(key):
+            self._operator_commit(key, ev)
+            return
+        self._operator_gate(actor, allowed, action_id, bound_seq, state_fingerprint)
+        live = sorted(self._failure_id(rf) for rf in self.reporting_failures
+                      if rf.kind == "accounting_integrity" and self._failure_id(rf) not in self._cleared)
+        if not live or sorted(examined) != live:
+            raise OperatorError("examined_mismatch")
+        if any(not p.startswith("reporting:") for p in self.reconcile()):
+            raise OperatorError("accounting_not_consistent")
+        self._operator_commit(key, ev)
+        self._cleared |= set(live)
+
+    def _last_halt_seq(self) -> int:
+        entries = self.journal.entries if self.journal else []
+        return next((e.seq for e in reversed(entries) if e.unit.unit_type == "halt"), 0)
+
+    def _already(self, key: str) -> bool:
+        return self.journal is not None and any(e.unit.unit_key == key and e.unit.unit_type == "operator"
+                                                for e in self.journal.entries)
 
     # ---- orders ----------------------------------------------------------------------------------------------
     def submit_entry(self, p: TradeProposal, mkt: MarketSnapshot, *, kind: OrderType, now: datetime,
