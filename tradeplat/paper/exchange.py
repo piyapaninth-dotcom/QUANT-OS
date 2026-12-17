@@ -5,7 +5,8 @@ and the HTTP API are a later slice. Documented limits: OHLCV fill model (see fil
 (conservative: the config has no maker rate); partial fills are capped by `participation` x bar volume; minimum
 notional is checked on the order, not on each partial fill.
 """
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,6 +18,7 @@ from tradeplat.core.config import RiskConfig, TradingMode
 from tradeplat.core.decimals import canonical_text, ensure_expandable
 from tradeplat.core.schemas import MarketSnapshot, PortfolioSnapshot, Position, RiskDecision, TradeProposal
 from tradeplat.core.timeframes import Timeframe
+from tradeplat.paper import journal_records as jr
 from tradeplat.paper.bars import BarConflictError, BarError, BarOrderError, identify
 from tradeplat.paper.events import (
     ContractError,
@@ -29,6 +31,7 @@ from tradeplat.paper.events import (
 from tradeplat.paper.exact_units import ExactArithmeticError, add, sub, total
 from tradeplat.paper.fills import Bar, OrderType, Side, fill_price, floor_to_step
 from tradeplat.paper.gaps import BarGap, detect_gap
+from tradeplat.paper.journal import AckLost, GenesisIdentity, InMemoryJournal, JournalUnit
 from tradeplat.paper.journal_meta import deposit_meta, fill_meta
 from tradeplat.paper.journal_replay import replay_journal
 from tradeplat.paper.ledger import CAPITAL, CASH, FEES, REALIZED, Entry, Ledger, LedgerError, Line, asset
@@ -250,6 +253,9 @@ class PaperExchange:
     _policy_fp: str = ""  # policy identity at creation; reconcile refuses a different one
     _risk_config_sha256: str = ""  # risk configuration identity at creation; a submission refuses a different one
     _rules: dict[str, tuple[Decimal, Decimal]] = field(default_factory=dict)  # symbol -> (tick, step)
+    journal: InMemoryJournal | None = None  # when set, every committed operation is also one journal unit
+    _epoch: int = 0  # the writer epoch this exchange holds on the journal
+    _unit_depth: int = 0
 
     def __post_init__(self) -> None:
         self.policy.check_initial_cash(self.initial_cash)
@@ -259,26 +265,88 @@ class PaperExchange:
         self._peak = self.initial_cash
         self._policy_fp = self.policy.fingerprint
         self._risk_config_sha256 = self.cfg.sha256
+        if self.journal is not None:
+            if self.journal.genesis != self.genesis_identity().hash or self.journal.entries:
+                raise ValueError("a new exchange needs an empty journal created for its own genesis identity")
+            self._epoch = self.journal.take_over(self.journal.epoch)
+            self._commit_unit(JournalUnit("operator", "genesis", (jr.ledger_entry(self.ledger.entries[0]),)))
+
+    # ---- journal ---------------------------------------------------------------------------------------------
+    def genesis_identity(self) -> GenesisIdentity:
+        return GenesisIdentity(self.cfg.sha256, self.policy.fingerprint, self.initial_cash, str(self.mode),
+                               self.participation)
+
+    def _commit_unit(self, unit: JournalUnit) -> None:
+        journal = self.journal
+        if journal is None:
+            raise ValueError("no journal")
+        try:
+            journal.commit(unit, self._epoch)
+        except AckLost:  # committed, acknowledgement lost: the identical retry returns the stored unit
+            journal.commit(unit, self._epoch)
+
+    def _mark(self) -> tuple[int, int, int, int, set[str], int, int]:
+        return (len(self.order_events.events), len(self.risk_events), len(self.ledger.entries), len(self.fills),
+                set(self._fill_budgets), len(self._bar_gaps), len(self.reporting_failures))
+
+    def _evidence_since(self, m: tuple[int, int, int, int, set[str], int, int]) -> tuple[jr.Evidence, ...]:
+        """New evidence in one fixed order: risk events, order events, then per fill its ledger entry, the fill and the
+        budget that authorized it, then gaps and reporting failures. Within each stream the list order is kept."""
+        n_oe, n_risk, n_led, n_fills, budgets, n_gaps, n_fail = m
+        out = [jr.risk_event(e) for e in self.risk_events[n_risk:]]
+        out += [jr.order_event(e) for e in self.order_events.events[n_oe:]]
+        seen = set()
+        for f in self.fills[n_fills:]:
+            out += [jr.ledger_entry(self.ledger._by_id[f.fill_id]), jr.fill(f)]
+            seen.add(f.fill_id)
+            if f.fill_id in self._fill_budgets and f.fill_id not in budgets:
+                out.append(jr.fill_budget(f.fill_id, self._fill_budgets[f.fill_id]))
+        out += [jr.ledger_entry(e) for e in self.ledger.entries[n_led:] if e.entry_id not in seen]
+        out += [jr.bar_gap(g) for g in self._bar_gaps[n_gaps:]]
+        out += [jr.reporting_failure(f.kind, f.subject_id, f.bar_key, f.message)
+                for f in self.reporting_failures[n_fail:]]
+        return tuple(out)
+
+    @contextmanager
+    def _unit(self, unit_type: str, key: str) -> Iterator[list[jr.Evidence]]:
+        """One operation = one journal unit. Nested operations (a halt that cancels) add to the outer unit. The commit
+        is the LAST step of the body, so a refusal reaches the caller's own rollback; extra evidence (records the
+        operation itself builds) is appended to the yielded list."""
+        start = self._mark()
+        extra: list[jr.Evidence] = []
+        self._unit_depth += 1
+        try:
+            yield extra
+        finally:
+            self._unit_depth -= 1
+        if self._unit_depth == 0 and self.journal is not None:
+            evidence = self._evidence_since(start) + tuple(extra)
+            if evidence:
+                self._commit_unit(JournalUnit(unit_type, key, evidence))
 
     # ---- state -----------------------------------------------------------------------------------------------
     @property
     def cash(self) -> Decimal:
         return self.ledger.balance(CASH)
 
-    def halt(self, *, now: datetime) -> None:
+    def halt(self, *, now: datetime, action_id: str | None = None) -> None:
         """Stop new exposure: pending entries are cancelled (a partly filled entry keeps its protective exits) and one
         HALT_ENTRY_CANCELLED event is recorded per entry that really was cancelled. All or nothing: if anything fails
         the exchange is exactly as it was and the error propagates. Single writer: not safe against concurrent calls."""
         if now.utcoffset() is None:
             raise ValueError("halt needs a timezone-aware time")
         was_halted, restore = self.halted, self._snapshot()
+        key = action_id or f"halt@{now.astimezone(UTC).isoformat()}"
         try:
-            self.halted = True
-            done, failed = self._cancel_live_entries(now, "halt", "direct_halt")
-            if failed:
-                raise failed[0][1]
-            for o in done:
-                record(self.risk_events, self._event_ids, self._halt_event(o, now, "halt", None, "direct_halt"))
+            with self._unit("halt", key) as extra:
+                self.halted = True
+                done, failed = self._cancel_live_entries(now, "halt", key)
+                if failed:
+                    raise failed[0][1]
+                for o in done:
+                    record(self.risk_events, self._event_ids, self._halt_event(o, now, "halt", None, "direct_halt"))
+                if not (was_halted and not done):  # a halt that changed nothing is not an event
+                    extra.append(jr.action(key, "halt", "system", now, ""))
         except BaseException:
             restore()
             self.halted = was_halted
@@ -434,18 +502,25 @@ class PaperExchange:
         was_seen = p.trade_id in self._seen_trades
         old_peak = self._peak
         try:
-            self._peak = sub.peak_after if sub.peak_after is not None else old_peak
-            if event is not None:
-                record(self.risk_events, self._event_ids, event)
-            for o in orders:
-                self.orders[o.order_id] = o
-                self._emit_created(o, sub.at, orders[0].order_id)
-            if orders:
-                self._seen_trades.add(p.trade_id)
-                self._rules[p.symbol] = rules
-            if life is not None:
-                self._lifecycles[life.entry_order_id] = life
-            self._submissions[p.trade_id] = sub
+            with self._unit("submission", p.trade_id) as extra:
+                self._peak = sub.peak_after if sub.peak_after is not None else old_peak
+                if event is not None:
+                    record(self.risk_events, self._event_ids, event)
+                for o in orders:
+                    self.orders[o.order_id] = o
+                    self._emit_created(o, sub.at, orders[0].order_id)
+                if orders:
+                    self._seen_trades.add(p.trade_id)
+                    self._rules[p.symbol] = rules
+                    extra.append(jr.symbol_rule(f"{p.trade_id}:rules", p.symbol, rules[0], rules[1]))
+                if life is not None:
+                    self._lifecycles[life.entry_order_id] = life
+                    extra.append(jr.lifecycle(life.entry_order_id, life.symbol, life.submission_equity,
+                                              life.submission_budget, life.risk_config_sha256, life.submitted_at))
+                self._submissions[p.trade_id] = sub
+                extra.append(jr.submission(p.trade_id, sub.fingerprint, sub.order_id is not None, sub.order_id,
+                                           sub.event_id, sub.at, sub.peak_before, sub.peak_after, sub.equity_used,
+                                           sub.marks_used, sub.risk_config_sha256))
         except BaseException:
             self._peak = old_peak
             forget_after(self.risk_events, self._event_ids, n_events)
@@ -509,16 +584,21 @@ class PaperExchange:
         o = self.orders[order_id]
         undo = self._undoing([o, *(c for c in self.orders.values() if c.parent_id == o.order_id)])
         try:
-            if o.status in LIVE:
-                self._cancel_order(o, reason, action_id, at, actor)
-            if o.side is Side.BUY and o.filled_qty == 0:  # nothing bought: exits protect nothing
-                self._cancel_children(o.order_id, "parent_unfilled", action_id, at, actor)
-            elif o.side is Side.BUY and o.status is Status.CANCELED:  # remainder dropped: exits cover what was bought
-                for c in self.orders.values():
-                    if c.parent_id == o.order_id and c.status in LIVE and c.filled_qty == 0 and c.qty != o.filled_qty:
-                        self._emit(c, OrderEventType.ORDER_RESIZED, at, new_qty=canonical_text(o.filled_qty),
-                                   old_qty=canonical_text(c.qty), reason="parent_partial_cancel")
-                        c.qty = o.filled_qty
+            with self._unit("cancel", f"{order_id}:{action_id}") as extra:
+                n0 = len(self.order_events.events)
+                if o.status in LIVE:
+                    self._cancel_order(o, reason, action_id, at, actor)
+                if o.side is Side.BUY and o.filled_qty == 0:  # nothing bought: exits protect nothing
+                    self._cancel_children(o.order_id, "parent_unfilled", action_id, at, actor)
+                elif o.side is Side.BUY and o.status is Status.CANCELED:  # remainder dropped: exits cover it
+                    for c in self.orders.values():
+                        if (c.parent_id == o.order_id and c.status in LIVE and c.filled_qty == 0
+                                and c.qty != o.filled_qty):
+                            self._emit(c, OrderEventType.ORDER_RESIZED, at, new_qty=canonical_text(o.filled_qty),
+                                       old_qty=canonical_text(c.qty), reason="parent_partial_cancel")
+                            c.qty = o.filled_qty
+                if len(self.order_events.events) > n0:  # a no-op cancel leaves no unit and no action record
+                    extra.append(jr.action(f"{order_id}:{action_id}", "cancel", actor, at, order_id))
         except BaseException:
             undo()
             raise
@@ -547,13 +627,16 @@ class PaperExchange:
                       now, now)
         undo = self._undoing(live)
         try:
-            for o in live:
-                self._cancel_order(o, "manual_close", action_id, now, actor)
-            self._emit_created(order, now, entry.order_id, actor)
+            with self._unit("manual_close", f"{symbol}:{action_id}") as extra:
+                for o in live:
+                    self._cancel_order(o, "manual_close", action_id, now, actor)
+                self.orders[order.order_id] = order  # the unit's evidence needs it registered; undone on failure
+                self._emit_created(order, now, entry.order_id, actor)
+                extra.append(jr.action(f"{symbol}:{action_id}", "manual_close", actor, now, order.order_id))
         except BaseException:
+            self.orders.pop(order.order_id, None)
             undo()
             raise
-        self.orders[order.order_id] = order
         return order
 
     def _cancel_children(self, parent_id: str, reason: str, cause_ref: str, at: datetime,
@@ -590,13 +673,15 @@ class PaperExchange:
         prev_mark = self._marks.get(bar.symbol)
         restore = self._snapshot()
         try:
-            fills = self._run_bar(bar)
-            self._marks[bar.symbol] = bar.close  # publication: any of these four writes may fail, all are undone below
-            self._bars[ident.key] = ident.fingerprint
-            self._checkpoint[stream] = opened
-            if gap is not None:
-                self._record_gap(gap)
-            self._bound_timeframe[bar.symbol] = tf
+            with self._unit("bar", ident.key) as extra:
+                fills = self._run_bar(bar)
+                self._marks[bar.symbol] = bar.close  # publication: any of these four writes may fail, all undone below
+                self._bars[ident.key] = ident.fingerprint
+                self._checkpoint[stream] = opened
+                if gap is not None:
+                    self._record_gap(gap)
+                self._bound_timeframe[bar.symbol] = tf
+                extra.append(jr.bar(ident.key, ident.fingerprint, bar.symbol, tf, opened, bar.close))
             return fills
         except BaseException as exc:
             # whole-bar rollback: a failure after fill A and before fill B must not leave A applied
@@ -607,8 +692,12 @@ class PaperExchange:
             self._put_back(self._marks, bar.symbol, prev_mark)
             if isinstance(exc, NumericError):
                 self.halted = True  # fail closed: no new entries until an operator resumes
-                self._cancel_and_report(bar.close_time, bar.key, "numeric_halt")
-                self._record_numeric_halt(bar)
+                try:
+                    with self._unit("halt", f"numeric_halt:{bar.key}"):
+                        self._cancel_and_report(bar.close_time, bar.key, "numeric_halt")
+                        self._record_numeric_halt(bar)
+                except Exception as jexc:  # noqa: BLE001 - the halt stands (fail closed); the journal failure stays visible
+                    self._note_diagnostic(bar.key, bar.key, f"journal_failed:{type(jexc).__name__}")
             raise
 
     @property

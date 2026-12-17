@@ -223,7 +223,7 @@ def test_expiry_of_a_partly_filled_entry_keeps_and_does_not_resize_its_exits(cfg
 def test_direct_halt_records_order_cancels_next_to_the_risk_event(cfg):
     ex, _ = _setup(cfg)
     ex.halt(now=NOW + H)
-    assert trail(ex, E)[1][1] == {"actor": "system", "cause_ref": "direct_halt", "filled_qty_at_cancel": "0", "reason": "halt"}
+    assert trail(ex, E)[1][1] == {"actor": "system", "cause_ref": f"halt@{(NOW + H).isoformat()}", "filled_qty_at_cancel": "0", "reason": "halt"}
     assert reasons(ex, SL) == ["parent_unfilled"] and len(ex.risk_events) == 1
     consistent(ex)
 

@@ -83,3 +83,29 @@ def reporting_failure(kind: str, subject_id: str, bar_key: str, message: str) ->
         raise ValueError("reporting failure message is not a sanitized code")
     rec = ("reporting_failure", kind, subject_id, bar_key, message)
     return Evidence("reporting_failure", sha256_hex(list(rec)), rec)
+
+
+def submission(trade_id: str, proposal_fingerprint: str, approved: bool, order_id: str | None, event_id: str | None,
+               at: datetime, peak_before: Decimal | None, peak_after: Decimal | None, equity_used: Decimal | None,
+               marks: tuple[tuple[str, Decimal], ...], risk_config_sha256: str) -> Evidence:
+    """The first and only outcome of a trade id: what was decided, and the high-water-mark transition it committed."""
+    def opt(x: Decimal | None) -> str | None:
+        return None if x is None else _d(x)
+    rec = ("submission", trade_id, proposal_fingerprint, approved, order_id, event_id, _t(at), opt(peak_before),
+           opt(peak_after), opt(equity_used), [[s, _d(p)] for s, p in marks], risk_config_sha256)
+    return Evidence("submission", trade_id, rec)
+
+
+def symbol_rule(ident: str, symbol: str, tick_size: Decimal, step_size: Decimal) -> Evidence:
+    """One immutable, versioned rule record per accepted submission: a later submission never overwrites history."""
+    return Evidence("symbol_rule", ident, ("symbol_rule", ident, symbol, _d(tick_size), _d(step_size)))
+
+
+def bar(key: str, fingerprint: str, symbol: str, timeframe: str, opened: datetime, close: Decimal) -> Evidence:
+    """The bar that was committed: identity, content fingerprint, stream position and the mark it published."""
+    return Evidence("bar", key, ("bar", key, fingerprint, symbol, timeframe, _t(opened), _d(close)))
+
+
+def action(key: str, kind: str, actor: str, at: datetime, subject: str) -> Evidence:
+    """Who did what, and when: the provenance an order event alone cannot carry (a close that cancels nothing)."""
+    return Evidence("action", key, ("action", key, kind, actor, _t(at), subject))

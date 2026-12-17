@@ -8,6 +8,12 @@ content_hash = sha256([[stream, pos, ident, fingerprint], ...])                 
 entry_hash   = sha256(["QUANT-JOURNAL-v1", seq, unit_type, unit_key, prev_hash, content_hash])
 evidence fingerprint = sha256(record), where a record is the canonical list built by journal_records.py.
 
+Two fingerprint layers exist and must not be confused: the NATIVE fingerprint of an existing record (OrderEvent,
+RiskEvent, BarGap ...) is carried unchanged inside the record; the JOURNAL evidence fingerprint is the SHA-256 of
+the whole canonical record. A valid chain proves internal consistency, not authenticity against someone who
+can rewrite the whole
+chain (external anchoring was declined for the paper exchange, D-023).
+
 Ordering is (journal_seq, pos), never a timestamp. A refused write goes to `conflict_log`, which is NOT part of the
 chain (a refusal is not evidence of an economic event). Checkpoints are not part of this slice.
 """
@@ -156,6 +162,7 @@ class InMemoryJournal:
     entries: list[JournalEntry] = field(default_factory=list)
     conflict_log: list[Conflict] = field(default_factory=list)  # outside the chain, by design
     epoch: int = 0
+    failed_closed: bool = False  # a refusal that could not be recorded: no later write is accepted until recovery
     lose_next_ack: bool = False  # test hook: commit, then raise AckLost
     before_append: Callable[[], None] | None = None  # test hook: raise to prove nothing was written
     _by_key: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -174,10 +181,16 @@ class InMemoryJournal:
         return self.epoch
 
     def _refuse(self, code: str, unit: JournalUnit, exc: type[JournalError], text: str) -> Any:
-        self.conflict_log.append(Conflict(code, unit.unit_type, unit.unit_key))
+        try:
+            self.conflict_log.append(Conflict(code, unit.unit_type, unit.unit_key))
+        except BaseException:
+            self.failed_closed = True  # an unrecorded refusal must never be followed by silent writes
+            raise
         raise exc(text)
 
     def commit(self, unit: JournalUnit, writer_epoch: int) -> CommitResult:
+        if self.failed_closed:
+            raise JournalError("the journal failed closed: a refusal could not be recorded")
         if writer_epoch != self.epoch:
             self._refuse("STALE_WRITER", unit, StaleWriter, "writer epoch is stale")
         if unit.unit_type not in UNIT_TYPES or not unit.evidence:
