@@ -37,5 +37,5 @@ Status: local, unpushed, in-memory with an in-memory journal. No live trading ex
 
 ## Known limits
 OHLCV fills (no tick data); caller-supplied marks; a valid chain proves internal consistency, not authenticity against
-someone who can rewrite the whole chain; the exchange cannot yet be rebuilt from the journal; the SQL journal (`SqlJournal`, M5-G4-C-J6)
+someone who can rewrite the whole chain; a restarted process can only read the journal (`/paper/orders`, `/trades`, `/reconciliation`, D-025), not resume writing; the SQL journal (`SqlJournal`, M5-G4-C-J6)
 stores and reloads the chain but has only run on SQLite, like migration 0008.

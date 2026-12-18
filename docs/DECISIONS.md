@@ -522,3 +522,10 @@ Made under the owner delegation of D-023; local only.
 6. **Operator actions** are bound to the journal head and a state fingerprint; the plain `resume()` is closed for a journaled exchange.
 7. **Migration 0008 has append-only triggers** (entries, evidence, conflicts; a forward-only head row), written for SQLite and PostgreSQL, the PostgreSQL branch unrun; there is no PostgreSQL repository yet.
 8. **SQL journal is a subclass of the in-memory one (J6).** All checks stay in `InMemoryJournal.commit`; `SqlJournal` adds one database transaction per accepted unit (head-row compare-and-set, then entry and evidence rows) and undoes the in-memory append if it fails. Epoch takeover and refusals are persisted; a stale writer is recorded as a conflict. SQLite tested only.
+
+## D-025: Restart is read-only until the journal carries order definitions (2026-12-18)
+
+Made under the owner delegation of D-023; local only.
+
+A live, writing exchange cannot be rebuilt from today's journal: order price, tick and step sizes, expiry and the full risk decision are not stored (only the order events, fills, ledger entries and submission outcomes are). Rather than guess them, J7 adds **read-only** views (`paper/readmodel.py`) and the endpoints `GET /paper/orders`, `/paper/orders/{id}`, `/paper/trades`, `/paper/reconciliation` (operator token). A process restarted after a crash can show and reconcile history but cannot accept new entries. A later slice that enriches the evidence (order definitions, decision record) is needed before a writing rebuild. Endpoints have no `/api/v1` prefix, like the existing ones.
+

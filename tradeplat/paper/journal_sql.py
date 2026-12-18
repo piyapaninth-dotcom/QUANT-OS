@@ -63,6 +63,13 @@ class SqlJournal(InMemoryJournal):
             j._index(en)
         return j
 
+    @classmethod
+    def load(cls, sm: sessionmaker[Session], journal_id: str = "paper") -> SqlJournal | None:
+        """Open an existing journal for reading, whatever its genesis. None when none was ever created."""
+        with sm() as s:
+            head = s.get(PaperJournalHeadRow, journal_id)
+        return None if head is None else cls.open(sm, head.genesis_hash, journal_id)
+
     def _index(self, en: JournalEntry) -> None:
         self._by_key[(en.unit.unit_type, en.unit.unit_key)] = en.seq
         for e in en.unit.evidence:
