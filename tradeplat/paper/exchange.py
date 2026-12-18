@@ -641,7 +641,7 @@ class PaperExchange:
                 self._submissions[p.trade_id] = sub
                 extra.append(jr.submission(p.trade_id, sub.fingerprint, sub.order_id is not None, sub.order_id,
                                            sub.event_id, sub.at, sub.peak_before, sub.peak_after, sub.equity_used,
-                                           sub.marks_used, sub.risk_config_sha256))
+                                           sub.marks_used, sub.risk_config_sha256, sub.decision.model_dump_json()))
         except BaseException:
             self._peak = old_peak
             forget_after(self.risk_events, self._event_ids, n_events)

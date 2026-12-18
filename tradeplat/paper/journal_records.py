@@ -87,12 +87,13 @@ def reporting_failure(kind: str, subject_id: str, bar_key: str, message: str) ->
 
 def submission(trade_id: str, proposal_fingerprint: str, approved: bool, order_id: str | None, event_id: str | None,
                at: datetime, peak_before: Decimal | None, peak_after: Decimal | None, equity_used: Decimal | None,
-               marks: tuple[tuple[str, Decimal], ...], risk_config_sha256: str) -> Evidence:
-    """The first and only outcome of a trade id: what was decided, and the high-water-mark transition it committed."""
+               marks: tuple[tuple[str, Decimal], ...], risk_config_sha256: str, decision_json: str) -> Evidence:
+    """The first and only outcome of a trade id: what was decided (the full risk decision, so a rebuilt exchange can
+    answer a retry exactly), and the high-water-mark transition it committed."""
     def opt(x: Decimal | None) -> str | None:
         return None if x is None else _d(x)
     rec = ("submission", trade_id, proposal_fingerprint, approved, order_id, event_id, _t(at), opt(peak_before),
-           opt(peak_after), opt(equity_used), [[s, _d(p)] for s, p in marks], risk_config_sha256)
+           opt(peak_after), opt(equity_used), [[s, _d(p)] for s, p in marks], risk_config_sha256, decision_json)
     return Evidence("submission", trade_id, rec)
 
 

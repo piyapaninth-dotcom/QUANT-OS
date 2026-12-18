@@ -529,3 +529,11 @@ Made under the owner delegation of D-023; local only.
 
 A live, writing exchange cannot be rebuilt from today's journal: order price, tick and step sizes, expiry and the full risk decision are not stored (only the order events, fills, ledger entries and submission outcomes are). Rather than guess them, J7 adds **read-only** views (`paper/readmodel.py`) and the endpoints `GET /paper/orders`, `/paper/orders/{id}`, `/paper/trades`, `/paper/reconciliation` (operator token). A process restarted after a crash can show and reconcile history but cannot accept new entries. A later slice that enriches the evidence (order definitions, decision record) is needed before a writing rebuild. Endpoints have no `/api/v1` prefix, like the existing ones.
 
+## D-026: A writing rebuild from the journal; submission evidence carries the full decision (2026-12-18)
+
+Made under the owner delegation of D-023, at the owner's request ("do it now"); local only. Supersedes the limit in D-025.
+
+The ORDER_CREATED event already holds the complete order definition (price, step, tick, expiry, reserved cash), so orders needed nothing new. The one missing piece was the risk decision, so the `submission` evidence record now also carries `RiskDecision.model_dump_json()` (a retry after a restart must return the same decision). The journal has never held real data (paper only, migration 0008 unapplied outside tests), so the record shape changed in place without a version bump.
+
+`rebuild_exchange(journal, cfg, policy, participation=...)` (`paper/rebuild.py`) rebuilds from evidence only and returns the exchange only after: history loadable, independent projection equal to the rebuilt state, and `reconcile()` clean (report-level findings aside). Otherwise `RebuildError`, and no writer epoch is taken. A halt or integrity block stays in force until an operator act. The read-only API of D-025 stays as it is.
+

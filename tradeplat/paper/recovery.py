@@ -49,6 +49,7 @@ class Recovered:
     halted: bool = False
     integrity_failure: bool = False  # at least one accounting-integrity failure is not cleared
     integrity_ids: tuple[str, ...] = ()  # identities of the uncleared failures
+    cleared_ids: tuple[str, ...] = ()  # identities of the failures an honored operator clearance examined
     halt_seq: int = 0  # journal sequence of the latest halt unit
     operator_actions: tuple[str, ...] = ()  # keys of the honored resume and clearance units
     submissions: tuple[str, ...] = ()
@@ -182,6 +183,7 @@ def reconstruct(journal: InMemoryJournal, genesis: GenesisIdentity, allowed: fro
     r.lifecycles, r.gap_ids, r.submissions = tuple(life), tuple(gaps), tuple(subs)
     r.integrity_ids = tuple(sorted(failures - cleared))
     r.integrity_failure = bool(r.integrity_ids)
+    r.cleared_ids = tuple(sorted(cleared))
     r.operator_actions = tuple(honored)
     for sym, q in qty.items():
         r.positions[sym] = (q, r.accounts.get(asset(sym), Decimal(0)))
