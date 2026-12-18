@@ -521,4 +521,4 @@ Made under the owner delegation of D-023; local only.
 5. **Valuation unit.** `record_valuation()` is the only way, apart from a submission, to move the peak; it is idempotent per action id.
 6. **Operator actions** are bound to the journal head and a state fingerprint; the plain `resume()` is closed for a journaled exchange.
 7. **Migration 0008 has append-only triggers** (entries, evidence, conflicts; a forward-only head row), written for SQLite and PostgreSQL, the PostgreSQL branch unrun; there is no PostgreSQL repository yet.
-
+8. **SQL journal is a subclass of the in-memory one (J6).** All checks stay in `InMemoryJournal.commit`; `SqlJournal` adds one database transaction per accepted unit (head-row compare-and-set, then entry and evidence rows) and undoes the in-memory append if it fails. Epoch takeover and refusals are persisted; a stale writer is recorded as a conflict. SQLite tested only.
