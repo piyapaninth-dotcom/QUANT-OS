@@ -23,10 +23,11 @@ def migrate(url: str) -> str:
 
 
 def wipe(url: str) -> None:
-    """Downgrade a validated THROWAWAY database to empty. Migration 0006 refuses to erase signal history unless told
-    to; the confirmation is given here only, after `test_postgres_url`/`validate_test_postgres_url` accepted the URL."""
+    """Downgrade a validated THROWAWAY database to empty. Migrations 0006 and 0008 refuse to erase the signal history
+    or the paper journal unless told to; the confirmation is given here only, after
+    `test_postgres_url`/`validate_test_postgres_url` accepted the URL."""
     cfg = alembic_config(url)
-    cfg.cmd_opts = argparse.Namespace(x=["confirm_erase_signal_history=yes"])
+    cfg.cmd_opts = argparse.Namespace(x=["confirm_erase_signal_history=yes", "confirm_erase_paper_journal=yes"])
     command.downgrade(cfg, "base")
 
 

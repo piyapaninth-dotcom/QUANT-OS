@@ -4,7 +4,8 @@ from decimal import Decimal
 
 from tradeplat.core.config import SIMULATED_MODES, RiskConfig, TradingMode
 from tradeplat.core.schemas import Direction, MarketSnapshot, MarketType, PortfolioSnapshot, RiskDecision, TradeProposal
-from tradeplat.trading.sizing import BPS, cash_required, loss_per_unit, max_quantity
+from tradeplat.trading.rules import cash_violations, exposure_violations, loss_limit_violations, risk_budget_exact
+from tradeplat.trading.sizing import cash_required, loss_per_unit, max_quantity, on_grid, product, spread_too_wide
 
 HUNDRED = Decimal(100)
 
@@ -16,9 +17,6 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
         raise ValueError(f"non-simulated mode {mode!r}: paper trading only")
     v: list[str] = []
     eq = pf.equity
-
-    def pct(x: Decimal) -> Decimal:
-        return x / eq * HUNDRED
 
     if kill_switch:
         v.append("kill_switch_engaged")
@@ -49,27 +47,26 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
             v.append(f"future_timestamp:{key}")
 
     # Market quality
-    mid = (mkt.bid + mkt.ask) / 2
     if mkt.ask < mkt.bid:
         v.append("crossed_book")
-    elif (mkt.ask - mkt.bid) / mid * BPS > cfg.max_spread_bps:
+    elif spread_too_wide(mkt.bid, mkt.ask, cfg.max_spread_bps):
         v.append("spread_too_wide")
     if mkt.quote_volume_24h < cfg.min_24h_quote_volume_usdt:
         v.append("insufficient_24h_volume")
 
     # Sizing
     r = mkt.rules
-    budget = eq * cfg.max_risk_per_trade_pct / HUNDRED
+    budget = risk_budget_exact(eq, cfg)  # exact: the sizing decision never sees a rounded budget
     max_qty = max_quantity(budget, p.proposed_entry, p.proposed_stop_loss,
                            cfg.taker_fee_rate, cfg.slippage_bps, r.step_size)
     qty = p.proposed_position_size
-    notional = qty * p.proposed_entry
-    loss = qty * loss_per_unit(p.proposed_entry, p.proposed_stop_loss, cfg.taker_fee_rate, cfg.slippage_bps)
+    notional = product(qty, p.proposed_entry)
+    loss = product(qty, loss_per_unit(p.proposed_entry, p.proposed_stop_loss, cfg.taker_fee_rate, cfg.slippage_bps))
     if qty > max_qty:
         v.append(f"size_exceeds_risk_budget:{qty}>{max_qty}")
-    if qty % r.step_size != 0:
+    if not on_grid(qty, r.step_size):
         v.append("quantity_not_multiple_of_step")
-    if p.proposed_entry % r.tick_size or p.proposed_stop_loss % r.tick_size or p.proposed_take_profit % r.tick_size:
+    if not all(on_grid(x, r.tick_size) for x in (p.proposed_entry, p.proposed_stop_loss, p.proposed_take_profit)):
         v.append("price_not_multiple_of_tick")
     if qty < r.min_qty:
         v.append("below_min_qty")
@@ -82,34 +79,11 @@ def evaluate(p: TradeProposal, pf: PortfolioSnapshot, mkt: MarketSnapshot, cfg: 
 
     # Cash (spot: no leverage, the full cost incl. fee and slippage must be available)
     cash = cash_required(qty, p.proposed_entry, cfg.taker_fee_rate, cfg.slippage_bps)
-    if cash > pf.available_cash:
-        v.append("insufficient_cash")
+    v += cash_violations(cash, pf.available_cash)
 
-    # Exposure
-    existing = sum((x.notional for x in pf.positions), Decimal(0))
-    if pct(notional) > cfg.max_position_notional_pct:
-        v.append("position_notional_too_large")
-    if pct(existing + notional) > cfg.max_total_exposure_pct:
-        v.append("total_exposure_too_large")
-    if len(pf.positions) >= cfg.max_concurrent_positions:
-        v.append("max_concurrent_positions")
-    sym_exp = sum((x.notional for x in pf.positions if x.symbol == p.symbol), Decimal(0)) + notional
-    if pct(sym_exp) > cfg.max_symbol_concentration_pct:
-        v.append("symbol_concentration_too_high")
-    for group in cfg.correlation_groups:
-        if p.symbol in group:
-            g_exp = sum((x.notional for x in pf.positions if x.symbol in group), Decimal(0)) + notional
-            if pct(g_exp) > cfg.max_correlated_exposure_pct:
-                v.append("correlated_exposure_too_high")
-
-    # Loss limits (unrealized counts toward today and this week)
-    unreal = sum((x.unrealized_pnl for x in pf.positions), Decimal(0))
-    if -(pf.realized_pnl_today + unreal) >= eq * cfg.max_daily_loss_pct / HUNDRED:
-        v.append("daily_loss_limit_reached")
-    if -(pf.realized_pnl_week + unreal) >= eq * cfg.max_weekly_loss_pct / HUNDRED:
-        v.append("weekly_loss_limit_reached")
-    if (pf.peak_equity - eq) / pf.peak_equity * HUNDRED >= cfg.max_drawdown_pct:
-        v.append("max_drawdown_reached")
+    # Exposure and loss limits (unrealized counts toward today and this week): shared with the M5 fill-time check
+    v += exposure_violations(p.symbol, notional, pf, cfg)
+    v += loss_limit_violations(pf, cfg)
 
     return RiskDecision(
         trade_id=p.trade_id, approved=not v, violations=v, max_quantity=max_qty, notional=notional,

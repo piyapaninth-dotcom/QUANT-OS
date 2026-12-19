@@ -496,3 +496,53 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 **H. Accepted limitations.** Front truncation of the candle history changes a breakout logical key (tested limit). Config hashes depend on class names. `operation_id` is not stored, so operation keys cannot be fully recomputed from storage. A privileged database role can disable the triggers: the triggers are tamper evidence, not a security boundary. Confidence is uncalibrated; thresholds and weights are provisional; no real-market performance validation exists. CI tested thread concurrency and a simulated commit loss (an engine commit hook); a real connection loss during COMMIT and multi-process races were not tested.
 
 **I. Boundaries.** Strategies and the signal repository create no orders, touch no balances, bypass no risk check, read no secrets and use no network. A signal is research output, not a risk approval. Real-network provider transports stay disabled (D-020). Nothing here authorises live trading.
+
+## D-023: M5 paper-exchange persistence decisions delegated to the engineering side (2026-12-17)
+
+**Status.** The product owner delegated these open decisions ("decide for me whatever decisions"). They are design decisions for the paper-only exchange; none enables live trading. Nothing is pushed or merged; no migration has been applied to any database.
+
+1. **Operator authority.** A trading resume or an integrity-block clearance is an operator action by an identity on an allow-list configured by the deployment (`QUANT_OPERATOR_IDS`, comma separated; empty = nobody may resume). Authentication of that identity belongs to the API layer, not to the exchange library; the library only records the actor and refuses an actor that is not on the list. A resume record is bound to one verified `journal_seq` and one state fingerprint. Clearing an integrity block is a separate action with its own reason and is never implied by a resume or a load.
+2. **Maximum mark age.** Reuse the existing risk-config data-age limit for prices (`max_data_age_seconds.price`, 60 s at the time of writing). A mark older than that cannot advance the high-water mark and a submission valued on it is refused.
+3. **Numeric limits.** The current numeric policy (quote quantum 1e-8, max initial cash 1e9, max notional 1e9, max balance 1e12; storage NUMERIC(38,18)) is accepted as the real paper limits. They are part of the policy fingerprint, so a change is visible.
+4. **High-water mark.** Advanced only by a committed submission today; the public `portfolio_snapshot()` becomes read-only and explicit valuation units are the only other way to advance it.
+5. **Single writer.** One writer per exchange journal: a PostgreSQL advisory lock plus a `writer_epoch` compare-and-set in the head row (stale writers are refused).
+6. **Checkpoints.** Accelerators only. One every 500 journal units; keep the last three plus the genesis. A checkpoint that does not match the journal is discarded.
+7. **Migration order.** The M5 journal migration is revision `0008_paper_journal` chained after `0006`; M2's `0007` stays independent (no cross-table foreign keys), and the two heads are joined by an Alembic merge revision when both are on `main`.
+8. **External anchoring.** None for the paper exchange (the head hash lives only in the database). Revisit before any non-paper use.
+
+## D-024: Journal integration choices made while building M5 (2026-12-17)
+
+Made under the owner delegation of D-023; local only.
+
+1. **Genesis is not a new unit type.** The genesis identity is the chain predecessor of sequence 1; the initial deposit is ordinary ledger evidence in the `operator` unit keyed `genesis` at sequence 1.
+2. **Per-fill evidence order** is fill, its ledger entry, its budget (budgets exist for entry fills only).
+3. **Direct halt identity.** A halt unit is keyed by an explicit action id or `halt@<time>`; the shared text `direct_halt` is no longer the cancel cause.
+4. **In-place rollback kept.** The exchange keeps its snapshot-and-undo rollback with the journal commit as the last step, rather than building state aside and swapping it.
+5. **Valuation unit.** `record_valuation()` is the only way, apart from a submission, to move the peak; it is idempotent per action id.
+6. **Operator actions** are bound to the journal head and a state fingerprint; the plain `resume()` is closed for a journaled exchange.
+7. **Migration 0008 has append-only triggers** (entries, evidence, conflicts; a forward-only head row), written for SQLite and PostgreSQL, the PostgreSQL branch unrun; there is no PostgreSQL repository yet.
+8. **SQL journal is a subclass of the in-memory one (J6).** All checks stay in `InMemoryJournal.commit`; `SqlJournal` adds one database transaction per accepted unit (head-row compare-and-set, then entry and evidence rows) and undoes the in-memory append if it fails. Epoch takeover and refusals are persisted; a stale writer is recorded as a conflict. SQLite tested only.
+
+## D-025: Restart is read-only until the journal carries order definitions (2026-12-18)
+
+Made under the owner delegation of D-023; local only.
+
+A live, writing exchange cannot be rebuilt from today's journal: order price, tick and step sizes, expiry and the full risk decision are not stored (only the order events, fills, ledger entries and submission outcomes are). Rather than guess them, J7 adds **read-only** views (`paper/readmodel.py`) and the endpoints `GET /paper/orders`, `/paper/orders/{id}`, `/paper/trades`, `/paper/reconciliation` (operator token). A process restarted after a crash can show and reconcile history but cannot accept new entries. A later slice that enriches the evidence (order definitions, decision record) is needed before a writing rebuild. Endpoints have no `/api/v1` prefix, like the existing ones.
+
+## D-026: A writing rebuild from the journal; submission evidence carries the full decision (2026-12-18)
+
+Made under the owner delegation of D-023, at the owner's request ("do it now"); local only. Supersedes the limit in D-025.
+
+The ORDER_CREATED event already holds the complete order definition (price, step, tick, expiry, reserved cash), so orders needed nothing new. The one missing piece was the risk decision, so the `submission` evidence record now also carries `RiskDecision.model_dump_json()` (a retry after a restart must return the same decision). The journal has never held real data (paper only, migration 0008 unapplied outside tests), so the record shape changed in place without a version bump.
+
+`rebuild_exchange(journal, cfg, policy, participation=...)` (`paper/rebuild.py`) rebuilds from evidence only and returns the exchange only after: history loadable, independent projection equal to the rebuilt state, and `reconcile()` clean (report-level findings aside). Otherwise `RebuildError`, and no writer epoch is taken. A halt or integrity block stays in force until an operator act. The read-only API of D-025 stays as it is.
+
+## D-027: Corrections from the M5 CI-readiness audit (2026-12-19)
+
+Made under the owner delegation of D-023; owner asked "fix them".
+
+1. **The operator allow-list is required.** `rebuild_exchange(..., allowed=)` has no default, and the read model and the `/paper` API read `QUANT_OPERATOR_IDS`. A resume or clearance by anyone else is a problem, never honored: the rebuild refuses and the reconciliation view reports it. An empty list authorizes nobody.
+2. **Journal schema 2.** `GenesisIdentity.schema` is now 2, so a journal created before the submission record carried the decision (D-026) has another genesis identity and is refused with `genesis:identity_mismatch`. Unreadable evidence of any other format raises `RebuildError(["evidence:unreadable"])`, never a raw exception.
+3. **Rebuild coverage.** Tests now rebuild an integrity block, its clearance and the resume, partial fills, a bar gap, an expiry and a numeric halt, and compare the full state and (for the partial fill) the continued hash chain.
+4. **Migration heads** are gated in ROADMAP (merge revision required when 0007 and 0008 meet). Not resolvable here: 0007 is not in this branch.
+

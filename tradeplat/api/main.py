@@ -1,6 +1,7 @@
 """HTTP API. Run: uvicorn tradeplat.api.main:app --host 127.0.0.1 --no-proxy-headers (after `alembic upgrade head`)."""
 import hmac
 import logging
+import os
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -13,6 +14,9 @@ from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
 from tradeplat.db import audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
+from tradeplat.paper.journal_sql import SqlJournal
+from tradeplat.paper.readmodel import orders_view, reconciliation, trades_view
+from tradeplat.paper.recovery import operator_allowlist
 
 log = logging.getLogger("api")
 
@@ -98,6 +102,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         audit(s, who, "kill_switch_release", reason=body.reason)
         log.warning("kill switch released: %s", body.reason)
         return {"kill_switch": False}
+
+    def paper_journal(request: Request, _: str = Depends(operator)) -> SqlJournal:
+        j = SqlJournal.load(request.app.state.sessions)
+        if j is None:
+            raise HTTPException(404, "no paper journal exists yet")
+        return j
+
+    @app.get("/paper/orders")
+    def paper_orders(j: SqlJournal = Depends(paper_journal)) -> list[dict[str, Any]]:
+        return orders_view(j, operator_allowlist(os.environ))
+
+    @app.get("/paper/orders/{order_id}")
+    def paper_order(order_id: str, j: SqlJournal = Depends(paper_journal)) -> dict[str, Any]:
+        for o in orders_view(j, operator_allowlist(os.environ)):
+            if o["order_id"] == order_id:
+                return o
+        raise HTTPException(404, "unknown order")
+
+    @app.get("/paper/trades")
+    def paper_trades(j: SqlJournal = Depends(paper_journal)) -> list[dict[str, Any]]:
+        return trades_view(j)
+
+    @app.get("/paper/reconciliation")
+    def paper_reconciliation(j: SqlJournal = Depends(paper_journal)) -> dict[str, Any]:
+        return reconciliation(j, operator_allowlist(os.environ))
 
     @app.get("/audit")
     def audit_log(s: Session = Depends(session), _: str = Depends(operator)) -> list[dict[str, Any]]:
