@@ -24,16 +24,17 @@ def _initial_cash(journal: InMemoryJournal) -> Decimal:
     return Decimal(0)
 
 
-def project(journal: InMemoryJournal) -> Recovered:
+def project(journal: InMemoryJournal, allowed: frozenset[str]) -> Recovered:
+    """`allowed` = the operator allow-list: a resume by anyone else is a problem, never honored."""
     g = GenesisIdentity("", "", _initial_cash(journal), "PAPER", Decimal(0))
-    return reconstruct(journal, g)
+    return reconstruct(journal, g, allowed)
 
 
-def orders_view(journal: InMemoryJournal) -> list[dict[str, Any]]:
+def orders_view(journal: InMemoryJournal, allowed: frozenset[str]) -> list[dict[str, Any]]:
     return [{"order_id": o.order_id, "symbol": o.symbol, "side": o.side, "kind": o.kind, "status": o.status,
              "parent_id": o.parent_id, "original_qty": _dec(o.original_qty), "filled_qty": _dec(o.filled_qty),
              "remaining_qty": _dec(o.remaining_qty), "terminal_reason": o.terminal_reason}
-            for o in project(journal).orders.values()]
+            for o in project(journal, allowed).orders.values()]
 
 
 def trades_view(journal: InMemoryJournal) -> list[dict[str, Any]]:
@@ -48,8 +49,8 @@ def trades_view(journal: InMemoryJournal) -> list[dict[str, Any]]:
     return out
 
 
-def reconciliation(journal: InMemoryJournal) -> dict[str, Any]:
-    r = project(journal)
+def reconciliation(journal: InMemoryJournal, allowed: frozenset[str]) -> dict[str, Any]:
+    r = project(journal, allowed)
     chain = [f"{code}@{seq}" for code, seq in journal.verify()]
     return {"journal_seq": len(journal.entries), "head_hash": journal.head_hash, "chain_problems": chain,
             "projection_problems": list(r.problems), "reconciled": not chain and not r.problems,

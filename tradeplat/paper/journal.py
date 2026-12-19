@@ -59,7 +59,7 @@ class GenesisIdentity:
     order_event_version: int = 1
     risk_event_version: int = 1
     replay_rule: str = "order-status-v1"
-    schema: int = 1
+    schema: int = 2  # 2: the submission record carries the full risk decision (D-026); a schema-1 journal is refused
     symbol_rules: tuple[tuple[str, str, str], ...] = ()  # (symbol, tick, step); empty at creation, journaled later
 
     @property

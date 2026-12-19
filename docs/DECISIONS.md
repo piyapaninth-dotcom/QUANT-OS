@@ -537,3 +537,12 @@ The ORDER_CREATED event already holds the complete order definition (price, step
 
 `rebuild_exchange(journal, cfg, policy, participation=...)` (`paper/rebuild.py`) rebuilds from evidence only and returns the exchange only after: history loadable, independent projection equal to the rebuilt state, and `reconcile()` clean (report-level findings aside). Otherwise `RebuildError`, and no writer epoch is taken. A halt or integrity block stays in force until an operator act. The read-only API of D-025 stays as it is.
 
+## D-027: Corrections from the M5 CI-readiness audit (2026-12-19)
+
+Made under the owner delegation of D-023; owner asked "fix them".
+
+1. **The operator allow-list is required.** `rebuild_exchange(..., allowed=)` has no default, and the read model and the `/paper` API read `QUANT_OPERATOR_IDS`. A resume or clearance by anyone else is a problem, never honored: the rebuild refuses and the reconciliation view reports it. An empty list authorizes nobody.
+2. **Journal schema 2.** `GenesisIdentity.schema` is now 2, so a journal created before the submission record carried the decision (D-026) has another genesis identity and is refused with `genesis:identity_mismatch`. Unreadable evidence of any other format raises `RebuildError(["evidence:unreadable"])`, never a raw exception.
+3. **Rebuild coverage.** Tests now rebuild an integrity block, its clearance and the resume, partial fills, a bar gap, an expiry and a numeric halt, and compare the full state and (for the partial fill) the continued hash chain.
+4. **Migration heads** are gated in ROADMAP (merge revision required when 0007 and 0008 meet). Not resolvable here: 0007 is not in this branch.
+

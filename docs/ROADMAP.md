@@ -172,6 +172,7 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 | No GitHub remote yet: CI never executed | Medium | ✅ Resolved 2026-12-07: pushed to GitHub, CI green |
 | 2.1 PostgreSQL behaviour (NUMERIC, correction race, rollback triggers, alembic check) has only run on SQLite so far | Medium | The tests exist (`tests/test_market_integrity.py`, `test_market_postgres.py`, parametrized `empty_db`/`migrated_db`) and run on the CI PostgreSQL 16 service; first CI run must be green before 2.2 relies on them |
 | `store_candles` does not check candle closure; same-slot insert race rolls back the loser's whole batch | Medium | Retry implemented in 2.3c (D-018), merged into `main`. Closure rule: applied by the offline 2.3d cycle (D-019), passed CI on its feature branch (run #14), since merged into `main`; `store_candles` itself still does not check it |
+| Migration 0007 (M2 network authorization, `ad68dbd`) exists only on `feature/m2-market-data-completion`; 0008 follows 0006 here | Medium | Whichever branch merges second MUST add an Alembic merge revision (`down_revision = ("0007", "0008")`) in the same change; two heads make `alembic upgrade head` fail. Do not renumber either. Also check 0007 against 0008 on PostgreSQL in CI |
 | No user accounts / rate limiting / CORS: localhost only | Medium | M9 |
 | Duplicate-trade protection relies on the caller's `seen_trade_ids` | Medium | M5 (persisted idempotency keys) |
 | Correlation groups are static | Low | M3/M7 |

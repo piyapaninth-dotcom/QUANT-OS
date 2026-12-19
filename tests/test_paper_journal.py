@@ -34,7 +34,7 @@ from tradeplat.paper.order_events import OrderEventType as T
 
 CFG_SHA = "05e4d298f3c958c6cc3de4d31e3a90104685bd9756c5e2e82850526e2bf40a79"
 POL_FP = "aed8983685957774fca8d4038328c890288a9d7cd3547023e76187a2c3adfaf5"
-GENESIS = "bc6255b395671c08c90d698bc2839fb66356d9f725cd0faeacdb95f5cabc0a20"
+GENESIS = "9931e03d3ef01162c6d323bf27cfcc13a2b4082694e40156430d794b46aee471"
 IDS = [("5f63c40c7455c318ebd5b741a3fe5d4c61f49e2f1eba6cf2b30c1f7f000b9d3c", "046df502876d1e743726adc707ad8ac9a69f0e34b4f95b58cb60d94d0d69e23e"),
        ("12877e32abb20897e5d08581446533a1849230c65639a3903ab511900a790d61", "fbfce3743f87e0dbf31345e99d21876aeb845a891286d989d9cbbcff2750ecce"),
        ("3784bb35d6795bf6d68f0dadd50f191309a0879ae818fae953c6f93a5ae9247c", "86a96dfbf74274d713e09ebed8f46596cef35978804f54d16d6d823d757d54ca")]
@@ -42,7 +42,7 @@ FPS = ["665d4e9bda838b872104b5a351ee564b4150c7989c1133503b6c3a8f9484bcd9",  # sh
        "26731dbf4513c2604877aca7d6d81a0898162cec1a82594d567fcb6647bbedf5",
        "ecc479429c7ab77e9916c501ca978334ad81a35ab6125a0f6e6d4db96735189b"]
 CONTENT = "cd01b3e6a35f9cc6992bb401d82e0746ff5b45888eaf81dae05d5b321294b13a"
-ENTRY1 = "5485cb78be1e6e2c33d8ca7fd607975458f326f65f71375ad6179028dded072e"
+ENTRY1 = "922afb7a64f5f69542dbbec700064f3c9f44dd5470f437f211b220927b72b673"
 
 
 def sha(text: str) -> str:  # the independent encoder: sorted keys, no spaces, ASCII
@@ -69,7 +69,7 @@ def store():
 def test_the_genesis_hash_matches_its_literal_canonical_bytes():
     literal = ('["QUANT-JOURNAL-v1",{"initial_cash":{"d":"10000"},"mode":"PAPER","order_event_version":1,'
                '"participation":{"d":"0.1"},"policy_fingerprint":"' + POL_FP + '","replay_rule":"order-status-v1",'
-               '"risk_config_sha256":"' + CFG_SHA + '","risk_event_version":1,"schema":1,"symbol_rules":[]}]')
+               '"risk_config_sha256":"' + CFG_SHA + '","risk_event_version":1,"schema":2,"symbol_rules":[]}]')
     assert sha(literal) == GENESIS == genesis_identity().hash
 
 

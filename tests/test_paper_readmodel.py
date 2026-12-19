@@ -18,9 +18,9 @@ AUTH = {"Authorization": "Bearer op-secret"}
 def test_views_reflect_the_journal_and_reconcile(cfg, migrated_db):
     ex, j, sm, g = sql_make(cfg, migrated_db)
     submit(ex)
-    orders = orders_view(j)
+    orders = orders_view(j, frozenset())
     assert {o["order_id"] for o in orders} == set(ex.orders) and trades_view(j) == []
-    rec = reconciliation(j)
+    rec = reconciliation(j, frozenset())
     assert rec["reconciled"] and rec["cash"] == str(ex.cash) and rec["journal_seq"] == len(j.entries)
     assert D(rec["cash"]) == D(10_000) or D(rec["cash"]) > 0
 
@@ -51,7 +51,7 @@ def test_a_full_lifecycle_reconciles_and_lists_every_fill(cfg, migrated_db):
     ex.on_bar(_bar(0, *BAR0))
     ex.close_position("BTCUSDT", NOW + 2 * H, action_id="m1", actor="ops")
     ex.on_bar(_bar(2, "100800", "101000", "100500", "100900"))
-    trades, rec = trades_view(j), reconciliation(j)
+    trades, rec = trades_view(j), reconciliation(j, frozenset())
     assert [t["fill_id"] for t in trades] == [f.fill_id for f in ex.fills] and len(trades) >= 2
     assert rec["reconciled"] and rec["positions"] == {} and rec["cash"] == str(ex.cash)
     assert D(rec["fees_total"]) == sum((f.fee for f in ex.fills), D(0))

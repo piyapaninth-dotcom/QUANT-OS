@@ -114,8 +114,9 @@ def _build_orders(ex: PaperExchange, journal: InMemoryJournal, projections: dict
 
 
 def rebuild_exchange(journal: InMemoryJournal, cfg: RiskConfig, policy: NumericPolicy, *, participation: Decimal,
-                     mode: TradingMode = TradingMode.PAPER,
-                     allowed: frozenset[str] | None = None) -> PaperExchange:
+                     allowed: frozenset[str], mode: TradingMode = TradingMode.PAPER) -> PaperExchange:
+    """`allowed` is the operator allow-list (QUANT_OPERATOR_IDS) and has no default on purpose: without it a resume
+    by anyone would lift a halt. An empty set authorizes nobody, so any resume in the history refuses the rebuild."""
     if not journal.entries:
         raise RebuildError(["history:empty"])
     cash = _initial_cash(journal)
@@ -127,8 +128,13 @@ def rebuild_exchange(journal: InMemoryJournal, cfg: RiskConfig, policy: NumericP
         raise RebuildError(list(r.problems))
     deposit_at = _t(journal.entries[0].unit.evidence[0].record[2])
     ex = PaperExchange(cfg, cash, deposit_at, policy, participation=participation, mode=mode)
-    _load_evidence(ex, journal)
-    _build_orders(ex, journal, r.orders)
+    try:
+        _load_evidence(ex, journal)
+        _build_orders(ex, journal, r.orders)
+    except RebuildError:
+        raise
+    except (ValueError, KeyError, IndexError, TypeError, ArithmeticError):  # e.g. a record of another format
+        raise RebuildError(["evidence:unreadable"]) from None
     ex._peak, ex.halted = r.peak, r.halted
     ex._marks = {s: p for s, (p, _) in r.marks.items()}
     ex._checkpoint = dict(r.checkpoints)
