@@ -60,8 +60,8 @@ def test_stop_loss_loses_money_and_every_cost_is_in_equity(cfg):
     ex, r = go(cfg)
     assert r.equity[-1] < r.equity[0]  # fees and slippage mean the stopped trade loses more than the stop distance
     assert r.reconciled and ex.reconcile() == []
-    assert r.realized_by_bar and r.realized_by_bar[0] < 0
-    m = compute(list(r.equity), list(r.realized_by_bar), 8760)
+    assert r.gross_realized_by_bar and r.gross_realized_by_bar[0] < 0
+    m = compute(list(r.equity), list(r.gross_realized_by_bar), 8760)
     assert m.net_return < 0 and m.max_drawdown > 0
 
 
