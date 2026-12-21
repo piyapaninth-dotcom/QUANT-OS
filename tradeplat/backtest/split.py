@@ -63,6 +63,7 @@ class PeriodResult:
     metrics: Metrics | None  # None when the run is failed or incomplete
     open_position: bool
     pending_orders: int  # live entry (buy) orders at the end
+    unready: tuple[tuple[datetime, tuple[str, ...]], ...] = ()  # scored bars it could not decide, and why
 
     @property
     def status(self) -> str:
@@ -128,7 +129,8 @@ def run_period(name: str, dataset: DatasetSnapshot, part: Sequence[tuple[Bar, ..
     metrics = compute(list(run.equity[warm:]), pnl, per_year) if run.verified else None
     return PeriodResult(data.fingerprint, run, len(part) - warm, tuple(pnl), metrics,
                         any(p.qty != 0 for p in exchange.positions.values()),
-                        sum(o.side is Side.BUY and o.status in LIVE for o in exchange.orders.values()))
+                        sum(o.side is Side.BUY and o.status in LIVE for o in exchange.orders.values()),
+                        tuple(decider.unready))
 
 
 def evaluate_split(dataset: DatasetSnapshot, split: BacktestSplit, *, strategy: BaseStrategy, config: StrategyConfig,

@@ -39,6 +39,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from tradeplat.analytics.errors import AnalyticsError
+from tradeplat.analytics.mtf import AlignReason
 from tradeplat.analytics.series import build_series
 from tradeplat.backtest.feed import View
 from tradeplat.backtest.runner import Intent
@@ -54,7 +55,7 @@ from tradeplat.strategies.base import BaseStrategy
 from tradeplat.strategies.canonical import sha256_hex
 from tradeplat.strategies.config import StrategyConfig
 from tradeplat.strategies.context import MarketContext, TimeframeInputs, build_context
-from tradeplat.strategies.contract import Evidence, NoSignal, Signal
+from tradeplat.strategies.contract import Evidence, NoSignal, NoSignalReason, Signal
 from tradeplat.strategies.errors import StrategyError
 from tradeplat.strategies.trend import TrendFollowingConfig
 from tradeplat.strategies.trend import build_inputs as trend_inputs
@@ -258,6 +259,8 @@ class StrategyDecider:
     diagnostics: list[Diagnostic] = field(default_factory=list)
     records: list[SignalRecord] = field(default_factory=list)
     _seen: set[str] = field(default_factory=set)
+    # decisions the strategy could not make: (view time, names of the missing inputs)
+    unready: list[tuple[datetime, tuple[str, ...]]] = field(default_factory=list)
 
     def _no(self, view: View, code: Diag, signal_id: str | None = None) -> list[Intent]:
         self.diagnostics.append(Diagnostic(view.now, code, signal_id))
@@ -268,9 +271,14 @@ class StrategyDecider:
         try:
             context = view_to_context(view, self.market.symbol, self.config, settle_ms=settle_ms, venue=self.venue)
         except AdapterError as exc:
+            if exc.code is Diag.CONTEXT_UNAVAILABLE:
+                self.unready.append((view.now, (exc.code.value,)))
             return self._no(view, exc.code)
         result = self.strategy.evaluate(context, self.config)
         if isinstance(result, NoSignal):
+            if NoSignalReason.WARMUP in result.reasons:  # indicator names, and/or "trend" for pivot structure
+                missing = (o.name for o in context.indicators + context.trends if o.reason is not AlignReason.OK)
+                self.unready.append((view.now, tuple(sorted(missing))))
             return self._no(view, Diag.NO_SIGNAL)
         sid = result.signal_id
         if sid in self._seen:

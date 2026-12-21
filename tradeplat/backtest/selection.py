@@ -9,6 +9,7 @@ trips and the metric exists. Every other outcome stays in the result with its co
 `no_selection` and the test segment is not run. Ties go to the smaller config hash, so candidate order is irrelevant.
 The metric, direction, `top_k` and `min_trades` are the caller's: there are no built-in performance thresholds.
 """
+import math
 from dataclasses import dataclass, fields
 from datetime import timedelta
 from decimal import Decimal
@@ -29,6 +30,8 @@ from tradeplat.strategies.errors import StrategyError
 
 ELIGIBLE, NOT_VERIFIED, WARMUP = "eligible", "not_verified", "insufficient_warmup"
 FEW_TRADES, NO_METRIC, ERROR = "too_few_trades", "metric_unavailable", "error"
+UNREADY = "indicator_unavailable"  # not one scored bar could be decided: an input was always missing
+SELECTION_VERSION = 1
 SELECTED, NO_SELECTION = "selected", "no_selection"
 MAXIMIZE, MINIMIZE = "maximize", "minimize"
 _METRICS = frozenset(f.name for f in fields(Metrics)) - {"calmar_overflow"}
@@ -127,10 +130,14 @@ def evaluate_walkforward(dataset: DatasetSnapshot, window_config: WalkForwardCon
             return Evaluation(config_hash, ERROR, None, None, type(exc).__name__)
         if p.metrics is None:
             return Evaluation(config_hash, NOT_VERIFIED, None, p)
+        if len(p.unready) >= p.scored_bars:
+            return Evaluation(config_hash, UNREADY, None, p)
         if len(p.trade_pnl) < rule.min_trades:
             return Evaluation(config_hash, FEW_TRADES, None, p)
         score = getattr(p.metrics, metric)
-        return Evaluation(config_hash, NO_METRIC if score is None else ELIGIBLE, score, p)
+        if score is None or (isinstance(score, float) and not math.isfinite(score)):
+            return Evaluation(config_hash, NO_METRIC, None, p)
+        return Evaluation(config_hash, ELIGIBLE, score, p)
 
     folds = []
     for w in windows.folds:

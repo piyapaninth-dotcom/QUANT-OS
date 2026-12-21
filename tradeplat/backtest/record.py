@@ -115,6 +115,15 @@ def _period(p: PeriodResult) -> dict[str, Any]:
             "open_position": p.open_position, "pending_orders": p.pending_orders}
 
 
+def assumptions(*, market: BacktestMarket, cfg: RiskConfig, initial_cash: Decimal, policy: NumericPolicy,
+                settle_margin: timedelta) -> dict[str, Any]:
+    return {"assumed_spread_bps": market.spread_bps, "slippage_bps": cfg.slippage_bps,
+            "taker_fee_rate": cfg.taker_fee_rate, "participation": PaperExchange.participation,
+            "settle_margin_us": settle_margin // timedelta(microseconds=1), "initial_cash": initial_cash,
+            "symbol_rules": market.rules.model_dump(), "risk_config_sha256": cfg.sha256,
+            "policy_fingerprint": policy.fingerprint}
+
+
 def record_split_run(dataset: DatasetSnapshot, split: BacktestSplit, *, strategy: BaseStrategy, config: StrategyConfig,
                      market: BacktestMarket, cfg: RiskConfig, initial_cash: Decimal, policy: NumericPolicy,
                      created_at: datetime, settle_margin: timedelta = timedelta(0)) -> BacktestRunRecord:
@@ -132,11 +141,8 @@ def record_split_run(dataset: DatasetSnapshot, split: BacktestSplit, *, strategy
                   "out_of_sample": [t.isoformat() for t in split.out_of_sample]},
         "strategy": {"id": r.strategy_id, "version": r.strategy_version, "config_hash": r.config_hash,
                      "config": asdict(config)},
-        "assumptions": {"assumed_spread_bps": r.assumed_spread_bps, "slippage_bps": cfg.slippage_bps,
-                        "taker_fee_rate": cfg.taker_fee_rate, "participation": PaperExchange.participation,
-                        "settle_margin_us": settle_margin // timedelta(microseconds=1),
-                        "initial_cash": initial_cash, "symbol_rules": market.rules.model_dump(),
-                        "risk_config_sha256": cfg.sha256, "policy_fingerprint": policy.fingerprint},
+        "assumptions": assumptions(market=market, cfg=cfg, initial_cash=initial_cash, policy=policy,
+                                   settle_margin=settle_margin),
         "random_seed": None,  # nothing here is random
         "in_sample": _period(r.in_sample),
         "out_of_sample": _period(r.out_of_sample),

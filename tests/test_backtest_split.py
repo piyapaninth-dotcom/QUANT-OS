@@ -127,7 +127,16 @@ def test_the_ambient_decimal_context_changes_nothing(cfg):
 
 def test_the_strategy_is_asked_only_after_the_warmup(cfg, monkeypatch):
     asked: list[int] = []
-    monkeypatch.setattr(split_mod, "make_decider", lambda *a, **k: lambda v: asked.append(v.batches_seen) or [])
+
+    def spy_decider(*a, **k):
+        def decide(v):
+            asked.append(v.batches_seen)
+            return []
+
+        decide.unready = []  # type: ignore[attr-defined]
+        return decide
+
+    monkeypatch.setattr(split_mod, "make_decider", spy_decider)
     evaluate(cfg, warm=8)
     assert asked == list(range(9, 13)) + list(range(9, 21))  # in-sample, then out-of-sample
 
