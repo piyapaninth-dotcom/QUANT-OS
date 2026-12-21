@@ -107,4 +107,5 @@ Each record type sets its own rule for failed candidates (see its module docstri
 
 Single symbol, long only, one strategy (trend following). No funding costs, no portfolio-level or multi-asset
 simulation, no order-book data. Records live in memory or as JSON text; no database storage and no API. Tests use
-synthetic data only. PostgreSQL tests and CI have not been run on this branch.
+synthetic data only. CI run #93 on `ea24bf3` passed (PostgreSQL 16, 3855 passed, 0 skipped); M6 has no database storage, so
+that says nothing about persisting backtests.
