@@ -37,6 +37,8 @@ from tradeplat.paper.exchange import PaperExchange
 from tradeplat.paper.fills import OrderType, exact_decimal
 from tradeplat.paper.ledger import REALIZED
 
+RUNNER_VERSION = 1  # bump when a timing, fill-order or result rule changes
+
 
 @dataclass(frozen=True)
 class Intent:

@@ -63,6 +63,7 @@ from tradeplat.trading.sizing import floor_to_step, max_quantity
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MS = timedelta(milliseconds=1)
+ADAPTER_VERSION = 1  # bump when the signal-to-intent mapping changes a result
 _BUILDERS: dict[type, Callable[[Any, Any], TimeframeInputs]] = {TrendFollowingConfig: trend_inputs}
 
 
