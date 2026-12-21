@@ -5,8 +5,9 @@ The source is one record: a split run (its out-of-sample period) or a walk-forwa
 capital and assumptions, and their test windows must not overlap; the settings chosen may differ per fold (that is the
 walk-forward procedure being resampled) and are listed. Unfinished positions are counted, never turned into trades.
 
-Loading re-runs the sampler from the stored trades and settings, so an edited statistic is refused. It cannot show that
-the stored trades came from the named source: rebuild from that source and compare fingerprints for that.
+Loading re-runs the sampler from the stored trades and settings, so an edited statistic is refused. Loading alone cannot
+show that the stored trades came from the named source: call `verify_source` with the original source record. That in
+turn trusts the source handed to it, which is checksummed, not signed.
 Like the other records, the hash detects changes and is not a signature.
 """
 import json
@@ -36,7 +37,8 @@ _KEYS = frozenset({"versions", "source", "folds", "sampling", "result", "label",
 
 
 class SourceError(ValueError):
-    """The source record cannot be resampled. `code`: unsupported_source, unverified_source, overlapping_folds."""
+    """The source record cannot be resampled. `code`: unsupported_source, unverified_source, overlapping_folds,
+    source_mismatch."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -130,3 +132,11 @@ def record_montecarlo(source: BacktestRunRecord, config: MonteCarloConfig, *,
         "limitations": LIMITATIONS,
     })
     return MonteCarloRecord(content, _digest(content), created_at)
+
+
+def verify_source(record: MonteCarloRecord, source: BacktestRunRecord) -> None:
+    """Rebuild the record from `source` with its own settings; any difference (source, trades, folds, assumptions,
+    versions) is refused. Load `source` with its class's `from_json` so its own checks run."""
+    rebuilt = record_montecarlo(source, MonteCarloConfig(**record.data()["sampling"]), created_at=record.created_at)
+    if rebuilt.content != record.content:
+        raise SourceError("source_mismatch")

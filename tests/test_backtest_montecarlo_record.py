@@ -19,6 +19,7 @@ from tradeplat.backtest.record import BacktestRunRecord, RecordError, _digest, r
 from tradeplat.backtest.split import make_split
 from tradeplat.backtest.walkforward_record import WalkForwardRecord, record_walkforward
 from tradeplat.paper.exchange import PaperExchange
+from tradeplat.strategies.canonical import canonical_json
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 CONFIG = mc.MonteCarloConfig(mc.IID, 7, 50, 100)
@@ -125,3 +126,53 @@ def test_train_and_validation_trades_cannot_reach_the_result(walk):
 
     a, b = make(walk).data(), make(forged(walk, mark, WalkForwardRecord)).data()
     assert a["folds"] == b["folds"]
+
+
+def split_record(cfg, out_of_sample):
+    bars = BARS[:12] + shifted(out_of_sample, 12)
+    data = build(bars)
+    return record_split_run(data, make_split(data, bars[11].close_time, 0), strategy=S, config=TRADER, market=mkt(),
+                            cfg=cfg, initial_cash=D(10_000), policy=POL, created_at=NOW)
+
+
+def refused(record, source, code="source_mismatch"):
+    with pytest.raises(mr.SourceError) as e:
+        mr.verify_source(record, source)
+    assert e.value.code == code
+
+
+def test_the_original_source_verifies_after_a_reload(walk):
+    r = mr.MonteCarloRecord.from_json(make(walk).to_json())
+    assert mr.verify_source(r, WalkForwardRecord.from_json(walk.to_json())) is None
+
+
+def test_trades_that_did_not_come_from_the_named_source_are_refused(walk, cfg):
+    def alter(d):
+        d["folds"][0]["test"]["period"]["trade_pnl"] = [{"d": "999"}]
+
+    real = make(walk).data()
+    fake = make(forged(walk, alter, WalkForwardRecord))  # self-consistent: it loads
+    refused(fake, walk)
+
+    def claim(d):  # the altered trades, now naming the real source, with the hash recomputed
+        d["source"] = real["source"]
+        d["result"] = json.loads(canonical_json(mr._result(d["folds"], "10000", walk.fingerprint, CONFIG)))
+
+    refused(forged(fake, claim, mr.MonteCarloRecord), walk)
+    for change in (lambda d: d["folds"][0].update(first_close="2000-01-01T00:00:00+00:00"),
+                   lambda d: d["folds"][1].update(config_hash="x"), lambda d: d["source"].update(kind="split")):
+        refused(forged(make(walk), change, mr.MonteCarloRecord), walk)
+    refused(make(walk), split_record(cfg, path(FILL_THEN_STOP)))
+    refused(make(walk), make(walk), "unsupported_source")
+
+
+def test_an_open_position_at_the_end_is_not_a_trade(cfg):
+    held = path(FILL_THEN_STOP[:1] + [("109.5", "110", "108.5", "109.5")] * 3)  # filled, then nothing closes it
+    source = split_record(cfg, held)
+    out = source.data()["out_of_sample"]
+    assert source.verified and out["open_position"] and out["trade_pnl"] == [] and out["completed_trades"] == 0
+    r = make(source)
+    d = r.data()
+    assert d["folds"][0]["open_position"] and d["folds"][0]["trade_count"] == 0
+    assert d["result"]["source_trades"] == 0 and d["result"]["status"] == "insufficient_sample"
+    mr.verify_source(r, source)
