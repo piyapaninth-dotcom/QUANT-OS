@@ -24,7 +24,7 @@ dropped. Any exception propagates and no result object exists.
 """
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
 
@@ -43,6 +43,7 @@ class Intent:
     proposal: TradeProposal
     market: MarketSnapshot
     kind: OrderType = OrderType.MARKET
+    expires_at: datetime | None = None  # a resting order ends here (the adapter sets it from the signal's expiry)
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,7 @@ def run_backtest(dataset: DatasetSnapshot, exchange: PaperExchange, decide: Deci
             last_realized = now_realized
         for it in decide(view):
             decision, _ = exchange.submit_entry(it.proposal, it.market, kind=it.kind, now=view.now + settle_margin,
-                                                marks=dict(marks))
+                                                marks=dict(marks), expires_at=it.expires_at)
             approved, rejected = approved + decision.approved, rejected + (not decision.approved)
     issues = tuple(exchange.reconcile())
     return RunResult(tuple(equity), tuple(realized), log.head_id, dataset.fingerprint, approved, rejected, issues,

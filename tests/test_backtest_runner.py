@@ -88,3 +88,22 @@ def test_a_dataset_that_starts_before_the_exchange_is_refused(cfg):
     ex = PaperExchange(cfg, D(10_000), T0 + 10 * H, POL)
     with pytest.raises(ClockError):
         run_backtest(build(BARS), ex, lambda v: [])
+
+
+def test_an_intent_expiry_reaches_the_order_and_ends_it(cfg):
+    from dataclasses import replace
+
+    from tradeplat.paper.exchange import Status
+    from tradeplat.paper.fills import OrderType
+    above = [px(i, "101000", "101500", "100500", "101000") for i in range(6)]  # never trades down to the 100000 limit
+
+    def run(expires):
+        def decide(view):
+            if view.batches_seen != 1:
+                return []
+            return [replace(intent(view.now), kind=OrderType.LIMIT, expires_at=expires)]
+        ex, r = go(cfg, above, decide)
+        return ex.orders["t-00000001:entry"].status, r
+    status, r = run(T0 + 3 * H)
+    assert status is Status.EXPIRED and r.verified
+    assert run(None)[0] is Status.OPEN
