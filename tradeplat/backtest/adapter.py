@@ -28,7 +28,7 @@
   MISSING_PROVENANCE.
 The decider and the runner must use the same settle margin (the decider's `settle_margin` and run_backtest's).
 """
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -156,6 +156,17 @@ def view_to_context(view: View, symbol: str, config: StrategyConfig, *, settle_m
         return build_context(builder(series, config), as_of_ms=as_of)
     except (AnalyticsError, StrategyError, ValueError):
         raise AdapterError(Diag.CONTEXT_UNAVAILABLE) from None
+
+
+def indicators_ready(bars: Sequence[Bar], config: StrategyConfig, *, settle_ms: int = 0,
+                     venue: Exchange = Exchange.BINANCE) -> bool:
+    """True when every indicator the strategy reads has a value after exactly these bars (its real warm-up need).
+    Pivot structure is not part of it: whether a pivot exists depends on the prices, not on the bar count."""
+    builder = _BUILDERS.get(type(config))
+    if builder is None:
+        raise AdapterError(Diag.UNSUPPORTED_STRATEGY)
+    series = build_series([_candle(b, venue) for b in bars], _ms(bars[-1].close_time) + settle_ms, settle_ms)
+    return all(len(i.values) > 0 and i.values[-1] is not None for i in builder(series, config).indicators)
 
 
 def _evidence(signal: Signal, e: Evidence, fingerprints: dict[str, str]) -> ProposalEvidence:

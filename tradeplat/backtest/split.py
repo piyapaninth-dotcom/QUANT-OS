@@ -10,6 +10,7 @@ position is valued at the last close and both are reported. Trade P&L is per fla
 slippage, read from the ledger; an unfinished round trip is not a trade. `assumed_spread_bps` is the caller's
 assumption, not observed bid/ask data. Results describe past behaviour of the software; they predict nothing.
 """
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -24,7 +25,7 @@ from tradeplat.backtest.runner import Intent, RunResult, run_backtest
 from tradeplat.core.config import RiskConfig
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.paper.exchange import LIVE, PaperExchange
-from tradeplat.paper.fills import Side, exact_decimal
+from tradeplat.paper.fills import Bar, Side, exact_decimal
 from tradeplat.paper.ledger import CASH
 from tradeplat.paper.numeric import NumericPolicy
 from tradeplat.strategies.base import BaseStrategy
@@ -109,6 +110,27 @@ def _round_trips(exchange: PaperExchange) -> list[Decimal]:
     return out
 
 
+def run_period(name: str, dataset: DatasetSnapshot, part: Sequence[tuple[Bar, ...]], warm: int, *,
+               strategy: BaseStrategy, config: StrategyConfig, market: BacktestMarket, cfg: RiskConfig,
+               initial_cash: Decimal, policy: NumericPolicy, settle_margin: timedelta = timedelta(0)) -> PeriodResult:
+    """One independent run over `part` (batches of `dataset`), whose first `warm` batches cannot trade."""
+    data = DatasetSnapshot.build([b for batch in part for b in batch], source=dataset.manifest.source,
+                                 label=f"{dataset.manifest.label} [{name}]")
+    exchange = PaperExchange(cfg, initial_cash, data.manifest.first_open, policy)
+    decider = make_decider(strategy, config, market, exchange, cfg, settle_margin=settle_margin)
+
+    def decide(view: View) -> list[Intent]:
+        return decider(view) if view.batches_seen > warm else []
+
+    run = run_backtest(data, exchange, decide, settle_margin=settle_margin)
+    pnl = _round_trips(exchange)
+    per_year = 365 * 24 * 3_600_000 // Timeframe(data.manifest.timeframe).duration_ms
+    metrics = compute(list(run.equity[warm:]), pnl, per_year) if run.verified else None
+    return PeriodResult(data.fingerprint, run, len(part) - warm, tuple(pnl), metrics,
+                        any(p.qty != 0 for p in exchange.positions.values()),
+                        sum(o.side is Side.BUY and o.status in LIVE for o in exchange.orders.values()))
+
+
 def evaluate_split(dataset: DatasetSnapshot, split: BacktestSplit, *, strategy: BaseStrategy, config: StrategyConfig,
                    market: BacktestMarket, cfg: RiskConfig, initial_cash: Decimal, policy: NumericPolicy,
                    settle_margin: timedelta = timedelta(0)) -> SplitResult:
@@ -119,24 +141,10 @@ def evaluate_split(dataset: DatasetSnapshot, split: BacktestSplit, *, strategy: 
     batches = list(dataset.batches())
     cut = sum(b[0].close_time <= split.boundary for b in batches)
     warm = split.warmup_bars
-    year_ms = 365 * 24 * 3_600_000
-    per_year = year_ms // Timeframe(dataset.manifest.timeframe).duration_ms
 
-    def period(name: str, part: list[tuple]) -> PeriodResult:  # type: ignore[type-arg]
-        data = DatasetSnapshot.build([b for batch in part for b in batch], source=dataset.manifest.source,
-                                     label=f"{dataset.manifest.label} [{name}]")
-        exchange = PaperExchange(cfg, initial_cash, data.manifest.first_open, policy)
-        decider = make_decider(strategy, config, market, exchange, cfg, settle_margin=settle_margin)
-
-        def decide(view: View) -> list[Intent]:
-            return decider(view) if view.batches_seen > warm else []
-
-        run = run_backtest(data, exchange, decide, settle_margin=settle_margin)
-        pnl = _round_trips(exchange)
-        metrics = compute(list(run.equity[warm:]), pnl, per_year) if run.verified else None
-        return PeriodResult(data.fingerprint, run, len(part) - warm, tuple(pnl), metrics,
-                            any(p.qty != 0 for p in exchange.positions.values()),
-                            sum(o.side is Side.BUY and o.status in LIVE for o in exchange.orders.values()))
+    def period(name: str, part: list[tuple[Bar, ...]]) -> PeriodResult:
+        return run_period(name, dataset, part, warm, strategy=strategy, config=config, market=market, cfg=cfg,
+                          initial_cash=initial_cash, policy=policy, settle_margin=settle_margin)
 
     return SplitResult(split, config.strategy_id, config.strategy_version, config.config_hash, market.spread_bps,
                        settle_margin, period("in-sample", batches[:cut]),
