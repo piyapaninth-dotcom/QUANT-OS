@@ -152,3 +152,11 @@ def test_every_run_gets_exactly_its_own_segment_and_the_market_symbol_must_match
         sel.evaluate_walkforward(build(BARS), WINDOWS, rule(), strategy=S, candidates=[TRADER],
                                  market=BacktestMarket("ETHUSDT", rules(), D(1)), cfg=cfg, initial_cash=D(10_000),
                                  policy=POL)
+
+
+def test_only_numeric_metrics_can_rank():
+    for name in ("undefined", "calmar_overflow", "nope"):
+        for field in ("train_metric", "validation_metric"):
+            with pytest.raises(ValueError):
+                rule(**{field: name})
+    assert rule(train_metric="excess_return").train_metric == "excess_return"

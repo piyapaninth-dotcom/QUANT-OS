@@ -35,7 +35,7 @@ UNREADY = "indicator_unavailable"  # not one scored bar could be decided: an inp
 SELECTION_VERSION = 1
 SELECTED, NO_SELECTION = "selected", "no_selection"
 MAXIMIZE, MINIMIZE = "maximize", "minimize"
-_METRICS = frozenset(f.name for f in fields(Metrics)) - {"calmar_overflow"}
+_METRICS = frozenset(f.name for f in fields(Metrics)) - {"calmar_overflow", "undefined"}  # the numeric ones
 
 
 @dataclass(frozen=True)
