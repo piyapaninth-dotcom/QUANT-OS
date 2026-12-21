@@ -10,6 +10,7 @@ trips and the metric exists. Every other outcome stays in the result with its co
 The metric, direction, `top_k` and `min_trades` are the caller's: there are no built-in performance thresholds.
 """
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from datetime import timedelta
 from decimal import Decimal
@@ -101,6 +102,33 @@ def _rank(evals: tuple[Evaluation, ...], direction: str) -> tuple[str, ...]:
     return tuple(h for _, h in sorted(ok))  # Fraction: exact for Decimal and float, no ambient context
 
 
+def evaluate_segment(name: str, dataset: DatasetSnapshot, part: Sequence[tuple[Bar, ...]], warm: int,
+                     config: StrategyConfig, metric: str, min_trades: int, *, strategy: BaseStrategy,
+                     market: BacktestMarket, cfg: RiskConfig, initial_cash: Decimal, policy: NumericPolicy,
+                     settle_margin: timedelta = timedelta(0)) -> Evaluation:
+    """One configuration on one segment (`part`: warm-up batches plus scored ones), classified; never raises for a
+    refused or failed run."""
+    config_hash = config.config_hash
+    first: list[Bar] = [b for batch in part[:warm + 1] for b in batch]  # all the first decision can see
+    try:
+        if not indicators_ready(first, config, settle_ms=settle_margin // timedelta(milliseconds=1)):
+            return Evaluation(config_hash, WARMUP, None, None)
+        p = run_period(name, dataset, part, warm, strategy=strategy, config=config, market=market, cfg=cfg,
+                       initial_cash=initial_cash, policy=policy, settle_margin=settle_margin)
+    except (ValueError, ArithmeticError, StrategyError) as exc:
+        return Evaluation(config_hash, ERROR, None, None, type(exc).__name__)
+    if p.metrics is None:
+        return Evaluation(config_hash, NOT_VERIFIED, None, p)
+    if len(p.unready) >= p.scored_bars:
+        return Evaluation(config_hash, UNREADY, None, p)
+    if len(p.trade_pnl) < min_trades:
+        return Evaluation(config_hash, FEW_TRADES, None, p)
+    score = getattr(p.metrics, metric)
+    if score is None or (isinstance(score, float) and not math.isfinite(score)):
+        return Evaluation(config_hash, NO_METRIC, None, p)
+    return Evaluation(config_hash, ELIGIBLE, score, p)
+
+
 def evaluate_walkforward(dataset: DatasetSnapshot, window_config: WalkForwardConfig, rule: SelectionRule, *,
                          strategy: BaseStrategy, candidates: list[StrategyConfig], market: BacktestMarket,
                          cfg: RiskConfig, initial_cash: Decimal, policy: NumericPolicy,
@@ -115,29 +143,10 @@ def evaluate_walkforward(dataset: DatasetSnapshot, window_config: WalkForwardCon
     hashes = tuple(sorted(by_hash))
     windows = make_windows(dataset, window_config)
     batches = list(dataset.batches())
-    settle_ms = settle_margin // timedelta(milliseconds=1)
-
     def evaluate(name: str, seg: Segment, config_hash: str, metric: str) -> Evaluation:
-        config, warm = by_hash[config_hash], seg.start - seg.warmup_start
-        part = batches[seg.warmup_start:seg.stop]
-        first: list[Bar] = [b for batch in part[:warm + 1] for b in batch]  # all the first decision can see
-        try:
-            if not indicators_ready(first, config, settle_ms=settle_ms):
-                return Evaluation(config_hash, WARMUP, None, None)
-            p = run_period(name, dataset, part, warm, strategy=strategy, config=config, market=market, cfg=cfg,
-                           initial_cash=initial_cash, policy=policy, settle_margin=settle_margin)
-        except (ValueError, ArithmeticError, StrategyError) as exc:
-            return Evaluation(config_hash, ERROR, None, None, type(exc).__name__)
-        if p.metrics is None:
-            return Evaluation(config_hash, NOT_VERIFIED, None, p)
-        if len(p.unready) >= p.scored_bars:
-            return Evaluation(config_hash, UNREADY, None, p)
-        if len(p.trade_pnl) < rule.min_trades:
-            return Evaluation(config_hash, FEW_TRADES, None, p)
-        score = getattr(p.metrics, metric)
-        if score is None or (isinstance(score, float) and not math.isfinite(score)):
-            return Evaluation(config_hash, NO_METRIC, None, p)
-        return Evaluation(config_hash, ELIGIBLE, score, p)
+        return evaluate_segment(name, dataset, batches[seg.warmup_start:seg.stop], seg.start - seg.warmup_start,
+                                by_hash[config_hash], metric, rule.min_trades, strategy=strategy, market=market,
+                                cfg=cfg, initial_cash=initial_cash, policy=policy, settle_margin=settle_margin)
 
     folds = []
     for w in windows.folds:
