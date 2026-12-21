@@ -546,3 +546,12 @@ Made under the owner delegation of D-023; owner asked "fix them".
 3. **Rebuild coverage.** Tests now rebuild an integrity block, its clearance and the resume, partial fills, a bar gap, an expiry and a numeric halt, and compare the full state and (for the partial fill) the continued hash chain.
 4. **Migration heads** are gated in ROADMAP (merge revision required when 0007 and 0008 meet). Not resolvable here: 0007 is not in this branch.
 
+## D-028: M6 backtesting decisions (2026-12-21)
+
+1. **One execution path.** Backtests run through `PaperExchange`; the risk engine stays the only approver.
+2. **Out-of-sample isolation.** Selection never reads test bars; sensitivity never runs them; Monte Carlo reads only finished test trades and feeds nothing back.
+3. **Records are checksummed, not signed.** Monte Carlo trades are checked by rebuilding from the original source record (`verify_source`).
+4. **Failures stay visible.** Refused, failed and incomplete runs are kept and classified. A failed candidate or grid variant does not by itself unverify a record; accounting or data-completeness findings do.
+5. **Too few trades is a warning.** Such test folds stay in the walk-forward net-return summary, so low-activity folds cannot flatter it.
+6. **Metrics version 3.** Adds gross return, exposure, turnover, win/loss averages, holding time, trade frequency and the buy-and-hold benchmark. Definitions of earlier metrics are unchanged; nothing was persisted under version 2.
+7. **Known narrowing.** Only the trend-following strategy has an adapter; summaries across folds and grids aggregate a subset of the metrics (docs/BACKTESTING.md).
