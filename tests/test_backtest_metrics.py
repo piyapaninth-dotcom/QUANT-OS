@@ -99,3 +99,15 @@ def test_non_terminating_drawdown_and_zero_pnl_trade():
     assert compute([D(7), D(3)], [], 365).max_drawdown == Q(4, 7)
     m = compute([D(100), D(101)], [D(0), D(2)], 365)
     assert m.win_rate == D("0.5") and m.expectancy == D(1)  # a break-even trade is not a win
+
+
+def test_calmar_tells_too_large_apart_from_undefined():
+    huge = compute([D(100), D(90), D(200)], [], 8760)  # annualizing a doubling over two hours exceeds a float
+    assert huge.calmar is None and huge.calmar_overflow and huge.net_return == 1
+    flat = compute([D(100), D(101), D(200)], [], 8760)  # no drawdown: undefined, even though it would overflow too
+    assert flat.calmar is None and not flat.calmar_overflow
+    plain = compute([D(100), D(90), D(99)], [], 2)  # -1% over one year against a 10% drawdown
+    assert plain.calmar == pytest.approx(-0.1) and not plain.calmar_overflow
+    # a finite annual return over a tiny drawdown divides to infinity: reported as too large, never as inf
+    tiny = compute([D(10**9), D(10**9 - 1), D(16 * 10**8)], [], 2 * 1500)
+    assert tiny.calmar is None and tiny.calmar_overflow

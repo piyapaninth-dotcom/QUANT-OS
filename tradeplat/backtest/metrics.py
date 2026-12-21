@@ -16,6 +16,8 @@ from fractions import Fraction
 
 from tradeplat.core.decimals import ensure_expandable
 
+METRICS_VERSION = 2  # 2: calmar_overflow; bump when a definition changes a result
+
 
 @dataclass(frozen=True)
 class Metrics:
@@ -26,7 +28,8 @@ class Metrics:
     expectancy: Decimal | None
     sharpe: float | None
     sortino: float | None
-    calmar: float | None
+    calmar: float | None  # None: no drawdown (undefined), or see calmar_overflow
+    calmar_overflow: bool = False  # the annualized return is too large for a float
 
 
 def _std(xs: list[float]) -> float:
@@ -63,7 +66,13 @@ def compute(equity: list[Decimal], trade_pnl: list[Decimal], periods_per_year: i
     wins = [p for p in pnl if p > 0]
     loss = -sum((p for p in pnl if p < 0), Fraction(0))
     years = len(rets) / periods_per_year
-    cagr = float(eq[-1] / eq[0]) ** (1 / years) - 1
+    try:
+        cagr: float | None = float(eq[-1] / eq[0]) ** (1 / years) - 1
+    except OverflowError:  # a short period annualized beyond a float: no Calmar, never a made-up number
+        cagr = None
+    calmar = cagr / float(mdd) if mdd and cagr is not None else None
+    if calmar is not None and not math.isfinite(calmar):  # huge return over a tiny drawdown
+        cagr = calmar = None
     return Metrics(
         net_return=_dec(net),
         max_drawdown=_dec(mdd),
@@ -72,5 +81,6 @@ def compute(equity: list[Decimal], trade_pnl: list[Decimal], periods_per_year: i
         expectancy=_dec(sum(pnl, Fraction(0)) / len(pnl)) if pnl else None,
         sharpe=mean / sd * k if sd else None,
         sortino=mean / dd * k if dd else None,
-        calmar=cagr / float(mdd) if mdd else None,
+        calmar=calmar,
+        calmar_overflow=bool(mdd) and cagr is None,
     )
