@@ -1,6 +1,6 @@
 """M6-S5 split tests. FIXTURES ARE HAND-WRITTEN AND SYNTHETIC: not market data, no performance meaning."""
 import decimal
-from dataclasses import replace
+from dataclasses import fields, replace
 from decimal import Decimal as D
 from fractions import Fraction as F
 from types import SimpleNamespace
@@ -89,7 +89,10 @@ def test_warmup_initializes_indicators_but_cannot_trade_and_is_not_scored(cfg):
     assert set(r.in_sample.run.equity[:9]) == {D(10_000)}
     assert set(r.out_of_sample.run.equity[:9]) == {D(10_000)}
     assert r.out_of_sample.scored_bars == 12
-    assert r.in_sample.metrics == compute(list(r.in_sample.run.equity[8:]), list(r.in_sample.trade_pnl), 8760)
+    base = compute(list(r.in_sample.run.equity[8:]), list(r.in_sample.trade_pnl), 8760)
+    names = [f.name for f in fields(base)]
+    for name in names[:names.index("calmar_overflow") + 1]:  # the equity statistics; execution ones are added on top
+        assert getattr(r.in_sample.metrics, name) == getattr(base, name)
 
 
 def test_the_future_never_changes_the_in_sample_result(cfg):
@@ -143,7 +146,7 @@ def test_the_strategy_is_asked_only_after_the_warmup(cfg, monkeypatch):
 
 def test_round_trips_are_separated_and_partial_fills_add_up():
     def fill(i, side, qty):
-        return SimpleNamespace(fill_id=str(i), side=side, qty=D(qty))
+        return SimpleNamespace(fill_id=str(i), side=side, qty=D(qty), at=T0 + i * i * H)
 
     def entry(i, debit, credit):
         other = SimpleNamespace(account="fees", debit=D(7), credit=D(0))
@@ -155,7 +158,8 @@ def test_round_trips_are_separated_and_partial_fills_add_up():
              fill(5, Side.SELL, 1), fill(6, Side.BUY, 1)]
     money = [(0, 200), (90, 0), (95, 0), (0, 100), (130, 0), (0, 50)]
     ex = SimpleNamespace(fills=fills, ledger=SimpleNamespace(entries=[entry(i + 1, *m) for i, m in enumerate(money)]))
-    assert split_mod._round_trips(ex) == [D(-15), D(30)]
+    # first entry fill to final exit fill: hours 1..9, then 16..25
+    assert split_mod._round_trips(ex) == ([D(-15), D(30)], [8 * 3600, 9 * 3600])
 
 
 def test_the_boundary_is_part_of_the_identity_and_the_market_symbol_must_match(cfg):

@@ -20,12 +20,12 @@ from tradeplat.backtest.adapter import BacktestMarket, make_decider
 from tradeplat.backtest.clock import to_utc
 from tradeplat.backtest.dataset import DatasetError, DatasetSnapshot
 from tradeplat.backtest.feed import View
-from tradeplat.backtest.metrics import Metrics, compute
+from tradeplat.backtest.metrics import Execution, Metrics, add_execution, compute
 from tradeplat.backtest.runner import Intent, RunResult, run_backtest
 from tradeplat.core.config import RiskConfig
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.paper.exchange import LIVE, PaperExchange
-from tradeplat.paper.fills import Bar, Side, exact_decimal
+from tradeplat.paper.fills import Bar, Side, exact_decimal, fill_price
 from tradeplat.paper.ledger import CASH
 from tradeplat.paper.numeric import NumericPolicy
 from tradeplat.strategies.base import BaseStrategy
@@ -97,17 +97,34 @@ def make_split(dataset: DatasetSnapshot, boundary: datetime, warmup_bars: int) -
                          (outside[0], outside[-1]))
 
 
-def _round_trips(exchange: PaperExchange) -> list[Decimal]:
+def _round_trips(exchange: PaperExchange) -> tuple[list[Decimal], list[int]]:
+    """NET P&L and holding seconds of each finished flat-to-flat round trip."""
     cash = {e.entry_id: sum((Fraction(x.debit) - Fraction(x.credit) for x in e.lines if x.account == CASH), Fraction(0))
             for e in exchange.ledger.entries}
     out: list[Decimal] = []
+    holding: list[int] = []
     qty, pnl = Fraction(0), Fraction(0)
+    opened: datetime | None = None
     for f in exchange.fills:  # one symbol, long-only
+        opened = opened or f.at
         qty += Fraction(f.qty) if f.side is Side.BUY else -Fraction(f.qty)
         pnl += cash[f.fill_id]
         if qty == 0:
             out.append(exact_decimal(pnl))
-            pnl = Fraction(0)
+            holding.append((f.at - opened) // timedelta(seconds=1))
+            pnl, opened = Fraction(0), None
+    return out, holding
+
+
+def _executions(exchange: PaperExchange, bars: Sequence[Bar]) -> list[Execution]:
+    by_close = {b.close_time: b for b in bars}  # a fill is stamped with its bar's close
+    out = []
+    for f in exchange.fills:
+        order = exchange.orders[f.order_id]
+        reference = fill_price(f.side, order.kind, order.price, by_close[f.at], Decimal(0))
+        if reference is None:
+            raise ValueError("a fill has no reference price")
+        out.append(Execution(f.side is Side.BUY, f.qty, f.price, reference, f.fee, f.at))
     return out
 
 
@@ -124,9 +141,17 @@ def run_period(name: str, dataset: DatasetSnapshot, part: Sequence[tuple[Bar, ..
         return decider(view) if view.batches_seen > warm else []
 
     run = run_backtest(data, exchange, decide, settle_margin=settle_margin)
-    pnl = _round_trips(exchange)
-    per_year = 365 * 24 * 3_600_000 // Timeframe(data.manifest.timeframe).duration_ms
-    metrics = compute(list(run.equity[warm:]), pnl, per_year) if run.verified else None
+    pnl, holding = _round_trips(exchange)
+    duration_ms = Timeframe(data.manifest.timeframe).duration_ms
+    metrics = None
+    if run.verified:
+        equity = list(run.equity[warm:])
+        scored = [batch[0] for batch in data.batches()][warm:]  # one symbol per period
+        metrics = add_execution(
+            compute(equity, pnl, 365 * 24 * 3_600_000 // duration_ms), equity=equity, trade_pnl=pnl,
+            holding_seconds=holding, executions=_executions(exchange, scored),
+            closes=[(b.close_time, b.close) for b in scored], first_open=scored[0].open,
+            bar_seconds=duration_ms // 1000, fee_rate=cfg.taker_fee_rate, slippage_bps=cfg.slippage_bps)
     return PeriodResult(data.fingerprint, run, len(part) - warm, tuple(pnl), metrics,
                         any(p.qty != 0 for p in exchange.positions.values()),
                         sum(o.side is Side.BUY and o.status in LIVE for o in exchange.orders.values()),
