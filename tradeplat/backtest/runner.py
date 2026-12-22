@@ -33,11 +33,12 @@ from tradeplat.backtest.dataset import DatasetSnapshot
 from tradeplat.backtest.events import EventLog
 from tradeplat.backtest.feed import HistoricalFeed, View
 from tradeplat.core.schemas import MarketSnapshot, TradeProposal
+from tradeplat.paper.bars import identify
 from tradeplat.paper.exchange import PaperExchange
 from tradeplat.paper.fills import OrderType, exact_decimal
 from tradeplat.paper.ledger import REALIZED
 
-RUNNER_VERSION = 1  # bump when a timing, fill-order or result rule changes
+RUNNER_VERSION = 2  # bump when a timing, fill-order or result rule changes
 
 
 @dataclass(frozen=True)
@@ -97,7 +98,7 @@ def run_backtest(dataset: DatasetSnapshot, exchange: PaperExchange, decide: Deci
     while (view := feed.advance()) is not None:
         for bar in view.last_batch:
             exchange.on_bar(bar)
-            log.bar_accepted(view.now, bar.key, f"{bar.symbol}:{bar.close}")
+            log.bar_accepted(view.now, bar.key, identify(bar).fingerprint)
             marks[bar.symbol] = bar.close
         equity.append(exchange.portfolio_snapshot(marks, view.now).equity)
         now_realized = -Fraction(exchange.ledger.balance(REALIZED))

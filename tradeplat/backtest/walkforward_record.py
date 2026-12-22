@@ -55,8 +55,7 @@ _FOLD_KEYS = frozenset({"index", "window_fingerprint", "segments", "status", "tr
 def _evaluation(e: Evaluation) -> dict[str, Any]:
     period = None
     if e.period is not None:
-        period = _period(e.period) | {"unready_decisions": len(e.period.unready),
-                                      "unready": [(t.isoformat(), names) for t, names in e.period.unready]}
+        period = _period(e.period)
     return {"config_hash": e.config_hash, "code": e.code, "score": e.score, "error": e.error, "period": period}
 
 

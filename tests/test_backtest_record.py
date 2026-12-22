@@ -108,5 +108,21 @@ def test_the_assumptions_record_the_values_actually_used(cfg):
 
 def test_versions_are_explicit_and_the_calmar_flag_survives_serialization(cfg):
     a = BacktestRunRecord.from_json(make(cfg).to_json()).data()
-    assert a["versions"] == {"record": 1, "dataset": 1, "split": 1, "runner": 1, "metrics": 3, "adapter": 1}
+    assert a["versions"] == {"record": 2, "dataset": 1, "split": 1, "runner": 2, "metrics": 3, "adapter": 1}
     assert a["in_sample"]["metrics"]["calmar_overflow"] is False
+
+
+def test_a_split_run_that_could_never_decide_says_so(cfg):
+    from tests.test_backtest_adapter import ohlc
+
+    d = make(cfg, bars=[ohlc(k, "100", "100", "100", "100") for k in range(24)]).data()  # no pivots ever form
+    assert d["in_sample"]["unready_decisions"] == 12 and d["out_of_sample"]["unready_decisions"] == 12
+    assert "trend" in d["in_sample"]["unready"][0][1]
+
+
+def test_the_run_identity_does_not_depend_on_how_a_price_is_written(cfg):
+    from tests.test_backtest_adapter import ohlc
+
+    plain = make(cfg, bars=[ohlc(k, "100", "100", "100", "100") for k in range(24)])
+    padded = make(cfg, bars=[ohlc(k, "100.0000", "100.0000", "100.0000", "100.0000") for k in range(24)])
+    assert plain.fingerprint == padded.fingerprint

@@ -27,11 +27,11 @@ from tradeplat.strategies.base import BaseStrategy
 from tradeplat.strategies.canonical import canonical_json
 from tradeplat.strategies.config import StrategyConfig
 
-RECORD_VERSION = 1
+RECORD_VERSION = 2
 _PERIODS = ("in_sample", "out_of_sample")
 _KEYS = frozenset({"versions", "dataset", "split", "strategy", "assumptions", "random_seed", *_PERIODS})
 _PERIOD_KEYS = frozenset({"dataset_fingerprint", "run", "scored_bars", "trade_pnl", "completed_trades", "metrics",
-                          "metrics_available", "open_position", "pending_orders"})
+                          "metrics_available", "open_position", "pending_orders", "unready_decisions", "unready"})
 _FLAGS = ("reconcile_issues", "complete", "integrity_blocked")
 
 
@@ -112,7 +112,8 @@ def _period(p: PeriodResult) -> dict[str, Any]:
     return {"dataset_fingerprint": p.dataset_fingerprint, "run": run, "scored_bars": p.scored_bars,
             "trade_pnl": p.trade_pnl, "completed_trades": len(p.trade_pnl),
             "metrics": None if p.metrics is None else asdict(p.metrics), "metrics_available": p.metrics is not None,
-            "open_position": p.open_position, "pending_orders": p.pending_orders}
+            "open_position": p.open_position, "pending_orders": p.pending_orders,
+            "unready_decisions": len(p.unready), "unready": [(t.isoformat(), names) for t, names in p.unready]}
 
 
 def assumptions(*, market: BacktestMarket, cfg: RiskConfig, initial_cash: Decimal, policy: NumericPolicy,

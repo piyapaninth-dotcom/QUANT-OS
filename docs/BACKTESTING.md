@@ -21,8 +21,12 @@ decides, and every entry goes through `PaperExchange.submit_entry` (the risk eng
 * A bar is available at close + `settle_margin`. An order can only fill on a bar opening at or after its submission,
   so a decision never trades on the bar it was made on.
 * Fills, fees, slippage, partial fills and limits of OHLCV data are those of `paper/fills.py` and the paper exchange
-  (see EXECUTION_ENGINE.md): limits need a trade-through, stops trigger on touch and pay slippage, every fill pays the
+  (see TRADING_ENGINE.md): limits need a trade-through, stops trigger on touch and pay slippage, every fill pays the
   taker fee, volume participation is capped.
+* Two paper-exchange behaviours make results more optimistic than real trading (both reproduced in review, neither
+  changed by M6): protective stop and take-profit orders arm only from the bar after the entry fill, so a stop breach on
+  the entry bar is ignored; and a stop that fills only partly (volume cap) does not stay a market exit, so the rest can
+  later exit at the take-profit. Treat backtest returns as upper-end estimates until this is reviewed.
 * A run is `verified` only if the ledger reconciles, the data has no gaps and no integrity block is recorded;
   otherwise `failed_reconcile`, `failed_integrity` or `incomplete`. Findings are never repaired or dropped.
 
@@ -30,7 +34,8 @@ decides, and every entry goes through `PaperExchange.submit_entry` (the risk eng
 
 Long only, one symbol, one timeframe. **Only the trend-following strategy can be backtested**; the other three have no
 input builder and are refused, as is a config needing a higher timeframe. Entry is a limit order; size comes from the
-risk budget; the risk engine can still reject. Bid/ask are the close plus/minus a spread the caller declares.
+risk budget; the risk engine can still reject. Bid/ask are the close plus/minus a spread the caller declares; the spread
+is used only by the risk check (`spread_too_wide`), fills do not pay it, so results exclude any spread cost.
 
 ## Evaluation
 
