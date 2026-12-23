@@ -22,12 +22,15 @@ from enum import StrEnum
 from sqlalchemy import Engine, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
+from sqlalchemy.orm import aliased
 
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import CandleRow, SyncStateRow, as_utc
 from tradeplat.market_data.models import SYMBOL_PATTERN, Exchange
 
 MAX_SERIES = 64
+# shortcut: holes older than this many candles are not seen; a stored coverage record is needed for full history
+RECENT_WINDOW = 500
 type Series = tuple[Exchange, str, Timeframe]
 
 
@@ -57,6 +60,7 @@ class SeriesStorageFacts:
     sync_newest_open_ms: int | None
     last_success_at: datetime | None  # database time, informational only: NOT a freshness measurement
     consistency: Consistency
+    missing_recent: int = 0  # holes among the last RECENT_WINDOW slots up to the newest candle
 
 
 def validate_series_plan(plan: Sequence[Series]) -> tuple[Series, ...]:
@@ -102,7 +106,15 @@ def read_storage_facts(engine: Engine, plan: Sequence[Series]) -> tuple[SeriesSt
                       CandleRow.timeframe == timeframe.value)
         sync_key = (SyncStateRow.exchange == exchange.value, SyncStateRow.symbol == symbol,
                     SyncStateRow.timeframe == timeframe.value)
+        inner = aliased(CandleRow)  # its own alias, or the newest-candle subquery would correlate to the count
+        newest_open = select(func.max(inner.open_time_ms)).where(
+            inner.exchange == exchange.value, inner.symbol == symbol, inner.timeframe == timeframe.value
+        ).scalar_subquery()
+        span = (RECENT_WINDOW - 1) * timeframe.duration_ms
         columns += [
+            select(func.min(CandleRow.open_time_ms)).where(*candle_key).scalar_subquery().label(f"first_{i}"),
+            select(func.count()).select_from(CandleRow).where(
+                *candle_key, CandleRow.open_time_ms >= newest_open - span).scalar_subquery().label(f"recent_{i}"),
             select(func.max(CandleRow.open_time_ms)).where(*candle_key).scalar_subquery().label(f"candle_{i}"),
             select(func.count()).select_from(SyncStateRow).where(*sync_key).scalar_subquery().label(f"rows_{i}"),
             select(SyncStateRow.newest_open_time_ms).where(*sync_key).scalar_subquery().label(f"newest_{i}"),
@@ -117,7 +129,12 @@ def read_storage_facts(engine: Engine, plan: Sequence[Series]) -> tuple[SeriesSt
         raise FreshnessReadError(type(exc).__name__) from None
     facts = []
     for i, s in enumerate(series):
-        candle, present, newest, success = row[4 * i], bool(row[4 * i + 1]), row[4 * i + 2], row[4 * i + 3]
+        first, recent, candle, present, newest, success = row[6 * i:6 * i + 6]
+        present = bool(present)
+        missing = 0
+        if candle is not None:  # slots are unique and on the grid, so a shortfall in the count is a hole
+            step = s[2].duration_ms
+            missing = (candle - max(first, candle - (RECENT_WINDOW - 1) * step)) // step + 1 - recent
         facts.append(SeriesStorageFacts(s, candle, present, newest, as_utc(success) if success else None,
-                                        classify(candle, present, newest)))
+                                        classify(candle, present, newest), missing))
     return tuple(facts)

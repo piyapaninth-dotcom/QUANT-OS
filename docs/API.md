@@ -13,7 +13,7 @@ Top-level keys: `status` ("ok" or "degraded"), `db`, `mode`, `live_trading_enabl
 - Each series entry has `exchange`, `symbol`, `timeframe`, `storage_consistency`, `latest_stored_open_ms`, `expected_open_ms`, `lag_candles`, `lag_ms`, `last_sync_success_at` (informational only), `state` and `reason`.
 - `state` is FRESH, STALE, MISSING or UNKNOWN. **The default application has no trusted exchange-time supplier, so every series is UNKNOWN.** UNKNOWN must not be read as healthy.
 - A storage inconsistency makes that series UNKNOWN (`STORAGE_<value>`), never FRESH.
-- `completeness` is always `{checked: false}`: freshness is not completeness, and no historical gap scan runs in `/health`.
+- Each series reports `missing_recent`: holes among its last 500 candles. A series that would be FRESH but has one is UNKNOWN (`RECENT_GAPS`). `completeness` is `{checked: true, window_candles: 500}` (`{checked: false}` when the database could not be read); older history is not measured.
 
 ## GET /api/v1/candles
 

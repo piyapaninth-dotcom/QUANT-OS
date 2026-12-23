@@ -5,7 +5,8 @@ Trusted exchange time comes ONLY from the injected provider; the default provide
 series is UNKNOWN. There is no cache of a clock measurement, no local-clock fallback and no trust in sync_state
 timestamps. A storage inconsistency overrides a seemingly fresh candle: that series is UNKNOWN, never FRESH.
 
-Freshness is not completeness: `completeness.checked` is always false here and no historical gap scan runs.
+A series that would be FRESH but has a hole among its last RECENT_WINDOW candles is UNKNOWN (RECENT_GAPS). Older
+history is not scanned, which `completeness` says.
 """
 import logging
 from collections.abc import Callable, Sequence
@@ -20,6 +21,7 @@ from tradeplat.market_data.freshness import (
     evaluate_freshness,
 )
 from tradeplat.market_data.freshness_repository import (
+    RECENT_WINDOW,
     Consistency,
     FreshnessReadError,
     SeriesStorageFacts,
@@ -37,7 +39,8 @@ HEALTH_SYMBOLS = ("BTCUSDT", "ETHUSDT")
 # The 16 configured series, symbol first, shortest timeframe first (the same order as the ingestion plan).
 _BY_LENGTH = sorted(Timeframe, key=lambda t: t.duration_ms)
 HEALTH_SERIES: tuple[Series, ...] = tuple((Exchange.BINANCE, sym, tf) for sym in HEALTH_SYMBOLS for tf in _BY_LENGTH)
-COMPLETENESS = {"checked": False, "note": "historical gaps are not measured by /health"}
+NOT_CHECKED = {"checked": False, "note": "gaps were not measured"}
+COMPLETENESS = {"checked": True, "window_candles": RECENT_WINDOW, "note": "older history is not measured by /health"}
 CONSISTENT_ENOUGH = (Consistency.CONSISTENT, Consistency.EMPTY)
 
 
@@ -67,7 +70,7 @@ def _entry(facts: SeriesStorageFacts, trusted: int | ClockRefusal | None) -> dic
     base: dict[str, Any] = {
         "exchange": exchange.value, "symbol": symbol, "timeframe": timeframe.value,
         "storage_consistency": facts.consistency.value, "latest_stored_open_ms": facts.latest_candle_open_ms,
-        "expected_open_ms": None, "lag_candles": None, "lag_ms": None,
+        "expected_open_ms": None, "lag_candles": None, "lag_ms": None, "missing_recent": facts.missing_recent,
         "last_sync_success_at": facts.last_success_at.isoformat() if facts.last_success_at else None,  # informational
     }
     if facts.consistency not in CONSISTENT_ENOUGH:  # storage disagrees with itself: never FRESH
@@ -76,7 +79,10 @@ def _entry(facts: SeriesStorageFacts, trusted: int | ClockRefusal | None) -> dic
         result = evaluate_freshness(facts.series, facts.latest_candle_open_ms, trusted)
     except InvalidFreshnessInput:
         return {**base, "state": FreshnessState.UNKNOWN.value, "reason": "INVALID_INPUT"}
-    return {**base, "state": result.state.value, "reason": result.reason.value,
+    state, reason = result.state, result.reason.value
+    if state is FreshnessState.FRESH and facts.missing_recent:
+        state, reason = FreshnessState.UNKNOWN, "RECENT_GAPS"
+    return {**base, "state": state.value, "reason": reason,
             "expected_open_ms": result.expected_open_ms, "lag_candles": result.lag_candles, "lag_ms": result.lag_ms}
 
 
@@ -89,7 +95,7 @@ def build_market_data_health(facts: Sequence[SeriesStorageFacts], provider: Trus
 
 
 def unchecked(reason: str) -> dict[str, Any]:
-    return {"checked": False, "reason": reason, "completeness": dict(COMPLETENESS)}
+    return {"checked": False, "reason": reason, "completeness": dict(NOT_CHECKED)}
 
 
 def market_data_health(engine: Engine, provider: TrustedTimeProvider = no_trusted_time) -> dict[str, Any]:

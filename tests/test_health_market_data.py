@@ -166,11 +166,18 @@ def test_a_series_with_no_candle_and_no_sync_row_is_missing_only_when_time_is_tr
 
 # --- freshness is not completeness ---
 
-def test_a_fresh_series_with_a_hole_is_still_fresh_and_completeness_says_it_was_not_checked(env):
+def test_a_recent_hole_is_never_fresh(env):
     put(env.engine, BTC_H1, 1, 9)  # slots 2..8 are missing
     md = env.market(lambda: NOW)
-    assert entry(md)["state"] == "FRESH"
-    assert md["completeness"] == {"checked": False, "note": "historical gaps are not measured by /health"}
+    assert (entry(md)["state"], entry(md)["reason"], entry(md)["missing_recent"]) == ("UNKNOWN", "RECENT_GAPS", 7)
+    assert md["completeness"] == health_mod.COMPLETENESS
+
+
+@pytest.mark.parametrize("skipped,state,missing", [((), "FRESH", 0), ((-490,), "UNKNOWN", 1)])
+def test_the_gap_window_is_the_last_500_candles(env, skipped, state, missing):
+    put(env.engine, BTC_H1, -600, *(n for n in range(-490, 10) if n not in skipped))  # -599..-491 are older
+    e = entry(env.market(lambda: NOW))
+    assert (e["state"], e["missing_recent"]) == (state, missing)
 
 
 # --- failures ---
@@ -182,7 +189,7 @@ def test_when_the_database_is_unavailable_market_data_is_unchecked_and_no_query_
     body = r.json()
     assert r.status_code == 200 and body["status"] == "degraded" and body["db"] is False
     assert body["market_data"] == {"checked": False, "reason": "DATABASE_UNAVAILABLE",
-                                   "completeness": health_mod.COMPLETENESS}
+                                   "completeness": health_mod.NOT_CHECKED}
 
 
 def test_a_failed_market_data_read_leaves_the_top_level_status_and_http_code_alone(env, monkeypatch):

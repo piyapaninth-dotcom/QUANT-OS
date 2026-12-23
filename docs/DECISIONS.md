@@ -673,3 +673,7 @@ _D-032 to D-035 were written on the M2 branch as D-023 to D-026 and renumbered w
 ## D-036: M2 branch joined with main (2026-12-23)
 
 `feature/m2-market-data-completion` and `main` were merged on `integrate/m2-with-main`. Revisions 0007 and 0008 both follow 0006 and share no table; `0009` joins them without renumbering. The M2 decisions D-023..D-026 became D-032..D-035. On SQLite (no transactional DDL) a downgrade that 0007 refuses can leave the merge step, or an empty paper journal, already undone; `alembic upgrade head` restores it. Joining the code enables nothing: real network transports are still refused.
+
+## D-037: /health never calls a series with a recent hole FRESH (2026-12-23)
+
+Amends the M2 rule that freshness ignores holes. Among the last 500 candles up to the newest one, any missing slot turns FRESH into UNKNOWN (`RECENT_GAPS`); older history is still not measured.
