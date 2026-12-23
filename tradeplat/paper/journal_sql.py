@@ -41,6 +41,8 @@ class SqlJournal(InMemoryJournal):
         j = cls(genesis)
         j.sm, j.journal_id = sm, journal_id
         with sm() as s, s.begin():
+            if s.get_bind().dialect.name == "postgresql":  # head, entries and evidence from one snapshot
+                s.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             head = s.get(PaperJournalHeadRow, journal_id)
             if head is None:
                 s.add(PaperJournalHeadRow(journal_id=journal_id, genesis_hash=genesis, head_seq=0, head_hash=genesis,

@@ -555,3 +555,7 @@ Made under the owner delegation of D-023; owner asked "fix them".
 5. **Too few trades is a warning.** Such test folds stay in the walk-forward net-return summary, so low-activity folds cannot flatter it.
 6. **Metrics version 3.** Adds gross return, exposure, turnover, win/loss averages, holding time, trade frequency and the buy-and-hold benchmark. Definitions of earlier metrics are unchanged; nothing was persisted under version 2.
 7. **Known narrowing.** Only the trend-following strategy has an adapter; summaries across folds and grids aggregate a subset of the metrics (docs/BACKTESTING.md).
+
+## D-029: Read endpoints refuse an unverified paper journal (2026-12-23)
+
+M7 step 1. `/paper/orders`, `/paper/orders/{id}` and `/paper/trades` answered from a journal that failed chain or projection checks, with no warning (only `/paper/reconciliation` reported it). They now return **409** with the problem codes, and a journal that cannot be loaded is 409 instead of 500. `/paper/reconciliation` still answers for a damaged journal, because listing the problems is its job. Later M7 money endpoints use the same rule.

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -14,8 +15,9 @@ from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
 from tradeplat.db import audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
+from tradeplat.paper.journal import JournalError
 from tradeplat.paper.journal_sql import SqlJournal
-from tradeplat.paper.readmodel import orders_view, reconciliation, trades_view
+from tradeplat.paper.readmodel import UntrustedJournal, orders_view, reconciliation, trades_view
 from tradeplat.paper.recovery import operator_allowlist
 
 log = logging.getLogger("api")
@@ -46,6 +48,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
 
     app = FastAPI(title="tradeplat", lifespan=lifespan)
+
+    @app.exception_handler(UntrustedJournal)
+    def untrusted_journal(_: Request, exc: UntrustedJournal) -> JSONResponse:
+        log.error("paper journal refused: %s", exc.problems)
+        return JSONResponse({"detail": {"error": str(exc), "problems": exc.problems}}, status_code=409)
 
     def session(request: Request) -> Iterator[Session]:
         with request.app.state.sessions() as s, s.begin():
@@ -104,7 +111,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"kill_switch": False}
 
     def paper_journal(request: Request, _: str = Depends(operator)) -> SqlJournal:
-        j = SqlJournal.load(request.app.state.sessions)
+        try:
+            j = SqlJournal.load(request.app.state.sessions)
+        except (JournalError, ValueError, KeyError, TypeError, IndexError) as e:  # damaged rows
+            log.error("paper journal cannot be loaded: %s", e)
+            raise HTTPException(409, "the paper journal cannot be loaded") from None
         if j is None:
             raise HTTPException(404, "no paper journal exists yet")
         return j
@@ -122,7 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/paper/trades")
     def paper_trades(j: SqlJournal = Depends(paper_journal)) -> list[dict[str, Any]]:
-        return trades_view(j)
+        return trades_view(j, operator_allowlist(os.environ))
 
     @app.get("/paper/reconciliation")
     def paper_reconciliation(j: SqlJournal = Depends(paper_journal)) -> dict[str, Any]:
