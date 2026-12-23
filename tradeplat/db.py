@@ -592,3 +592,78 @@ def audit(s: Session, actor: str, action: str, **detail: Any) -> None:
 
 def recent_audit(s: Session, limit: int = 50) -> list[AuditLog]:
     return list(s.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)))
+
+
+# ---- paper exchange journal (M5-G4-C-J5; revision 0008). Not yet run on PostgreSQL. ----
+class PaperJournalHeadRow(Base):
+    """The single mutable row: the compare-and-set target of the one writer (head sequence, head hash, writer epoch)."""
+    __tablename__ = "paper_journal_head"
+    journal_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    genesis_hash: Mapped[str] = mapped_column(String(64))
+    head_seq: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    head_hash: Mapped[str] = mapped_column(String(64))
+    writer_epoch: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        CheckConstraint("length(genesis_hash) = 64 AND genesis_hash = lower(genesis_hash)", name="genesis_shape"),
+        CheckConstraint("length(head_hash) = 64 AND head_hash = lower(head_hash)", name="head_shape"),
+        CheckConstraint("head_seq >= 0", name="seq_nonneg"),
+        CheckConstraint("writer_epoch >= 0", name="epoch_nonneg"),
+    )
+
+
+class PaperJournalEntryRow(Base):
+    """One committed unit: gapless sequence, hash chain, unique (unit_type, unit_key). Append-only by convention here;
+    database triggers are NOT part of 0008 (the chain verification is the tamper evidence)."""
+    __tablename__ = "paper_journal_entries"
+    seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    entry_hash: Mapped[str] = mapped_column(String(64))
+    writer_epoch: Mapped[int] = mapped_column(BigInteger)
+    unit_type: Mapped[str] = mapped_column(String(32))
+    unit_key: Mapped[str] = mapped_column(String(200))
+    committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        UniqueConstraint("unit_type", "unit_key", name="uq_paper_journal_entries_unit"),
+        UniqueConstraint("entry_hash", name="uq_paper_journal_entries_entry_hash"),
+        CheckConstraint("seq >= 1", name="seq_positive"),
+        CheckConstraint("length(prev_hash) = 64 AND prev_hash = lower(prev_hash)", name="prev_shape"),
+        CheckConstraint("length(entry_hash) = 64 AND entry_hash = lower(entry_hash)", name="entry_shape"),
+        CheckConstraint("writer_epoch >= 0", name="epoch_nonneg"),
+        CheckConstraint("length(trim(unit_type)) > 0 AND length(trim(unit_key)) > 0", name="unit_set"),
+    )
+
+
+class PaperJournalEvidenceRow(Base):
+    """One evidence record of a unit at a fixed position. (stream, ident) is unique across the whole journal;
+    order_id/ordinal are set for order events only, so one order never has two events with the same ordinal."""
+    __tablename__ = "paper_journal_evidence"
+    seq: Mapped[int] = mapped_column(ForeignKey("paper_journal_entries.seq"), primary_key=True)
+    pos: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    stream: Mapped[str] = mapped_column(String(32))
+    ident: Mapped[str] = mapped_column(String(200))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    record: Mapped[Any] = mapped_column(JSON)
+    order_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    ordinal: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    __table_args__ = (
+        UniqueConstraint("stream", "ident", name="uq_paper_journal_evidence_identity"),
+        UniqueConstraint("order_id", "ordinal", name="uq_paper_journal_evidence_order_ordinal"),
+        CheckConstraint("pos >= 0", name="pos_nonneg"),
+        CheckConstraint("length(trim(stream)) > 0 AND length(trim(ident)) > 0", name="identity_set"),
+        CheckConstraint("length(fingerprint) = 64 AND fingerprint = lower(fingerprint)", name="fingerprint_shape"),
+        CheckConstraint("(order_id IS NULL AND ordinal IS NULL) OR (order_id IS NOT NULL AND ordinal IS NOT NULL "
+                        "AND ordinal >= 0)", name="order_pair"),
+    )
+
+
+class PaperJournalConflictRow(Base):
+    """A refused write. Outside the chain: it can never change the committed history."""
+    __tablename__ = "paper_journal_conflicts"
+    conflict_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(32))
+    unit_type: Mapped[str] = mapped_column(String(32))
+    unit_key: Mapped[str] = mapped_column(String(200))
+    writer_epoch: Mapped[int] = mapped_column(BigInteger)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (CheckConstraint("length(trim(code)) > 0", name="code_set"),)

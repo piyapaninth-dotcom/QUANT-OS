@@ -9,7 +9,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from tradeplat.api.main import create_app
 from tradeplat.core.config import Settings
@@ -21,8 +21,10 @@ SIGNAL_TABLES = {"lifecycle_policies", "signal_streams", "signals", "signal_revi
                  "signal_policy_changes"}  # revision 0006
 NETWORK_TABLES = {"network_deployment", "network_policy_snapshot", "network_authorization",
                   "network_authorization_event"}  # revision 0007
+JOURNAL_TABLES = {"paper_journal_head", "paper_journal_entries", "paper_journal_evidence", "paper_journal_conflicts"}
 TABLES = (BASELINE_TABLES | MARKET_TABLES | {"worker_lease", "provider_state", "provider_state_audit"}
-          | SIGNAL_TABLES | NETWORK_TABLES)  # 0003-0007
+          | SIGNAL_TABLES | NETWORK_TABLES
+          | JOURNAL_TABLES)  # 0003-0008
 
 
 def tables(url):
@@ -214,5 +216,93 @@ def test_sqlite_price_columns_are_text_not_numeric():
         with engine.connect() as c:
             declared = {r[1]: r[2] for r in c.execute(text("PRAGMA table_info(candles)"))}
         assert {declared[k] for k in ("open", "high", "low", "close", "volume", "quote_volume")} == {"VARCHAR(40)"}
+    finally:
+        engine.dispose()
+
+
+# --- revision 0008 (M5 paper exchange journal; SQLite only until CI runs PostgreSQL) ---
+H64 = "a" * 64
+
+
+def test_the_journal_tables_arrive_with_0008_after_0006_and_leave_with_its_downgrade(empty_db):
+    cfg = alembic_config(empty_db)
+    command.upgrade(cfg, "0006")
+    assert not (tables(empty_db) & JOURNAL_TABLES)
+    command.upgrade(cfg, "0008")
+    assert tables(empty_db) >= JOURNAL_TABLES
+    command.downgrade(cfg, "0006")
+    assert not (tables(empty_db) & JOURNAL_TABLES)
+
+
+def test_the_journal_constraints_refuse_what_the_chain_forbids(empty_db):
+    command.upgrade(alembic_config(empty_db), "head")
+    engine = create_engine(empty_db)
+    entry = ("INSERT INTO paper_journal_entries (seq, prev_hash, entry_hash, writer_epoch, unit_type, unit_key) "
+             "VALUES (:s, :p, :h, 1, :t, :k)")
+    ev = ("INSERT INTO paper_journal_evidence (seq, pos, stream, ident, fingerprint, record, order_id, ordinal) "
+          "VALUES (:s, :pos, :st, :i, :f, '[]', :o, :n)")
+    try:
+        with engine.begin() as c:
+            c.execute(text(entry), dict(s=1, p=H64, h="b" * 64, t="operator", k="genesis"))
+            c.execute(text(ev), dict(s=1, pos=0, st="order_event", i="e1", f=H64, o="o1", n=0))
+
+        def refused(sql, **params):
+            with pytest.raises(IntegrityError), engine.begin() as c:
+                c.execute(text(sql), params)
+        refused(entry, s=2, p=H64, h="c" * 64, t="operator", k="genesis")  # same unit key
+        refused(entry, s=2, p=H64, h="b" * 64, t="bar", k="k")  # same entry hash
+        refused(entry, s=0, p=H64, h="d" * 64, t="bar", k="k")  # sequence must start at 1
+        refused(entry, s=2, p="short", h="e" * 64, t="bar", k="k")  # hash shape
+        refused(ev, s=1, pos=1, st="order_event", i="e1", f=H64, o=None, n=None)  # same evidence identity
+        refused(ev, s=1, pos=1, st="order_event", i="e2", f=H64, o="o1", n=0)  # same order ordinal
+        refused(ev, s=1, pos=1, st="order_event", i="e3", f=H64, o="o1", n=None)  # half an order pair
+        refused(ev, s=1, pos=0, st="fill", i="f1", f=H64, o=None, n=None)  # same position in one unit
+    finally:
+        engine.dispose()
+
+
+def test_downgrading_0008_is_refused_while_the_journal_holds_rows(empty_db):
+    cfg = alembic_config(empty_db)
+    command.upgrade(cfg, "head")
+    engine = create_engine(empty_db)
+    try:
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO paper_journal_conflicts (code, unit_type, unit_key, writer_epoch) "
+                           "VALUES ('STALE_WRITER', 'bar', 'k', 1)"))
+        with pytest.raises(RuntimeError, match="would erase the journal"):
+            command.downgrade(cfg, "0006")
+        assert tables(empty_db) >= JOURNAL_TABLES
+    finally:
+        engine.dispose()
+
+
+def test_the_journal_is_append_only_and_the_head_only_moves_forward(empty_db):
+    command.upgrade(alembic_config(empty_db), "head")
+    engine = create_engine(empty_db)
+    try:
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO paper_journal_head (journal_id, genesis_hash, head_seq, head_hash, "
+                           "writer_epoch) VALUES ('main', :h, 0, :h, 1)"), {"h": H64})
+            c.execute(text("INSERT INTO paper_journal_entries (seq, prev_hash, entry_hash, writer_epoch, unit_type, "
+                           "unit_key) VALUES (1, :h, :e, 1, 'operator', 'genesis')"), {"h": H64, "e": "b" * 64})
+            c.execute(text("INSERT INTO paper_journal_evidence (seq, pos, stream, ident, fingerprint, record) "
+                           "VALUES (1, 0, 'fill', 'f1', :h, '[]')"), {"h": H64})
+            c.execute(text("INSERT INTO paper_journal_conflicts (code, unit_type, unit_key, writer_epoch) "
+                           "VALUES ('STALE_WRITER', 'bar', 'k', 1)"))
+
+        def refused(sql):
+            with pytest.raises(DBAPIError, match="append-only|never deleted|forward"), engine.begin() as c:
+                c.execute(text(sql))
+        for table, change in (("paper_journal_entries", "unit_key = 'x'"), ("paper_journal_evidence", "ident = 'x'"),
+                              ("paper_journal_conflicts", "code = 'x'")):
+            refused(f"UPDATE {table} SET {change}")  # noqa: S608 - fixed test strings
+            refused(f"DELETE FROM {table}")  # noqa: S608
+        refused("DELETE FROM paper_journal_head")
+        refused("UPDATE paper_journal_head SET genesis_hash = '" + "c" * 64 + "'")
+        refused("UPDATE paper_journal_head SET journal_id = 'other'")
+        with engine.begin() as c:
+            c.execute(text("UPDATE paper_journal_head SET head_seq = 1, writer_epoch = 2"))  # forward is allowed
+        refused("UPDATE paper_journal_head SET head_seq = 0")
+        refused("UPDATE paper_journal_head SET writer_epoch = 1")
     finally:
         engine.dispose()

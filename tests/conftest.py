@@ -34,8 +34,9 @@ CLEAR_NEW_PROVIDER_ROWS = (
 
 def wipe(url: str) -> None:
     """Downgrade a THROWAWAY database to empty. The URL is re-validated here (fail closed, before anything is touched).
-    Migrations 0006 and 0007 refuse to erase history or restrictions unless told to; both confirmations are given here
-    only, and only the two rows added by 0007 are reset (binance_spot is never touched; the migration guard stays)."""
+    Migrations 0006, 0007 and 0008 refuse to erase history or restrictions unless told to; the confirmations are
+    given here only, and only the two rows added by 0007 are reset (binance_spot is never touched; the migration
+    guard stays)."""
     validate_test_postgres_url(url, os.environ)
     engine = create_engine(url)
     try:
@@ -45,7 +46,8 @@ def wipe(url: str) -> None:
     finally:
         engine.dispose()
     cfg = alembic_config(url)
-    cfg.cmd_opts = argparse.Namespace(x=["confirm_erase_signal_history=yes", "confirm_erase_network_authorization=yes"])
+    cfg.cmd_opts = argparse.Namespace(x=["confirm_erase_signal_history=yes", "confirm_erase_network_authorization=yes",
+                                        "confirm_erase_paper_journal=yes"])
     command.downgrade(cfg, "base")
 
 

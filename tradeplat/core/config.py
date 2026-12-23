@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     trading_mode: TradingMode = TradingMode.PAPER
     database_url: str = f"sqlite:///{ROOT / 'tradeplat.db'}"
     risk_config_path: Path = ROOT / "config" / "risk.toml"
+    paper_config_path: Path = ROOT / "config" / "paper.toml"
     operator_token: SecretStr | None = None
     log_level: str = "INFO"
     # AI research provider only (Milestone 8). No exchange trading credentials exist in this app.

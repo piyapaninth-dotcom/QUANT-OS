@@ -163,7 +163,7 @@ When migrations were introduced (2026-12-07), no database with data existed: the
 - **Downgrade erasure guard:** downgrading 0006 is refused while any signal table holds rows, unless `alembic -x confirm_erase_signal_history=yes` is passed.
 - **Test-database guard:** the PostgreSQL test fixtures validate that the URL is a throwaway database before they wipe it (`tests/conftest.py`).
 
-## Symbol rules and tickers, latest row only (Milestone 2, D-023)
+## Symbol rules and tickers, latest row only (Milestone 2, D-032)
 
 - `market_symbols` holds one row per exchange and symbol (trading filters); `tickers` holds one latest 24h snapshot per symbol. There is **no ticker history** and **no order-book storage**.
 - Both are written only by the lease-fenced functions `store_symbols_fenced` and `store_tickers_fenced` in `market_data/lease.py` (PostgreSQL lease required). Nothing calls them yet.
@@ -172,11 +172,11 @@ When migrations were introduced (2026-12-07), no database with data existed: the
 - `/api/v1/markets` discovers markets only from `candles` and `sync_state`, reads rules and tickers read-only, and writes nothing.
 - These slices added **no migration** (the schema was unchanged since revision 0006 at that time; revision 0007 came later, see the network authorization section).
 
-## CoinGecko metadata is not stored (D-024)
+## CoinGecko metadata is not stored (D-033)
 
 There is no CoinGecko table, migration or `provider_state` row, and `market_symbols` and `tickers` are unaffected. Storing metadata, or a CoinGecko request gate, each needs its own reviewed schema change and migration.
 
-## Stream recovery stores nothing (D-025)
+## Stream recovery stores nothing (D-034)
 
 No new table, no migration (the schema is unchanged since revision 0006), no stream-derived candle rows and no stream sequence cursor. Candles remain insert-only; conflicts remain audited issues; operator corrections remain separate. `sync_state` is a high-water mark, not proof of completeness. After a restart the missing slots are re-derived from stored candles.
 
@@ -185,7 +185,7 @@ No new table, no migration (the schema is unchanged since revision 0006), no str
 Not configured yet (Milestone 10): `pg_dump` for Postgres. The SQLite dev database is disposable.
 
 
-## Network authorization (migration 0007, D-026)
+## Network authorization (migration 0007, D-035)
 
 Written by the repositories in `tradeplat/market_data/network_*_repository.py`, which are **PostgreSQL-only for writes**; SQLite is used for offline schema tests only. Migration 0007 grants nothing: it inserts **no** deployment identity, no policy snapshot and no authorization, so a fresh database refuses every real-network capability. Real-network access stays disabled.
 

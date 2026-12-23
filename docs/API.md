@@ -57,10 +57,10 @@ Response (`MarketsPage`): `markets`, `count`, `has_more`, `next_cursor`, `note`.
 
 Nothing in the application writes rules or tickers yet (the fenced writers exist but no caller does), so in a normal deployment `rules` and `ticker` are null.
 
-## CoinGecko metadata is not part of the HTTP API (D-024)
+## CoinGecko metadata is not part of the HTTP API (D-033)
 
 The CoinGecko-style adapter in `tradeplat/market_data/providers/coingecko/` is an internal offline library. There is no CoinGecko route, `/api/v1/markets` serves no CoinGecko data, and no market capitalisation is mixed into Binance ticker fields. Nothing fetches metadata automatically and the code cannot reach the real CoinGecko. Its `synthetic_*` request parameters are test inventions, not CoinGecko's API.
 
-## Stream recovery is not part of the HTTP API (D-025)
+## Stream recovery is not part of the HTTP API (D-034)
 
 Stream recovery is an internal offline library (`stream_messages.py`, `stream_recovery.py`, `stream_integration.py`). There is no public WebSocket endpoint, no real WebSocket client, no automatic stream subscription and no streaming or live-subscription API. `/health` freshness stays UNKNOWN without a trusted-time supplier. `/api/v1/candles` serves stored REST-authoritative candles and `/api/v1/markets` stays read-only. Existing contracts are unchanged.

@@ -1,4 +1,4 @@
-"""Pure contract for future real-network permissions (M2-C8c, D-026 proposal). NOTHING here enables the network.
+"""Pure contract for future real-network permissions (M2-C8c, D-035 proposal). NOTHING here enables the network.
 
 What it is: immutable capability policies, a deterministic canonical form and hash, and a pure evaluator that turns
 caller-supplied FACTS into allowed / refused. What it is not: a gate. It reads no database, clock, environment or

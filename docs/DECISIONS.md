@@ -497,8 +497,83 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 
 **I. Boundaries.** Strategies and the signal repository create no orders, touch no balances, bypass no risk check, read no secrets and use no network. A signal is research output, not a risk approval. Real-network provider transports stay disabled (D-020). Nothing here authorises live trading.
 
+## D-023: M5 paper-exchange persistence decisions delegated to the engineering side (2026-12-17)
 
-## D-023: M2 market-data completion, offline components (2026-12-10)
+**Status.** The product owner delegated these open decisions ("decide for me whatever decisions"). They are design decisions for the paper-only exchange; none enables live trading. Nothing is pushed or merged; no migration has been applied to any database.
+
+1. **Operator authority.** A trading resume or an integrity-block clearance is an operator action by an identity on an allow-list configured by the deployment (`QUANT_OPERATOR_IDS`, comma separated; empty = nobody may resume). Authentication of that identity belongs to the API layer, not to the exchange library; the library only records the actor and refuses an actor that is not on the list. A resume record is bound to one verified `journal_seq` and one state fingerprint. Clearing an integrity block is a separate action with its own reason and is never implied by a resume or a load.
+2. **Maximum mark age.** Reuse the existing risk-config data-age limit for prices (`max_data_age_seconds.price`, 60 s at the time of writing). A mark older than that cannot advance the high-water mark and a submission valued on it is refused.
+3. **Numeric limits.** The current numeric policy (quote quantum 1e-8, max initial cash 1e9, max notional 1e9, max balance 1e12; storage NUMERIC(38,18)) is accepted as the real paper limits. They are part of the policy fingerprint, so a change is visible.
+4. **High-water mark.** Advanced only by a committed submission today; the public `portfolio_snapshot()` becomes read-only and explicit valuation units are the only other way to advance it.
+5. **Single writer.** One writer per exchange journal: a PostgreSQL advisory lock plus a `writer_epoch` compare-and-set in the head row (stale writers are refused).
+6. **Checkpoints.** Accelerators only. One every 500 journal units; keep the last three plus the genesis. A checkpoint that does not match the journal is discarded.
+7. **Migration order.** The M5 journal migration is revision `0008_paper_journal` chained after `0006`; M2's `0007` stays independent (no cross-table foreign keys), and the two heads are joined by an Alembic merge revision when both are on `main`.
+8. **External anchoring.** None for the paper exchange (the head hash lives only in the database). Revisit before any non-paper use.
+
+## D-024: Journal integration choices made while building M5 (2026-12-17)
+
+Made under the owner delegation of D-023; local only.
+
+1. **Genesis is not a new unit type.** The genesis identity is the chain predecessor of sequence 1; the initial deposit is ordinary ledger evidence in the `operator` unit keyed `genesis` at sequence 1.
+2. **Per-fill evidence order** is fill, its ledger entry, its budget (budgets exist for entry fills only).
+3. **Direct halt identity.** A halt unit is keyed by an explicit action id or `halt@<time>`; the shared text `direct_halt` is no longer the cancel cause.
+4. **In-place rollback kept.** The exchange keeps its snapshot-and-undo rollback with the journal commit as the last step, rather than building state aside and swapping it.
+5. **Valuation unit.** `record_valuation()` is the only way, apart from a submission, to move the peak; it is idempotent per action id.
+6. **Operator actions** are bound to the journal head and a state fingerprint; the plain `resume()` is closed for a journaled exchange.
+7. **Migration 0008 has append-only triggers** (entries, evidence, conflicts; a forward-only head row), written for SQLite and PostgreSQL, the PostgreSQL branch unrun; there is no PostgreSQL repository yet.
+8. **SQL journal is a subclass of the in-memory one (J6).** All checks stay in `InMemoryJournal.commit`; `SqlJournal` adds one database transaction per accepted unit (head-row compare-and-set, then entry and evidence rows) and undoes the in-memory append if it fails. Epoch takeover and refusals are persisted; a stale writer is recorded as a conflict. SQLite tested only.
+
+## D-025: Restart is read-only until the journal carries order definitions (2026-12-18)
+
+Made under the owner delegation of D-023; local only.
+
+A live, writing exchange cannot be rebuilt from today's journal: order price, tick and step sizes, expiry and the full risk decision are not stored (only the order events, fills, ledger entries and submission outcomes are). Rather than guess them, J7 adds **read-only** views (`paper/readmodel.py`) and the endpoints `GET /paper/orders`, `/paper/orders/{id}`, `/paper/trades`, `/paper/reconciliation` (operator token). A process restarted after a crash can show and reconcile history but cannot accept new entries. A later slice that enriches the evidence (order definitions, decision record) is needed before a writing rebuild. Endpoints have no `/api/v1` prefix, like the existing ones.
+
+## D-026: A writing rebuild from the journal; submission evidence carries the full decision (2026-12-18)
+
+Made under the owner delegation of D-023, at the owner's request ("do it now"); local only. Supersedes the limit in D-025.
+
+The ORDER_CREATED event already holds the complete order definition (price, step, tick, expiry, reserved cash), so orders needed nothing new. The one missing piece was the risk decision, so the `submission` evidence record now also carries `RiskDecision.model_dump_json()` (a retry after a restart must return the same decision). The journal has never held real data (paper only, migration 0008 unapplied outside tests), so the record shape changed in place without a version bump.
+
+`rebuild_exchange(journal, cfg, policy, participation=...)` (`paper/rebuild.py`) rebuilds from evidence only and returns the exchange only after: history loadable, independent projection equal to the rebuilt state, and `reconcile()` clean (report-level findings aside). Otherwise `RebuildError`, and no writer epoch is taken. A halt or integrity block stays in force until an operator act. The read-only API of D-025 stays as it is.
+
+## D-027: Corrections from the M5 CI-readiness audit (2026-12-19)
+
+Made under the owner delegation of D-023; owner asked "fix them".
+
+1. **The operator allow-list is required.** `rebuild_exchange(..., allowed=)` has no default, and the read model and the `/paper` API read `QUANT_OPERATOR_IDS`. A resume or clearance by anyone else is a problem, never honored: the rebuild refuses and the reconciliation view reports it. An empty list authorizes nobody.
+2. **Journal schema 2.** `GenesisIdentity.schema` is now 2, so a journal created before the submission record carried the decision (D-026) has another genesis identity and is refused with `genesis:identity_mismatch`. Unreadable evidence of any other format raises `RebuildError(["evidence:unreadable"])`, never a raw exception.
+3. **Rebuild coverage.** Tests now rebuild an integrity block, its clearance and the resume, partial fills, a bar gap, an expiry and a numeric halt, and compare the full state and (for the partial fill) the continued hash chain.
+4. **Migration heads** are gated in ROADMAP (merge revision required when 0007 and 0008 meet). Not resolvable here: 0007 is not in this branch.
+
+## D-028: M6 backtesting decisions (2026-12-21)
+
+1. **One execution path.** Backtests run through `PaperExchange`; the risk engine stays the only approver.
+2. **Out-of-sample isolation.** Selection never reads test bars; sensitivity never runs them; Monte Carlo reads only finished test trades and feeds nothing back.
+3. **Records are checksummed, not signed.** Monte Carlo trades are checked by rebuilding from the original source record (`verify_source`).
+4. **Failures stay visible.** Refused, failed and incomplete runs are kept and classified. A failed candidate or grid variant does not by itself unverify a record; accounting or data-completeness findings do.
+5. **Too few trades is a warning.** Such test folds stay in the walk-forward net-return summary, so low-activity folds cannot flatter it.
+6. **Metrics version 3.** Adds gross return, exposure, turnover, win/loss averages, holding time, trade frequency and the buy-and-hold benchmark. Definitions of earlier metrics are unchanged; nothing was persisted under version 2.
+7. **Known narrowing.** Only the trend-following strategy has an adapter; summaries across folds and grids aggregate a subset of the metrics (docs/BACKTESTING.md).
+
+## D-029: Read endpoints refuse an unverified paper journal (2026-12-23)
+
+M7 step 1. `/paper/orders`, `/paper/orders/{id}` and `/paper/trades` answered from a journal that failed chain or projection checks, with no warning (only `/paper/reconciliation` reported it). They now return **409** with the problem codes, and a journal that cannot be loaded is 409 instead of 500. `/paper/reconciliation` still answers for a damaged journal, because listing the problems is its job. Later M7 money endpoints use the same rule.
+
+## D-030: Portfolio numbers come from a rebuild of a journal copy (2026-12-23)
+
+M7 step 2a, calculation only (`paper/portfolio.py`), no endpoint yet. The journal is rebuilt on an in-memory copy with `rebuild_exchange`, so every existing replay and reconciliation check applies and the real writer epoch is never taken. A missing mark gives no valuation (never zero); a mark older than `max_data_age_seconds.price` gives `valuation: stale`. Exposure is gross (long-only) and concentration is the largest holding over equity, both rounded down to 6 places. Correlation is deferred: there is no price history. **Open:** the endpoint needs the journal's numeric policy and participation share, which have no production configuration yet (only tests define a policy).
+
+## D-031: Portfolio and risk endpoints; paper settings file (2026-12-23)
+
+M7 steps 2b and 3. `config/paper.toml` holds the numeric policy and the participation share (owner approved these values, the same ones the tests use). Numbers must be quoted strings; unknown keys and schema versions are refused. It is read once at startup. `GET /paper/portfolio` and `GET /paper/risk` need the operator token and answer: 503 missing or invalid settings, 409 a journal that fails any check or was written under other settings, 404 no journal. The file does not repeat the risk-config hash or policy fingerprint: the journal's genesis identity already binds both, and a second copy would have to be edited with every risk change. Percentages are rounded down; whether a limit is reached is decided on exact values. Exposure limits are judged on current holdings. Correlation here is only the static groups of `risk.toml`; price correlation stays deferred.
+
+What is verified: every number and event under `/paper/portfolio` and `/paper/risk` comes from the one journal state named in `provenance`. `kill_switch` is the exception: it is current system state, read after the calculation and stamped `kill_switch_observed_at`.
+
+_D-032 to D-035 were written on the M2 branch as D-023 to D-026 and renumbered when it was joined with `main`._
+
+
+## D-032: M2 market-data completion, offline components (2026-12-10)
 
 **Status.** Implemented on `feature/m2-market-data-completion` (not merged). Run #35 (d8e2ead): 3244 passed, 1 skipped. Run #36 (3b73cc0): 3266 passed, 1 skipped, 8 warnings; ruff, mypy, pip-audit green; the Docker job finished green. The one skip is the known concurrent-transaction test in `tests/test_freshness_repository.py`, which is not evidence that it ran. Runs #32 to #34 were also green; their exact totals are not recorded here. Runs #28 to #31 were not re-read for this record.
 
@@ -518,7 +593,7 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 
 **H. Accepted limitations.** No PostgreSQL test for a lease lost during a metadata write or an unknown commit outcome (inherited from the guard). Nothing calls the writers. Query cost on a very large candles table is unverified. No real uvicorn run. CoinGecko, WebSocket recovery, the real-network trust rule, controlled live validation and final acceptance are open. No real-network access is enabled; no trading capability exists.
 
-## D-024: offline CoinGecko asset metadata and transport isolation (2026-12-11)
+## D-033: offline CoinGecko asset metadata and transport isolation (2026-12-11)
 
 **Status.** Implemented and CI-tested on `feature/m2-market-data-completion` (not merged), against synthetic fixtures and `httpx.MockTransport` only. NOT verified against the real CoinGecko API and not approved for production use. Evidence: C6a `5ca0326`, run #38; C6b-1 `8d5bcea`, run #39; C6b-2 `20301fc` and `16c8b18`, run #40; C6b-3 `ea1323f`, run #41 (3651 passed, 1 skipped, 8 warnings; ruff, mypy and pip-audit clean; the Docker job's result was taken from the run-level success, its log was not read).
 
@@ -542,7 +617,7 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 
 **J. Accepted limitations and deferred work.** The response shape, endpoint paths, parameter names (`synthetic_*`), terms, rate limits and credential needs are unverified. There is no production host or endpoint, provider-state row or gate, real-network trust rule, persistence or automatic fetching. A 429, 418 or 451 is remembered by one transport object in memory only. The shared transport classifies errors the Binance way, so a reply `{"code": -1121}` becomes `UnsupportedSymbol`; classification must become provider-aware before any real access. Separate Binance debt, unchanged: duplicate JSON keys resolve to the last value; a malformed 200 reports `request_sent` as unknown; one decimal number in an error body hides its code.
 
-## D-025: notification-only stream recovery with REST-authoritative candle persistence (2026-12-11)
+## D-034: notification-only stream recovery with REST-authoritative candle persistence (2026-12-11)
 
 **Status.** Implemented and CI-tested on `feature/m2-market-data-completion` (not merged), offline only: no WebSocket client, connection, worker or scheduler exists. Evidence: commits `675157b` (parser and state machine), `35c95d3` (scripted integration and importer guard), `ade0a96` (PostgreSQL tests); GitHub Actions run #43 on `ade0a96`, run-level success. The pytest step read `3902 passed, 1 skipped, 8 warnings`; the one skip is the known `tests/test_freshness_repository.py:200` (needs real concurrent transactions). That equals the local count (3411 passed plus 492 skipped, minus that one) so every PostgreSQL variant ran; individual PostgreSQL test names were not listed. Ruff and `mypy` (102 files) steps passed. The Alembic comparison, dependency audit and Docker job steps were green; their output was not read. Provider message semantics are NOT verified against real Binance stream documentation.
 
@@ -567,7 +642,7 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 **J. Deferred.** A real WebSocket client and its dependency decision; a runtime supervisor or scheduler; a stream-specific provider-state permission (REST permission does not authorise a WebSocket); delivery of trusted time to a runtime; real stream semantics, limits and recovery behaviour; the real-network trust rule (M2-C8); controlled public-data validation (M2-C9); final acceptance and merge (M2-C10).
 
 
-## D-026: database-backed capability authorization, request gate and scoped network session (M2-C8e and M2-C8f, 2026-12-14)
+## D-035: database-backed capability authorization, request gate and scoped network session (M2-C8e and M2-C8f, 2026-12-14)
 
 **Status.** C8e (authorization schema, contracts, repositories and the capability request gate): completed and CI-verified in the closing reviews recorded for it. C8f-A to C8f-C (factory foundation, binding seal, session state machine, mock-only scoped session) are implemented and CI-tested. C8f-D (PostgreSQL tests of the scoped session): committed and **run-level CI-green only**. C8f-E (this documentation): pending review. C8f-F (owner decisions): pending. C9 (controlled public-data validation): **not authorized**. C10 (merge to `main`): **not authorized**. M2 as a whole is **not complete and not merged**. The factory is disabled and the transport is `httpx.MockTransport`-only: no real request has been made and none is permitted by this decision.
 
@@ -594,3 +669,7 @@ The thresholds (0.75, 1.5, 0.5 x ATR zone tolerance, 5-bar breakout horizon) are
 **K. Evidence (read this before relying on it).** VERIFIED (exact Pytest line read from the raw failing job log): run #73 on `b5a850d` `2 failed, 5243 passed, 1 skipped`; run #75 on `3cc1694` `1 failed, 5273 passed, 1 skipped`; run `49168746529` on `40b2b81` `1 failed, 5297 passed, 1 skipped, 8 warnings`. Each failure was a wrong expectation in a new test (a manual block adds no strike; a retained marker blocking a second session; the wrong refusal class; the in-process 418 ban), fixed by a test-only corrective commit; no production defect was found. RUN-LEVEL GREEN, SUMMARY UNREAD: `ea83853`, `461a15b`, `7b1f450`, `e678480` (run `49165783405`), `dd0ca5d` (run `49170127523`) and `4bfa056` (run `49172356706`); the GitHub log viewer marks those steps as truncated and the Pytest line was not read, so **no passed-count is claimed for them** (any projected total is a projection, not evidence). Local counts: 4494 passed, 814 skipped offline at `4bfa056` (the PostgreSQL tests skip without a database). PostgreSQL behaviour of the scoped session is proven only by those green runs.
 
 **L. Deferred and open.** Successful-call delivery history; provider budget units and endpoint weights; the marker margin and deadline ceiling as approved limits; restricted database roles; operator authentication; deployment identity provisioning; restore protection and external monotonic evidence; capability-aware manual-block clearance (F1); CoinGecko production endpoints and terms; a WebSocket runtime; C9 scope; and every real-network step (C9, C10 and any later activation need separate explicit owner authorization).
+
+## D-036: M2 branch joined with main (2026-12-23)
+
+`feature/m2-market-data-completion` and `main` were merged on `integrate/m2-with-main`. Revisions 0007 and 0008 both follow 0006 and share no table; `0009` joins them without renumbering. The M2 decisions D-023..D-026 became D-032..D-035. On SQLite (no transactional DDL) a downgrade that 0007 refuses can leave the merge step, or an empty paper journal, already undone; `alembic upgrade head` restores it. Joining the code enables nothing: real network transports are still refused.

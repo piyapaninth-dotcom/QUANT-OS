@@ -11,8 +11,8 @@ def doc(name):
 
 def test_d024_exists_once_and_states_that_the_provider_is_unverified():
     text = doc("DECISIONS.md")
-    assert len(re.findall(r"^## D-024:", text, flags=re.M)) == 1
-    record = text[text.index("## D-024:"):]
+    assert len(re.findall(r"^## D-033:", text, flags=re.M)) == 1
+    record = text[text.index("## D-033:"):]
     for phrase in ("synthetic", "NOT verified against the real CoinGecko API", "PROVISIONAL", "-1121"):
         assert phrase in record, phrase
 

@@ -11,8 +11,8 @@ def doc(name):
 
 def record():
     text = doc("DECISIONS.md")
-    assert len(re.findall(r"^## D-025:", text, flags=re.M)) == 1
-    return text[text.index("## D-025:"):]
+    assert len(re.findall(r"^## D-034:", text, flags=re.M)) == 1
+    return text[text.index("## D-034:"):]
 
 
 def test_d025_states_the_authority_boundary_and_the_unverified_provider():

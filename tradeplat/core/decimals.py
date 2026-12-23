@@ -31,13 +31,35 @@ def fits_exact_decimal(value: Decimal) -> bool:
     return integer <= MAX_INTEGER_DIGITS and fraction <= MAX_FRACTION_DIGITS
 
 
+# Implementation RESOURCE limits, not economic thresholds: Fraction(Decimal("1E+999999999")) or format(..., "f") of
+# such a value would build an integer or string of that many digits. These bounds are orders of magnitude beyond
+# NUMERIC(38,18) (exponents -18..+20, 38 digits) and every policy maximum, yet cost microseconds. Field-specific
+# economic bounds are separate and stay stricter wherever they exist.
+MAX_RESOURCE_EXPONENT = 1000
+MAX_RESOURCE_DIGITS = 1000
+
+
+def ensure_expandable(value: object) -> Decimal:
+    """Refuse, before anything expands it, a value that is not a finite Decimal of bounded exponent and length.
+
+    Reads the sign/digits/exponent tuple only: no str, no format, no Fraction, no int. Fixed text; the value is never
+    echoed. Call this FIRST at every boundary that converts an untrusted Decimal to a Fraction or to text."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError("invalid numeric operand")
+    _, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int) or abs(exponent) > MAX_RESOURCE_EXPONENT or len(digits) > MAX_RESOURCE_DIGITS:
+        raise ValueError("numeric operand outside the resource limits")
+    return value
+
+
 def canonical_text(value: Decimal) -> str:
     """One text form per numeric value: plain notation (never `1E-8`), no trailing zeros, no `-0`.
 
     `1.50`, `1.5` and `1.500` all give "1.5". The result is at most 40 characters for any value that fits.
     """
-    if not value.is_finite():
+    if isinstance(value, Decimal) and not value.is_finite():
         raise ValueError("NaN and Infinity have no text form")
+    ensure_expandable(value)  # before format(): a huge exponent would build a huge string
     if value.is_zero():
         return "0"
     text = format(value, "f")
