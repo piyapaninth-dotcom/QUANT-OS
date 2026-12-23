@@ -559,3 +559,7 @@ Made under the owner delegation of D-023; owner asked "fix them".
 ## D-029: Read endpoints refuse an unverified paper journal (2026-12-23)
 
 M7 step 1. `/paper/orders`, `/paper/orders/{id}` and `/paper/trades` answered from a journal that failed chain or projection checks, with no warning (only `/paper/reconciliation` reported it). They now return **409** with the problem codes, and a journal that cannot be loaded is 409 instead of 500. `/paper/reconciliation` still answers for a damaged journal, because listing the problems is its job. Later M7 money endpoints use the same rule.
+
+## D-030: Portfolio numbers come from a rebuild of a journal copy (2026-12-23)
+
+M7 step 2a, calculation only (`paper/portfolio.py`), no endpoint yet. The journal is rebuilt on an in-memory copy with `rebuild_exchange`, so every existing replay and reconciliation check applies and the real writer epoch is never taken. A missing mark gives no valuation (never zero); a mark older than `max_data_age_seconds.price` gives `valuation: stale`. Exposure is gross (long-only) and concentration is the largest holding over equity, both rounded down to 6 places. Correlation is deferred: there is no price history. **Open:** the endpoint needs the journal's numeric policy and participation share, which have no production configuration yet (only tests define a policy).
