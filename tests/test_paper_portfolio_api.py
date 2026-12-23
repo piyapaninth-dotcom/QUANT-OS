@@ -4,6 +4,7 @@ from decimal import Decimal as D
 import pytest
 from fastapi.testclient import TestClient
 
+import tradeplat.api.main as api
 from tests.conftest import NOW, proposal_dict
 from tests.test_paper_exchange_journal import BAR0, H, _market, submit
 from tests.test_paper_journal_sql import sql_make
@@ -116,3 +117,16 @@ def test_a_realized_loss_fills_the_daily_weekly_and_drawdown_limits(cfg, migrate
     assert r["limits"]["positions"]["used"] == 0 and r["loss_limits_reached"] == []
     tomorrow = risk_view(j, cfg, POL, participation=D("0.1"), allowed=frozenset(), now=NOW + 27 * H)
     assert tomorrow["limits"]["daily_loss"]["used_pct"] == "0"
+
+
+def test_a_kill_switch_engaged_during_the_request_is_reported(cfg, migrated_db, monkeypatch):
+    sql_make(cfg, migrated_db)
+    with client(migrated_db) as c:
+        def engage_midway(*a, **k):
+            out = risk_view(*a, **k)
+            assert c.post("/kill-switch/engage", json={"reason": "during a read"}).status_code == 200
+            return out
+
+        monkeypatch.setattr(api, "risk_view", engage_midway)
+        r = c.get("/paper/risk", headers=AUTH).json()
+    assert r["kill_switch"] is True and r["kill_switch_observed_at"] > r["provenance"]["as_of"]

@@ -165,8 +165,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/paper/risk")
     def paper_risk(request: Request, c: PaperConfig = Depends(paper_config), j: SqlJournal = Depends(paper_journal),
                    s: Session = Depends(session)) -> dict[str, Any]:
+        out = money_view(risk_view, request, c, j)
+        # System state, not journal evidence: sampled last (freshest) and stamped, outside "provenance".
         st = s.get(SystemState, 1)  # not get_state: that would create the row, and a read writes nothing
-        return {**money_view(risk_view, request, c, j), "kill_switch": bool(st and st.kill_switch)}
+        return {**out, "kill_switch": bool(st and st.kill_switch), "kill_switch_observed_at": utcnow().isoformat()}
 
     @app.get("/audit")
     def audit_log(s: Session = Depends(session), _: str = Depends(operator)) -> list[dict[str, Any]]:

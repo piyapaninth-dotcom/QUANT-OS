@@ -38,18 +38,27 @@ class SqlJournal(InMemoryJournal):
     def open(cls, sm: sessionmaker[Session], genesis: str, journal_id: str = "paper") -> SqlJournal:
         """Create the head row on first use; otherwise load the stored chain. Refuses a foreign genesis or a head row
         that disagrees with the stored entries. Does not judge chain validity: `verify()` / recovery do that."""
-        j = cls(genesis)
-        j.sm, j.journal_id = sm, journal_id
+        return cast(SqlJournal, cls._read(sm, genesis, journal_id))  # None only without a genesis
+
+    @classmethod
+    def _read(cls, sm: sessionmaker[Session], genesis: str | None, journal_id: str) -> SqlJournal | None:
+        """One transaction for the whole read. No genesis = read only: never creates, any identity accepted."""
         with sm() as s, s.begin():
             if s.get_bind().dialect.name == "postgresql":  # head, entries and evidence from one snapshot
                 s.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             head = s.get(PaperJournalHeadRow, journal_id)
             if head is None:
+                if genesis is None:
+                    return None
+                j = cls(genesis)
+                j.sm, j.journal_id = sm, journal_id
                 s.add(PaperJournalHeadRow(journal_id=journal_id, genesis_hash=genesis, head_seq=0, head_hash=genesis,
                                           writer_epoch=0))
                 return j
-            if head.genesis_hash != genesis:
+            if genesis is not None and head.genesis_hash != genesis:
                 raise JournalError("the stored journal has another genesis identity")
+            j = cls(head.genesis_hash)
+            j.sm, j.journal_id = sm, journal_id
             rows = list(s.scalars(select(PaperJournalEntryRow).order_by(PaperJournalEntryRow.seq)))
             ev: dict[int, list[Evidence]] = {}
             for er in s.scalars(select(PaperJournalEvidenceRow).order_by(PaperJournalEvidenceRow.seq,
@@ -68,9 +77,7 @@ class SqlJournal(InMemoryJournal):
     @classmethod
     def load(cls, sm: sessionmaker[Session], journal_id: str = "paper") -> SqlJournal | None:
         """Open an existing journal for reading, whatever its genesis. None when none was ever created."""
-        with sm() as s:
-            head = s.get(PaperJournalHeadRow, journal_id)
-        return None if head is None else cls.open(sm, head.genesis_hash, journal_id)
+        return cls._read(sm, None, journal_id)
 
     def _index(self, en: JournalEntry) -> None:
         self._by_key[(en.unit.unit_type, en.unit.unit_key)] = en.seq
