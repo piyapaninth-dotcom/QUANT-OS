@@ -2,7 +2,7 @@
 import hmac
 import logging
 import os
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -14,9 +14,11 @@ from sqlalchemy.orm import Session
 from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
-from tradeplat.db import audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
+from tradeplat.db import SystemState, audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
 from tradeplat.paper.journal import JournalError
 from tradeplat.paper.journal_sql import SqlJournal
+from tradeplat.paper.paper_config import PaperConfig, load_paper_config
+from tradeplat.paper.portfolio import portfolio_view, risk_view
 from tradeplat.paper.readmodel import UntrustedJournal, orders_view, reconciliation, trades_view
 from tradeplat.paper.recovery import operator_allowlist
 
@@ -44,6 +46,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.risk = load_risk_config(settings.risk_config_path)
         app.state.sessions = make_sessionmaker(settings.database_url)
+        try:
+            app.state.paper = load_paper_config(settings.paper_config_path)
+        except (OSError, ValueError) as e:  # the rest of the API still starts; money endpoints answer 503
+            app.state.paper = None
+            log.error("paper config unusable: %s", type(e).__name__)
         log.info("started mode=%s risk_config=%s", settings.trading_mode, app.state.risk.sha256[:12])
         yield
 
@@ -138,6 +145,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/paper/reconciliation")
     def paper_reconciliation(j: SqlJournal = Depends(paper_journal)) -> dict[str, Any]:
         return reconciliation(j, operator_allowlist(os.environ))
+
+    def paper_config(request: Request, _: str = Depends(operator)) -> PaperConfig:
+        c: PaperConfig | None = request.app.state.paper
+        if c is None:
+            raise HTTPException(503, "paper config missing or invalid")
+        return c
+
+    def money_view(view: Callable[..., dict[str, Any]], request: Request, c: PaperConfig,
+                   j: SqlJournal) -> dict[str, Any]:
+        return view(j, request.app.state.risk, c.policy(), participation=c.participation,
+                    allowed=operator_allowlist(os.environ), now=utcnow())
+
+    @app.get("/paper/portfolio")
+    def paper_portfolio(request: Request, c: PaperConfig = Depends(paper_config),
+                        j: SqlJournal = Depends(paper_journal)) -> dict[str, Any]:
+        return money_view(portfolio_view, request, c, j)
+
+    @app.get("/paper/risk")
+    def paper_risk(request: Request, c: PaperConfig = Depends(paper_config), j: SqlJournal = Depends(paper_journal),
+                   s: Session = Depends(session)) -> dict[str, Any]:
+        st = s.get(SystemState, 1)  # not get_state: that would create the row, and a read writes nothing
+        return {**money_view(risk_view, request, c, j), "kill_switch": bool(st and st.kill_switch)}
 
     @app.get("/audit")
     def audit_log(s: Session = Depends(session), _: str = Depends(operator)) -> list[dict[str, Any]]:

@@ -1,0 +1,10 @@
+# Paper-exchange numeric settings (M7, D-031). Read at startup; the app never writes it.
+# A journal is bound to these values: changing any of them makes an existing journal unreadable under the new file.
+# Technical ceilings only. Risk limits live in risk.toml. Numbers are quoted so no float is ever involved.
+schema_version = 1
+mode = "PAPER"
+quote_quantum = "0.00000001"        # smallest USDT posting unit
+max_initial_cash = "1000000000"
+max_notional = "1000000000"         # largest single fill value
+max_balance = "1000000000000"
+participation = "0.1"               # largest share of a bar's volume one order may take

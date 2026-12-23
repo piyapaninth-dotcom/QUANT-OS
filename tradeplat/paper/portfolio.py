@@ -10,13 +10,15 @@ from fractions import Fraction
 from typing import Any
 
 from tradeplat.core.config import RiskConfig
-from tradeplat.paper.exchange import _dec, _fr  # the engine's own exact conversions
+from tradeplat.core.schemas import PortfolioSnapshot
+from tradeplat.paper.exchange import PaperExchange, _dec, _fr  # the engine's own exact conversions
 from tradeplat.paper.journal import InMemoryJournal
 from tradeplat.paper.ledger import FEES
 from tradeplat.paper.numeric import NumericPolicy
 from tradeplat.paper.readmodel import UntrustedJournal, _trusted
 from tradeplat.paper.rebuild import RebuildError, rebuild_exchange
 from tradeplat.paper.recovery import head_fingerprint
+from tradeplat.trading.rules import loss_limit_violations
 
 VERSION = "portfolio-v1"
 
@@ -31,6 +33,11 @@ def _ratio(part: Fraction, whole: Fraction) -> str | None:
 
 def portfolio_view(journal: InMemoryJournal, cfg: RiskConfig, policy: NumericPolicy, *, participation: Decimal,
                    allowed: frozenset[str], now: datetime) -> dict[str, Any]:
+    return _project(journal, cfg, policy, participation=participation, allowed=allowed, now=now)[0]
+
+
+def _project(journal: InMemoryJournal, cfg: RiskConfig, policy: NumericPolicy, *, participation: Decimal,
+             allowed: frozenset[str], now: datetime) -> tuple[dict[str, Any], PaperExchange, PortfolioSnapshot | None]:
     """Raises UntrustedJournal for a journal that fails any check. Changes nothing, the high-water mark included."""
     if now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
@@ -71,7 +78,7 @@ def portfolio_view(journal: InMemoryJournal, cfg: RiskConfig, policy: NumericPol
         }
         if any(x["mark"] is None for x in positions):  # never value a holding without a price
             out["valuation"] = "unavailable"
-            return out
+            return out, ex, None
 
         snap = ex._valued({s: r.marks[s][0] for s in held}, now)[0]  # noqa: SLF001
         equity = _fr(snap.equity)
@@ -88,4 +95,48 @@ def portfolio_view(journal: InMemoryJournal, cfg: RiskConfig, policy: NumericPol
             exposure=_ratio(sum(values, Fraction(0)), equity),
             concentration=_ratio(max(values, default=Fraction(0)), equity),
             valuation="stale" if any(not x["mark"]["fresh"] for x in positions) else "current")
+        return out, ex, snap
+
+
+def risk_view(journal: InMemoryJournal, cfg: RiskConfig, policy: NumericPolicy, *, participation: Decimal,
+              allowed: frozenset[str], now: datetime) -> dict[str, Any]:
+    """How much of each limit is used. "reached" is decided by the risk engine's own rules on exact values; the shown
+    percentages are rounded down. Exposure limits are judged on what is held now (`>`, as at submission)."""
+    with localcontext(Context()):
+        p, ex, snap = _project(journal, cfg, policy, participation=participation, allowed=allowed, now=now)
+        out: dict[str, Any] = {
+            "halted": p["halted"], "integrity_blocked": p["integrity_blocked"], "valuation": p["valuation"],
+            "provenance": p["provenance"], "limits": None, "loss_limits_reached": None, "drawdown_pct": None,
+            "events": [{"kind": e.kind.value, "at": e.at.isoformat(), "subject": e.trade_id,
+                        "violations": list(e.violations)} for e in ex.risk_events],
+        }
+        if snap is None:
+            return out
+        equity, peak = _fr(snap.equity), _fr(snap.peak_equity)
+        values = {x.symbol: _fr(x.notional) for x in snap.positions}
+        unrealized = sum((_fr(x.unrealized_pnl) for x in snap.positions), Fraction(0))
+
+        def row(used: Fraction, base: Fraction, limit: Decimal, over: bool) -> dict[str, Any]:
+            return {"used_pct": _ratio(used * 100, base), "limit_pct": _text(limit), "reached": over}
+
+        def held_row(used: Fraction, limit: Decimal) -> dict[str, Any]:
+            return row(used, equity, limit, used * 100 > _fr(limit) * equity)
+
+        reached = loss_limit_violations(snap, cfg)
+        groups = [sum((v for s, v in values.items() if s in g), Fraction(0)) for g in cfg.correlation_groups]
+        out["drawdown_pct"] = _ratio((peak - equity) * 100, peak)
+        out["loss_limits_reached"] = reached
+        out["limits"] = {
+            "daily_loss": row(max(-(_fr(snap.realized_pnl_today) + unrealized), Fraction(0)), equity,
+                              cfg.max_daily_loss_pct, "daily_loss_limit_reached" in reached),
+            "weekly_loss": row(max(-(_fr(snap.realized_pnl_week) + unrealized), Fraction(0)), equity,
+                               cfg.max_weekly_loss_pct, "weekly_loss_limit_reached" in reached),
+            "drawdown": row(peak - equity, peak, cfg.max_drawdown_pct, "max_drawdown_reached" in reached),
+            "total_exposure": held_row(sum(values.values(), Fraction(0)), cfg.max_total_exposure_pct),
+            "symbol_concentration": held_row(max(values.values(), default=Fraction(0)),
+                                             cfg.max_symbol_concentration_pct),
+            "correlated_exposure": held_row(max(groups, default=Fraction(0)), cfg.max_correlated_exposure_pct),
+            "positions": {"used": len(values), "limit": cfg.max_concurrent_positions,
+                          "reached": len(values) >= cfg.max_concurrent_positions},
+        }
         return out
