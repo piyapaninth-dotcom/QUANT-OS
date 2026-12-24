@@ -30,7 +30,7 @@ def test_without_postgresql_there_is_no_session(tmp_path):
         open_binance_session(create_engine(f"sqlite:///{tmp_path / 'x.db'}"), ID)
 
 
-def test_nothing_in_the_application_opens_it_yet():
+def test_only_the_download_runner_opens_it():
     users = [p.name for p in (ROOT / "tradeplat").rglob("*.py")
              if "open_binance_session" in p.read_text(encoding="utf-8")]
-    assert users == ["network_binance.py"]
+    assert sorted(users) == ["download.py", "network_binance.py"]
