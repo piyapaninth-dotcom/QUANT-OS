@@ -677,3 +677,9 @@ _D-032 to D-035 were written on the M2 branch as D-023 to D-026 and renumbered w
 ## D-037: /health never calls a series with a recent hole FRESH (2026-12-23)
 
 Amends the M2 rule that freshness ignores holes. Among the last 500 candles up to the newest one, any missing slot turns FRESH into UNKNOWN (`RECENT_GAPS`); older history is still not measured.
+
+## D-038: the HTTP client may build a real transport, only behind the capability gate (2026-12-24)
+
+The owner allowed Binance **public** market data for M2 (read-only, no credentials, no trading), after the safety code is built and passes its tests. First step: `Transport` builds its own HTTPS transport when none is passed in **and** a binding seal minted for that exact `CapabilityRequestGate` (PostgreSQL only) matches host, endpoints, policy hash and HTTP policy. A caller-supplied non-mock transport is still refused, and no flag or environment variable exists.
+
+Nothing in the application reaches this path yet: `open_real_session()` still refuses and the session builder accepts only a mock. Still to build before any request: the factory, operator provisioning of identity, policy and activation, and a runner. Accounting stays as in D-035 H (a clean success keeps its marker until it expires; an availability cost only, so a run uses one session).
