@@ -227,13 +227,13 @@ class Transport:
     ) -> None:
         self.base_url = validate_base_url(base_url, allowed_hosts)  # a bad URL is reported first
         if not isinstance(http_transport, httpx.MockTransport):
-            # A seal does NOT change this (C8f-C-B): a real transport is refused with or without a seal.
-            # D-020: no gate that exists today can be proven to be the real one (a test double has the same three
-            # methods), so a transport that can reach the network is refused, gate or not, until the PostgreSQL gate
-            # and its trust rule exist (S6). shortcut: a MockTransport subclass is trusted test code, not a sandbox.
-            raise ProviderGateUnavailable("real-network transports are disabled until the PostgreSQL gate exists",
-                                          request_sent=False)
-        if _binding_seal is not None:  # only after the mock-only refusal above: a seal never changes that rule
+            # The only real path (D-038): the client builds its own transport (none is passed in) and a seal minted
+            # for this exact PostgreSQL capability gate matches. A test double cannot mint one; no flag exists.
+            # shortcut: a MockTransport subclass is trusted test code, not a sandbox.
+            if http_transport is not None or _binding_seal is None:
+                raise ProviderGateUnavailable("real-network transports are disabled without the PostgreSQL gate",
+                                              request_sent=False)
+        if _binding_seal is not None:
             self._check_binding_seal(_binding_seal, gate, endpoints, policy)
         if gate is not None and not isinstance(gate, RequestGate):
             raise TypeError("gate must provide check, record and finish")

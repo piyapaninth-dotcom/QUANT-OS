@@ -123,13 +123,22 @@ def test_a_matching_seal_with_a_mock_transport_builds_and_changes_nothing_else()
 
 
 @pytest.mark.parametrize("real", [lambda: httpx.HTTPTransport.__new__(httpx.HTTPTransport), lambda: object(),
-                                  lambda: None, lambda: httpx.BaseTransport()])
-def test_a_seal_never_admits_a_transport_that_is_not_a_mock(real):
+                                  lambda: httpx.BaseTransport()])
+def test_a_seal_never_admits_a_caller_supplied_real_transport(real):
     gate, seal = seal_for()
     assert "real-network transports are disabled" in refused(seal=seal, gate=gate, http=real())
     with pytest.raises(ProviderGateUnavailable):  # and without a seal the same refusal
         Transport(BASE, allowed_hosts=frozenset({HOST}), endpoints=ENDPOINTS, policy=HTTP, http_transport=real(),
                   gate=gate)
+
+
+def test_only_a_matching_seal_lets_the_client_build_its_own_real_transport():
+    gate, seal = seal_for()
+    client = make(seal, gate, http=None)  # building sends nothing
+    assert isinstance(client._client._transport, httpx.HTTPTransport)
+    client.close()
+    assert "disabled" in refused(seal=None, gate=gate, http=None)
+    assert refused(seal=seal, gate=build(), http=None) == "the binding seal does not match this client"
 
 
 def test_no_boolean_environment_or_caller_value_acts_as_a_seal(monkeypatch):
@@ -302,7 +311,7 @@ def test_a_seal_with_a_mutable_policy_or_list_endpoints_cannot_even_be_built():
             seal_mod.CapabilityBindingSeal(endpoints=bad_endpoints, http_policy=HTTP, **kw)  # type: ignore[arg-type]
 
 
-def test_a_non_mock_transport_always_gets_the_real_network_refusal_whatever_the_seal():
+def test_a_supplied_non_mock_transport_is_refused_whatever_the_seal():
     gate, good = seal_for()
     other_gate = build()
 
@@ -315,9 +324,11 @@ def test_a_non_mock_transport_always_gets_the_real_network_refusal_whatever_the_
 
     for seal in (good, None, object(), True, "x", {}, good.__class__.__new__(good.__class__)):
         for g in (gate, other_gate, Angry(), None):
-            for real in (httpx.HTTPTransport.__new__(httpx.HTTPTransport), object(), None):
+            for real in (httpx.HTTPTransport.__new__(httpx.HTTPTransport), object()):
                 text = refused(seal=seal, gate=g, http=real)
-                assert text == "real-network transports are disabled until the PostgreSQL gate exists"
+                assert text == "real-network transports are disabled without the PostgreSQL gate"
+            if seal is not good or g is not gate:
+                refused(seal=seal, gate=g, http=None)
 
 
 def test_a_malformed_seal_or_a_misbehaving_gate_gets_the_fixed_refusal_never_a_raw_error():
