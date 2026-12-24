@@ -6,6 +6,7 @@ page once, stores it through the fenced writer and then RE-READS storage. A slot
 re-read finds a candle for it. Nothing is invented, and a short, empty or truncated page is never read as "the exchange
 has no such candle": absence is not recorded here, so those slots stay missing and are planned again next time.
 
+`run_backfill_on` uses a client the caller opened (the gated session of D-038). `run_backfill` is
 OFFLINE. As in D-019 and the multi-series pass the caller gives a plain synchronous reply function and the transport is
 built here over `httpx.MockTransport`: no real network is reachable. Provider restrictions (429, 418, 451, gate) stop
 the pass and no later request is sent.
@@ -23,6 +24,7 @@ Page failures are NOT counted there: old history failing must not make the live 
 import inspect
 import logging
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -55,7 +57,7 @@ from tradeplat.market_data.providers.base import (
     ProviderGateUnavailable,
     RateLimited,
 )
-from tradeplat.market_data.providers.binance.adapter import BinanceSpotAdapter, make_transport
+from tradeplat.market_data.providers.binance.adapter import BinanceSpotAdapter, JsonGetter, make_transport
 from tradeplat.market_data.repository import Series, StoreResult, stored_gaps, sync_error_text
 from tradeplat.market_data.trusted_clock import ClockRefusal, TrustedNow, trusted_now
 from tradeplat.market_data.validation import Gap, normalize_batch
@@ -151,6 +153,41 @@ def run_backfill(
 ) -> BackfillOutcome:
     if not inspect.isfunction(replies) or inspect.iscoroutinefunction(replies):
         raise TypeError("replies must be a plain synchronous function from httpx.Request to httpx.Response")
+
+    def offline() -> AbstractContextManager[JsonGetter]:
+        return make_transport(http_transport=httpx.MockTransport(replies), sleep=lambda _seconds: None)
+
+    return _run(engine, lease, offline, series, target_start_ms, target_end_ms, local_ms, previous, max_requests)
+
+
+def run_backfill_on(
+    engine: Engine,
+    lease: Lease,
+    http: JsonGetter,
+    series: Series,
+    *,
+    target_start_ms: int,
+    target_end_ms: int,
+    local_ms: Callable[[], int],
+    previous: TrustedNow | None = None,
+    max_requests: int = DEFAULT_MAX_REQUESTS,
+) -> BackfillOutcome:
+    """The same pass over a client the caller owns (D-038: the gated session). The caller closes it."""
+    return _run(engine, lease, lambda: nullcontext(http), series, target_start_ms, target_end_ms, local_ms, previous,
+                max_requests)
+
+
+def _run(
+    engine: Engine,
+    lease: Lease,
+    open_http: Callable[[], AbstractContextManager[JsonGetter]],
+    series: Series,
+    target_start_ms: int,
+    target_end_ms: int,
+    local_ms: Callable[[], int],
+    previous: TrustedNow | None,
+    max_requests: int,
+) -> BackfillOutcome:
     plan_backfill(series, target_start_ms, target_end_ms, [], max_requests=max_requests)  # validates, no I/O
     exchange, symbol, timeframe = series
     if exchange is not Exchange.BINANCE or symbol not in ALLOWED_SYMBOLS:
@@ -162,7 +199,7 @@ def run_backfill(
     history = previous
     stop: _Stop | None = None
     try:
-        with make_transport(http_transport=httpx.MockTransport(replies), sleep=lambda _seconds: None) as http:
+        with open_http() as http:
             adapter = BinanceSpotAdapter(http, local_ms=local_ms)
             renew(engine, lease)
             offset = adapter.server_time()

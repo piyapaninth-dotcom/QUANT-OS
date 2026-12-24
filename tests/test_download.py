@@ -1,0 +1,48 @@
+"""The download runner, offline: a fake Binance behind a MockTransport."""
+import io
+
+import httpx
+
+from tradeplat.core.timeframes import Timeframe
+from tradeplat.db import make_sessionmaker
+from tradeplat.market_data.download import MIN_CANDLES, download, target
+from tradeplat.market_data.providers.binance.adapter import make_transport
+
+NOW = 1_797_000_000_000
+
+
+def fake(request):
+    if request.url.path.endswith("/time"):
+        return httpx.Response(200, json={"serverTime": NOW})
+    q = request.url.params
+    step = Timeframe(q["interval"]).duration_ms
+    start, end, limit = int(q["startTime"]), int(q["endTime"]), int(q["limit"])
+    rows = [[t, "10", "12", "9", "11", "5", t + step - 1, "55", 3, "2", "22", "0"]
+            for t in range(start, end + 1, step)][:limit]
+    return httpx.Response(200, json=rows)
+
+
+def test_every_series_is_filled_and_a_second_run_fetches_nothing(postgres_db):  # the lease needs PostgreSQL
+    engine = make_sessionmaker(postgres_db).kw["bind"]
+    asked = []
+
+    def counting(request):
+        asked.append(request.url.path)
+        return fake(request)
+
+    with make_transport(http_transport=httpx.MockTransport(counting)) as http:
+        out = io.StringIO()
+        assert download(engine, http, 1, out, local_ms=lambda: NOW), out.getvalue()
+        assert out.getvalue().count("COMPLETE") == 16
+        first = sum(p.endswith("/klines") for p in asked)
+        asked.clear()
+        assert download(engine, http, 1, io.StringIO(), local_ms=lambda: NOW)
+        assert first > 0 and not [p for p in asked if p.endswith("/klines")]
+    engine.dispose()
+
+
+def test_the_target_is_aligned_closed_and_never_tiny():
+    for tf in Timeframe:
+        start, end = target(tf, NOW, 1)
+        assert tf.is_aligned(start) and tf.is_aligned(end) and end + tf.duration_ms <= NOW
+        assert (end - start) // tf.duration_ms + 1 >= MIN_CANDLES

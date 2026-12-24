@@ -582,6 +582,7 @@ def test_only_the_models_file_mentions_the_new_tables_among_production_modules()
     needles = ("network_authorization", "network_deployment", "network_policy_snapshot", "NetworkAuthorizationRow",
                "NetworkDeploymentRow", "NetworkPolicySnapshotRow", "NetworkAuthorizationEventRow")
     allowed = {  # production module -> the table names it may use (C8e-3b policy, C8e-3c deployment repository)
+        "network_cli.py": ("network_authorization", "network_deployment"),  # D-038: module imports only, no rows
         "network_policy_repository.py": ("network_policy_snapshot", "NetworkPolicySnapshotRow"),
         "network_deployment_repository.py": ("network_deployment", "NetworkDeploymentRow"),
         "network_authorization_repository.py": (  # C8e-4c activation writer: reads the facts, inserts one epoch

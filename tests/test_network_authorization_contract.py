@@ -456,6 +456,7 @@ def test_only_the_repositories_and_their_shared_helper_import_the_pure_contract(
                    if p != SOURCE and "network_authorization_contract" in p.read_text(encoding="utf-8"))
     assert users == ["tradeplat/market_data/_network_repository_txn.py",
                      "tradeplat/market_data/network_authorization_repository.py",
+                     "tradeplat/market_data/network_cli.py",  # D-038: the operator's on/off commands
                      "tradeplat/market_data/network_deployment_repository.py",
                      "tradeplat/market_data/network_permission_contract.py",  # C8e-5b: pure composition, no I/O
                      "tradeplat/market_data/network_policy_repository.py",
