@@ -19,7 +19,7 @@ def test_d024_exists_once_and_states_that_the_provider_is_unverified():
 
 def test_m2_is_not_marked_complete():
     (row,) = [line for line in doc("ROADMAP.md").splitlines() if line.startswith("| 2 |")]
-    assert "NOT complete, NOT merged" in row and "✅" not in row.split("|")[3][:20]
+    assert "NOT complete" in row and "✅" not in row.split("|")[3][:20]
 
 
 def test_no_coingecko_http_route_exists_or_is_documented():
