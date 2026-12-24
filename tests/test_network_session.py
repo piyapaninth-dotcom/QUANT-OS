@@ -451,7 +451,7 @@ def code_of(path: Path) -> str:
 
 def test_no_production_module_imports_the_session_or_calls_the_builder():
     for p in PROD.rglob("*.py"):
-        if p == SOURCE:
+        if p == SOURCE or p.name == "network_binance.py":  # D-038: the one caller of the sealed builder
             continue
         text = p.read_text(encoding="utf-8")
         assert "network_session" not in text.replace("network_session_state", ""), p

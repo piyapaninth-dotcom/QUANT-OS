@@ -1,10 +1,10 @@
 """A scoped session that owns one permission gate and one HTTP client (M2-C8f-C-C-C-B and -C-C-C-C-B).
 
-What exists: a private builder, an exact agreement check between the compiled policy, the code allowlists and the
-explicit HTTP policy, ownership of exactly one gate and one client, a one-request-at-a-time `get_json`, a one-shot
-cleanup, and a context manager. What does not exist, by design: any way to build a client that can reach the network
-(only a mock transport is accepted, and the client refuses every other transport on its own as well), and any way to
-hand the caller the gate, the client, the seal, the engine or a flag.
+What exists: two private builders (offline mock, and the sealed real one of D-038), an exact agreement check between
+the compiled policy, the code allowlists and the explicit HTTP policy, ownership of exactly one gate and one client, a
+one-request-at-a-time `get_json`, a one-shot cleanup, and a context manager. What does not exist, by design: any way
+to pass in a transport that can reach the network, and any way to hand the caller the gate, the client, the seal, the
+engine or a flag.
 
 Requests. `get_json` has the client's own signature and return type. The state lock is held only around one pure
 transition, never around the client, the gate, the database or a log call. A second request (from another thread, or
@@ -235,16 +235,29 @@ class NetworkSession:
         self.close()  # returns None: nothing is swallowed
 
 
+def _open_sealed_session(config: FactoryConfig, engine: Engine, *, http_policy: HttpPolicy, endpoints: Weights,
+                         code_hosts: Collection[str], code_endpoints: Collection[str]) -> NetworkSession:
+    """The real-network builder (D-038): no transport can be passed in; the client builds its own behind the seal.
+    Its one caller is network_binance. Building sends nothing; the gate checks the database on every request."""
+    return _build(config, engine, http_policy, endpoints, None, code_hosts, code_endpoints)
+
+
 def _open_mock_session(config: FactoryConfig, engine: Engine, *, http_policy: HttpPolicy,
                        endpoints: Weights, mock_transport: Any,
                        code_hosts: Collection[str], code_endpoints: Collection[str]) -> NetworkSession:
-    """The only builder, and offline only: the transport must be an httpx.MockTransport. No production module may call
-    it (a scan keeps that list empty). Every input is checked before the gate exists; nothing here touches the database,
-    and no marker exists until a request is first checked (which this slice cannot do)."""
-    if not isinstance(http_policy, HttpPolicy):
-        raise SessionConfigError("an explicit HttpPolicy is required")
+    """The offline builder: the transport must be an httpx.MockTransport. No production module may call it (a scan
+    keeps that list empty)."""
     if not isinstance(mock_transport, httpx.MockTransport):
         raise SessionConfigError("only an offline mock transport is accepted")
+    return _build(config, engine, http_policy, endpoints, mock_transport, code_hosts, code_endpoints)
+
+
+def _build(config: FactoryConfig, engine: Engine, http_policy: HttpPolicy, endpoints: Weights,
+           transport_override: Any, code_hosts: Collection[str], code_endpoints: Collection[str]) -> NetworkSession:
+    """Every input is checked before the gate exists; nothing here touches the database, and no marker exists until a
+    request is first checked."""
+    if not isinstance(http_policy, HttpPolicy):
+        raise SessionConfigError("an explicit HttpPolicy is required")
     if not isinstance(endpoints, Mapping) or not endpoints:
         raise SessionConfigError("the endpoint weights must be a non-empty mapping")
     binding = bind_policy(config, code_hosts, code_endpoints)  # capability, policy, host and endpoint agreement
@@ -253,5 +266,5 @@ def _open_mock_session(config: FactoryConfig, engine: Engine, *, http_policy: Ht
                                  deadline_s=http_policy.deadline_s)  # no I/O here; the deadline is the client's
     seal = _mint_binding_seal(gate, binding, http_policy)
     transport = Transport(f"https://{binding.host}", allowed_hosts=frozenset({binding.host}), endpoints=weights,
-                          policy=http_policy, http_transport=mock_transport, gate=gate, _binding_seal=seal)
+                          policy=http_policy, http_transport=transport_override, gate=gate, _binding_seal=seal)
     return NetworkSession(_BUILD, gate, transport)
