@@ -8,6 +8,7 @@ from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
 os.environ["APP_ENV"] = "test"
+os.environ["PGTZ"] = "UTC"  # some tests read raw timestamps and expect UTC, as on the CI server
 
 from tests.pg_guard import UnsafeTestDatabase, validate_test_postgres_url  # noqa: E402
 from tradeplat.core.config import ROOT, load_risk_config  # noqa: E402

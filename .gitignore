@@ -33,3 +33,4 @@ node_modules/
 *.swp
 .DS_Store
 Thumbs.db
+deployment_id.local

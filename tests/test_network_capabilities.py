@@ -409,6 +409,7 @@ def test_only_the_pure_authorization_contract_uses_the_contract() -> None:
                      "tradeplat/market_data/network_authorization_contract.py",
                      "tradeplat/market_data/network_authorization_repository.py",  # C8e-4c: types and readiness only
                      "tradeplat/market_data/network_binance.py",  # D-038: the one compiled policy
+                     "tradeplat/market_data/network_cli.py",  # D-038: the operator's on/off commands
                      "tradeplat/market_data/network_deployment_repository.py",  # MAX_INT and ContractError only
                      "tradeplat/market_data/network_factory.py",  # C8f-B-B: disabled foundation, validation only
                      "tradeplat/market_data/network_permission_contract.py",  # C8e-5b: pure composition
