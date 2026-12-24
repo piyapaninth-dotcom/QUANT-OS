@@ -431,4 +431,4 @@ def test_the_module_cannot_reach_a_real_network_has_no_loop_and_nothing_else_run
     importer = re.compile(r"market_data(\.| import )backfill\b(?!_)")
     users = [p.name for p in Path(ROOT, "tradeplat").rglob("*.py")
              if importer.search(p.read_text(encoding="utf-8")) and p.name != "backfill.py"]
-    assert users == ["download.py", "stream_integration.py"]  # M2-C7d and the D-038 runner
+    assert sorted(users) == ["download.py", "stream_integration.py"]  # M2-C7d and the D-038 runner
