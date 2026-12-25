@@ -1,5 +1,6 @@
 """The download runner, offline: a fake Binance behind a MockTransport."""
 import io
+import json
 
 import httpx
 
@@ -12,10 +13,24 @@ from tradeplat.market_data.providers.binance.adapter import make_transport
 NOW = 1_797_000_000_000
 
 
+def rules(name):
+    return {"symbol": name, "status": "TRADING", "isSpotTradingAllowed": True, "baseAsset": name[:3],
+            "quoteAsset": "USDT", "filters": [
+                {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "100"},
+                {"filterType": "NOTIONAL", "minNotional": "5"}]}
+
+
 def fake(request):
     if request.url.path.endswith("/time"):
         return httpx.Response(200, json={"serverTime": NOW})
     q = request.url.params
+    if request.url.path.endswith("/exchangeInfo"):
+        return httpx.Response(200, json={"symbols": [rules(n) for n in json.loads(q["symbols"])]})
+    if request.url.path.endswith("/ticker/24hr"):
+        numbers = ("lastPrice", "bidPrice", "askPrice", "volume", "quoteVolume", "priceChangePercent")
+        return httpx.Response(200, json=[{"symbol": n, "closeTime": NOW, **dict.fromkeys(numbers, "1")}
+                                         for n in json.loads(q["symbols"])])
     step = Timeframe(q["interval"]).duration_ms
     start, end, limit = int(q["startTime"]), int(q["endTime"]), int(q["limit"])
     rows = [[t, "10", "12", "9", "11", "5", t + step - 1, "55", 3, "2", "22", "0"]
@@ -36,6 +51,8 @@ def test_every_series_is_filled_and_a_second_run_fetches_nothing(postgres_db, tm
         assert download(engine, http, 1, out, local_ms=lambda: NOW, clock_path=tmp_path / "c"), out.getvalue()
         assert ClockFileTime(tmp_path / "c", local_ms=lambda: NOW)() == NOW
         assert out.getvalue().count("COMPLETE") == 16
+        assert "rules: MetadataResult(inserted=2" in out.getvalue()
+        assert "tickers: MetadataResult(inserted=2" in out.getvalue()
         first = sum(p.endswith("/klines") for p in asked)
         asked.clear()
         assert download(engine, http, 1, io.StringIO(), local_ms=lambda: NOW)
