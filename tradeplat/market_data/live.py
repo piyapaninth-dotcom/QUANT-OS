@@ -42,6 +42,7 @@ from tradeplat.market_data.network_session import StreamPermit
 from tradeplat.market_data.providers.base import (
     GateOutcome,
     ProviderError,
+    ProviderUnavailable,
     RestrictionKind,
     classify_retry_after,
 )
@@ -130,10 +131,17 @@ class _Runtime:
             self.permit.check()
             self.next_check = now + PERMIT_EVERY_S
         if now >= self.next_clock:
-            self.offset = self.adapter.server_time()
+            self.next_clock = now + CLOCK_EVERY_S
+            try:
+                self.offset = self.adapter.server_time()
+            except (ProviderUnavailable, ClockMeasurementRejected) as exc:
+                if self.offset is None:
+                    raise
+                # keep the old measurement: it expires by itself, and reconnecting has its own limit
+                self.say(f"clock check failed ({type(exc).__name__}); trying again")
+                return
             if self.clock_path is not None:
                 clock_file.save(self.offset, self.clock_path)
-            self.next_clock = now + CLOCK_EVERY_S
 
     def trusted(self) -> TrustedNow | ClockRefusal:
         got = trusted_now(self.local_ms(), self.offset, self.history)
