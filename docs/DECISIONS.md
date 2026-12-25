@@ -708,3 +708,11 @@ Limits: a clock moved backwards across an API restart, or a clock stepped by han
 
 **First real run (2026-12-25, PostgreSQL 19).** About 4 minutes with `--days 1`: all 16 series reconciled on connect, closed candles announced by the stream were fetched and stored, one deliberate client-side close was followed by a reconnect after 1 s and a second reconciliation, 1,668 messages, `/health` read 16 of 16 FRESH afterwards, then both accesses revoked. Not exercised for real: a network outage, the 24-hour disconnect, a server shutdown notice, a restriction.
 
+## D-041: market details are fetched by the download command
+
+`download` ends by fetching symbol rules and 24h tickers for BTCUSDT and ETHUSDT and storing them with the
+existing fenced writers. It runs after the candles so that a recorded provider restriction has already stopped the
+run. It uses the same REST permission and endpoints (D-038); nothing new is allowed. Tickers are a snapshot from
+the last run (`/api/v1/markets` reports `NOT_EVALUATED` freshness); the live stream does not refresh them.
+First real run 2026-12-26: 2 rule rows and 2 tickers stored, `/api/v1/markets` showed both, access revoked after.
+CoinGecko market cap and the order book are not fetched.

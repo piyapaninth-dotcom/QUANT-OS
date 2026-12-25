@@ -1,4 +1,4 @@
-"""Fetch and store recent BTC and ETH candles from Binance public data:  python -m tradeplat.market_data.download
+"""Fetch and store recent BTC/ETH candles, rules and tickers:  python -m tradeplat.market_data.download
 
 Needs PostgreSQL and access switched on (network_cli allow). Every request is checked against the database. Only
 missing candles are fetched, so running it again repairs gaps. One run, then it exits; nothing repeats it.
@@ -25,7 +25,16 @@ from tradeplat.market_data.closure import (
     exchange_now_ms,
     latest_closed_open_ms,
 )
-from tradeplat.market_data.lease import AcquireRefusal, acquire, release
+from tradeplat.market_data.lease import (
+    AcquireRefusal,
+    Lease,
+    MetadataRefused,
+    acquire,
+    release,
+    renew,
+    store_symbols_fenced,
+    store_tickers_fenced,
+)
 from tradeplat.market_data.models import Exchange
 from tradeplat.market_data.network_binance import open_binance_session
 from tradeplat.market_data.network_cli import read_identity
@@ -46,6 +55,21 @@ def target(timeframe: Timeframe, now_ms: int, days: int) -> tuple[int, int]:
         raise ValueError("no closed candle at this time")
     count = max(days * DAY_MS // timeframe.duration_ms, MIN_CANDLES)
     return end - (count - 1) * timeframe.duration_ms, end
+
+
+def _store_details(engine: Engine, lease: Lease, adapter: BinanceSpotAdapter, out: TextIO) -> bool:
+    """Trading rules and 24h tickers, for /api/v1/markets. False if any symbol's rules could not be stored."""
+    rules = adapter.symbols(ALLOWED_SYMBOLS)
+    for bad in rules.rejected:
+        print(f"{bad.symbol} rules rejected: {bad.reason}", file=out)
+    try:
+        if rules.symbols:
+            print(f"rules: {store_symbols_fenced(engine, lease, rules.symbols)}", file=out)
+        print(f"tickers: {store_tickers_fenced(engine, lease, adapter.tickers(ALLOWED_SYMBOLS))}", file=out)
+    except MetadataRefused as exc:
+        print(f"refused: {exc}", file=out)
+        return False
+    return not rules.rejected
 
 
 def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
@@ -79,7 +103,8 @@ def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
                 if got.status is BackfillStatus.PROVIDER_RESTRICTED:
                     print(f"stopped: {got.provider_restriction}", file=out)
                     return False
-        return complete
+        # last, so a recorded provider restriction has already stopped the run above
+        return _store_details(engine, renew(engine, lease), BinanceSpotAdapter(http), out) and complete
     except (ProviderError, ClockMeasurementRejected) as exc:
         print(f"refused: {type(exc).__name__}: {exc}", file=out)
         return False
@@ -89,7 +114,7 @@ def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tradeplat.market_data.download",
-                                     description="Download recent BTC and ETH candles from Binance public data.")
+                                     description="Download BTC/ETH candles and market details (Binance public data).")
     parser.add_argument("--days", type=int, default=7, choices=range(1, MAX_DAYS + 1), metavar=f"1..{MAX_DAYS}")
     args = parser.parse_args(argv)
     engine = make_sessionmaker(Settings().database_url).kw["bind"]
