@@ -6,11 +6,15 @@ import warnings
 
 import httpx
 import pytest
+from sqlalchemy import text
+from websockets.exceptions import ConnectionClosedError
 from websockets.sync.server import serve
 
 from tests.test_download import NOW, fake
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import make_sessionmaker
+from tradeplat.market_data import live as live_module
+from tradeplat.market_data.lease import LeaseLost
 from tradeplat.market_data.live import live, stream_name
 from tradeplat.market_data.network_binance import (
     WS_HOST,
@@ -80,16 +84,18 @@ def message(symbol, timeframe, opened, closed=True):
                        "data": {"e": "kline", "E": opened + timeframe.duration_ms, "s": symbol, "k": kline}})
 
 
-def run(postgres_db, permit, clock, seconds, handler=fake):
+def run(postgres_db, permit, clock, seconds, handler=fake, down=lambda: False):
     engine = make_sessionmaker(postgres_db).kw["bind"]
     out = io.StringIO()
 
     def rest(request):
+        if down():
+            raise httpx.ConnectError("no network", request=request)
         if request.url.path.endswith("/time"):
             return httpx.Response(200, json={"serverTime": clock.ms()})
         return handler(request)
 
-    with make_transport(http_transport=httpx.MockTransport(rest)) as http:
+    with make_transport(http_transport=httpx.MockTransport(rest), clock=clock, sleep=clock.sleep) as http:
         ended = live(engine, http, permit, 1, out, local_ms=clock.ms, monotonic=clock, sleep=clock.sleep,
                      keep_running=lambda: clock.s < seconds)
     engine.dispose()
@@ -127,6 +133,70 @@ def test_a_dropped_connection_is_reconnected_and_reconciled_again(postgres_db):
     assert ended, out
     assert len(permit.queries) == 2 and first.closed and "disconnected (OSError)" in out
     assert out.count("connected: checking") == 2
+
+
+class Outage(Permit):
+    """Connections are refused until `until` on the fake clock."""
+
+    def __init__(self, conns, clock, until):
+        super().__init__(conns)
+        self.clock, self.until = clock, until
+
+    def connect(self, query):
+        if self.queries and self.clock.s < self.until:
+            self.check()
+            raise OSError("no network")
+        return super().connect(query)
+
+
+def cut_at(clock, seconds):
+    """A connection Binance (or the network) closes once the fake clock passes `seconds`."""
+    conn = Conn(clock)
+    original = conn.recv
+
+    def recv(timeout):
+        if clock.s >= seconds:
+            raise ConnectionClosedError(None, None)
+        return original(timeout)
+
+    conn.recv = recv
+    return conn
+
+
+def test_a_network_outage_over_several_candles_leaves_no_gap(postgres_db):
+    clock = Time()
+    permit = Outage([cut_at(clock, 10), Conn(clock)], clock, until=300)
+    ended, out = run(postgres_db, permit, clock, 450, down=lambda: 10 <= clock.s < 300)
+    assert ended, out
+    assert "clock check failed" in out and out.count("connected: checking") == 2
+    engine = make_sessionmaker(postgres_db).kw["bind"]
+    with engine.connect() as c:
+        low, high, count = c.execute(text(
+            "select min(open_time_ms), max(open_time_ms), count(*) from candles "
+            "where symbol = 'BTCUSDT' and timeframe = '1m'")).one()
+    engine.dispose()
+    assert high >= NOW + 240_000 and (high - low) // 60_000 + 1 == count
+
+
+def test_an_outage_that_does_not_end_gives_up(postgres_db):
+    clock = Time()
+    permit = Outage([cut_at(clock, 10)], clock, until=1e9)
+    ended, out = run(postgres_db, permit, clock, 5_000, down=lambda: clock.s >= 10)
+    assert not ended and "gave up reconnecting" in out and clock.s < 900, out
+
+
+def test_a_lost_lease_stops_the_stream(postgres_db, monkeypatch):
+    clock = Time()
+    conn = Conn(clock)
+
+    def lost(engine, lease):
+        if clock.s > 5:
+            raise LeaseLost("taken over")
+        return lease
+
+    monkeypatch.setattr(live_module, "renew", lost)
+    ended, out = run(postgres_db, Permit([conn]), clock, 1_000)
+    assert not ended and "LeaseLost" in out and conn.closed, out
 
 
 def test_a_server_shutdown_notice_reconnects(postgres_db):

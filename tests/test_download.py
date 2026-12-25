@@ -3,6 +3,7 @@ import io
 import json
 
 import httpx
+import pytest
 
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import make_sessionmaker
@@ -49,7 +50,8 @@ def test_every_series_is_filled_and_a_second_run_fetches_nothing(postgres_db, tm
     with make_transport(http_transport=httpx.MockTransport(counting)) as http:
         out = io.StringIO()
         assert download(engine, http, 1, out, local_ms=lambda: NOW, clock_path=tmp_path / "c"), out.getvalue()
-        assert ClockFileTime(tmp_path / "c", local_ms=lambda: NOW)() == NOW
+        mono = json.loads((tmp_path / "c").read_text())["mono_ms"]
+        assert ClockFileTime(tmp_path / "c", local_ms=lambda: NOW, mono_ms=lambda: mono)() == NOW
         assert out.getvalue().count("COMPLETE") == 16
         assert "rules: MetadataResult(inserted=2" in out.getvalue()
         assert "tickers: MetadataResult(inserted=2" in out.getvalue()
@@ -57,6 +59,23 @@ def test_every_series_is_filled_and_a_second_run_fetches_nothing(postgres_db, tm
         asked.clear()
         assert download(engine, http, 1, io.StringIO(), local_ms=lambda: NOW)
         assert first > 0 and not [p for p in asked if p.endswith("/klines")]
+    engine.dispose()
+
+
+@pytest.mark.parametrize(("broken", "status"), [("/klines", 451), ("/ticker/24hr", 500)])
+def test_a_failed_reply_is_never_reported_as_complete(postgres_db, broken, status):
+    engine = make_sessionmaker(postgres_db).kw["bind"]
+    asked = []
+
+    def handler(request):
+        asked.append(request.url.path)
+        return httpx.Response(status) if request.url.path.endswith(broken) else fake(request)
+
+    with make_transport(http_transport=httpx.MockTransport(handler), sleep=lambda _: None) as http:
+        out = io.StringIO()
+        assert not download(engine, http, 1, out, local_ms=lambda: NOW), out.getvalue()
+    if broken == "/klines":  # a restriction stops the run before any market detail is asked for
+        assert not [p for p in asked if p.endswith(("/exchangeInfo", "/ticker/24hr"))]
     engine.dispose()
 
 

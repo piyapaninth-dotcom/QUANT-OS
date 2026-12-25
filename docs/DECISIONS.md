@@ -716,3 +716,17 @@ run. It uses the same REST permission and endpoints (D-038); nothing new is allo
 the last run (`/api/v1/markets` reports `NOT_EVALUATED` freshness); the live stream does not refresh them.
 First real run 2026-12-26: 2 rule rows and 2 tickers stored, `/api/v1/markets` showed both, access revoked after.
 CoinGecko market cap and the order book are not fetched.
+
+## D-042: fixes from the M2 closure review (changes D-039 and D-040)
+
+* **Stream and outages.** A failed or slow 20-second clock check used to stop the stream for good, so a network
+  blip never reached the reconnect logic. After the first measurement such a failure is now logged and retried;
+  the old measurement expires after 10 minutes and the reconnect limit still ends a dead connection (about
+  6 minutes of outage). A restriction or lost permission still stops at once.
+* **Changed computer clock.** The clock file now also saves the system monotonic clock. If wall time and
+  monotonic time disagree by more than 2 s about the measurement's age (clock moved either way, or a restart),
+  `/health` has no trusted time until the next measurement. A sleeping computer may trigger this (safe side).
+* **Limits.** The stream repairs only its `--days` window; after a longer stop run `download --days`. The check
+  above protects `/health` only: inside a running download or stream a clock jumped forward between two
+  measurements (up to 20 s for the stream) is not detected. Real long outages and Binance's 24-hour
+  disconnect are covered by local tests only.
