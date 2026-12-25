@@ -63,4 +63,4 @@ The CoinGecko-style adapter in `tradeplat/market_data/providers/coingecko/` is a
 
 ## Stream recovery is not part of the HTTP API (D-034)
 
-Stream recovery is an internal offline library (`stream_messages.py`, `stream_recovery.py`, `stream_integration.py`). There is no public WebSocket endpoint, no real WebSocket client, no automatic stream subscription and no streaming or live-subscription API. `/health` freshness stays UNKNOWN without a trusted-time supplier. `/api/v1/candles` serves stored REST-authoritative candles and `/api/v1/markets` stays read-only. Existing contracts are unchanged.
+There is no public WebSocket endpoint and no streaming or live-subscription API. `python -m tradeplat.market_data.live` is a command-line client of Binance's public stream (D-040). The served API takes trusted time from the last clock measurement saved by the download or the live command (D-039); without a recent one `/health` freshness stays UNKNOWN. `/api/v1/candles` serves stored REST-authoritative candles and `/api/v1/markets` stays read-only. Existing contracts are unchanged.

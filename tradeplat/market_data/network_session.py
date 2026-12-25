@@ -52,7 +52,13 @@ from tradeplat.market_data.network_session_state import (
     new_state,
     request_close,
 )
-from tradeplat.market_data.providers.base import GateOutcome, ProviderError, ProviderGateUnavailable
+from tradeplat.market_data.providers.base import (
+    GateOutcome,
+    ProviderError,
+    ProviderGateUnavailable,
+    RestrictionKind,
+    RetryAfter,
+)
 from tradeplat.market_data.providers.http import HttpPolicy, JsonResponse, Transport
 
 if TYPE_CHECKING:  # the engine is only handed to the gate; nothing here imports a database library when it runs
@@ -268,3 +274,38 @@ def _build(config: FactoryConfig, engine: Engine, http_policy: HttpPolicy, endpo
     transport = Transport(f"https://{binding.host}", allowed_hosts=frozenset({binding.host}), endpoints=weights,
                           policy=http_policy, http_transport=transport_override, gate=gate, _binding_seal=seal)
     return NetworkSession(_BUILD, gate, transport)
+
+
+# --- the notification stream (D-040) ---
+
+STREAM_DEADLINE_S = 30.0  # the marker then lives 60 s; the holder must call check() more often than that
+
+
+class StreamPermit:
+    """Permission for one notification stream: the same database gate, asked before every connection and again and
+    again while it is open. A revocation or a restriction raises from check(), and the caller must disconnect."""
+
+    def __init__(self, gate: CapabilityRequestGate, host: str, path: str, dial: Callable[[str], Any]) -> None:
+        self._gate, self._host, self._path, self._dial = gate, host, path, dial
+
+    def check(self) -> None:
+        self._gate.check(self._path)
+
+    def connect(self, query: str) -> Any:
+        self.check()  # before any DNS lookup or socket
+        return self._dial(f"wss://{self._host}{self._path}?{query}")
+
+    def record(self, kind: RestrictionKind, http_status: int, retry_after: RetryAfter) -> None:
+        self._gate.record(kind, http_status, retry_after)
+
+    def finish(self, outcome: GateOutcome) -> None:
+        self._gate.finish(outcome)
+
+
+def _open_stream_permit(config: FactoryConfig, engine: Engine, *, path: str, dial: Callable[[str], Any],
+                        code_hosts: Collection[str], code_endpoints: Collection[str]) -> StreamPermit:
+    """Its one caller is network_binance. Building touches neither the database nor the network."""
+    binding = bind_policy(config, code_hosts, code_endpoints)
+    gate = CapabilityRequestGate(engine, config.capability, config.policy, config.expected_deployment,
+                                 deadline_s=STREAM_DEADLINE_S)
+    return StreamPermit(gate, binding.host, path, dial)

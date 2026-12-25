@@ -18,7 +18,7 @@ from tradeplat.market_data import backfill as bf
 from tradeplat.market_data.backfill import BackfillOutcome, BackfillStatus
 from tradeplat.market_data.backfill_plan import InvalidBackfillInput
 from tradeplat.market_data.models import Exchange
-from tradeplat.market_data.stream_integration import _result, run_script
+from tradeplat.market_data.stream_integration import backfill_result, run_script
 from tradeplat.market_data.stream_recovery import (
     BackfillResult,
     Connected,
@@ -151,7 +151,7 @@ def outcome(**over):
 
 def test_a_result_is_verified_only_when_every_piece_of_evidence_is_present():
     series = (Exchange.BINANCE, "BTCUSDT", H1)
-    result, proven = _result(1, WINDOW, S - 2_000, outcome(), series)
+    result, proven = backfill_result(1, WINDOW, S - 2_000, outcome(), series)
     assert proven and result.failure is None and result.storage_reread and result.verified_at_ms == S
     for over, failure in [({"remaining_missing": None}, "UNVERIFIED"), ({"remaining_missing": 1}, "UNVERIFIED"),
                           ({"deferred_slots": 1}, "UNVERIFIED"), ({"clock_history": None}, "UNVERIFIED"),
@@ -160,9 +160,9 @@ def test_a_result_is_verified_only_when_every_piece_of_evidence_is_present():
                           ({"status": BackfillStatus.PARTIAL}, "PARTIAL"),
                           ({"status": BackfillStatus.NO_DATA}, "NO_DATA"),
                           ({"status": BackfillStatus.DATABASE_FAILED}, "DATABASE_FAILED")]:
-        result, proven = _result(1, WINDOW, S - 2_000, outcome(**over), series)
+        result, proven = backfill_result(1, WINDOW, S - 2_000, outcome(**over), series)
         assert not proven and result.failure == failure, over
-    assert _result(1, WINDOW, S, outcome(remaining_missing=None), series)[0].storage_reread is False
+    assert backfill_result(1, WINDOW, S, outcome(remaining_missing=None), series)[0].storage_reread is False
 
 def test_a_partial_backfill_is_never_live_and_storage_decides_the_counts(db):
     report, _ = go(db, START, fake=Fake(lambda t: t not in want(2_960, 2_964)))
@@ -276,7 +276,8 @@ MODULE = ROOT / "tradeplat" / "market_data" / "stream_integration.py"
 
 def test_the_one_caller_of_the_executor_is_guarded_and_nothing_else_uses_it():
     others = [p for d in ("tradeplat", "scripts") for p in (ROOT / d).rglob("*.py") if p != MODULE]
-    assert others and not [p.name for p in others if "stream_integration" in p.read_text(encoding="utf-8")]
+    used = [p.name for p in others if "stream_integration" in p.read_text(encoding="utf-8")]
+    assert others and used == ["live.py"]  # D-040: it borrows the result builder
     source = MODULE.read_text(encoding="utf-8")
     tree = ast.parse(source)
     assert not [n for n in ast.walk(tree) if isinstance(n, ast.While | ast.AsyncFunctionDef | ast.Await)]
