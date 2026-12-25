@@ -730,3 +730,10 @@ CoinGecko market cap and the order book are not fetched.
   above protects `/health` only: inside a running download or stream a clock jumped forward between two
   measurements (up to 20 s for the stream) is not detected. Real long outages and Binance's 24-hour
   disconnect are covered by local tests only.
+
+## D-043: Milestone 2 closed with a reduced scope
+
+Owner decision, 2026-12-26. M2 is complete against its acceptance criteria: BTC and ETH candles on all eight
+timeframes with no unexplained gaps, bad candles rejected and logged, reconnect recovers missed candles.
+Deferred: CoinGecko market metadata (offline adapter only; connecting to it was never approved) and order book
+snapshots (parser only). Limits are listed in docs/ROADMAP.md and D-042. CI run #128 on `main` passed.

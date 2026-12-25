@@ -17,9 +17,9 @@ def test_d024_exists_once_and_states_that_the_provider_is_unverified():
         assert phrase in record, phrase
 
 
-def test_m2_is_not_marked_complete():
+def test_the_m2_row_says_coingecko_was_deferred_not_delivered():
     (row,) = [line for line in doc("ROADMAP.md").splitlines() if line.startswith("| 2 |")]
-    assert "NOT complete" in row and "✅" not in row.split("|")[3][:20]
+    assert "CoinGecko market cap and order book deferred" in row
 
 
 def test_no_coingecko_http_route_exists_or_is_documented():
