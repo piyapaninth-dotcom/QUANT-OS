@@ -5,6 +5,7 @@ import httpx
 
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import make_sessionmaker
+from tradeplat.market_data.clock_file import ClockFileTime
 from tradeplat.market_data.download import MIN_CANDLES, download, target
 from tradeplat.market_data.providers.binance.adapter import make_transport
 
@@ -22,7 +23,7 @@ def fake(request):
     return httpx.Response(200, json=rows)
 
 
-def test_every_series_is_filled_and_a_second_run_fetches_nothing(postgres_db):  # the lease needs PostgreSQL
+def test_every_series_is_filled_and_a_second_run_fetches_nothing(postgres_db, tmp_path):  # the lease needs PostgreSQL
     engine = make_sessionmaker(postgres_db).kw["bind"]
     asked = []
 
@@ -32,7 +33,8 @@ def test_every_series_is_filled_and_a_second_run_fetches_nothing(postgres_db):  
 
     with make_transport(http_transport=httpx.MockTransport(counting)) as http:
         out = io.StringIO()
-        assert download(engine, http, 1, out, local_ms=lambda: NOW), out.getvalue()
+        assert download(engine, http, 1, out, local_ms=lambda: NOW, clock_path=tmp_path / "c"), out.getvalue()
+        assert ClockFileTime(tmp_path / "c", local_ms=lambda: NOW)() == NOW
         assert out.getvalue().count("COMPLETE") == 16
         first = sum(p.endswith("/klines") for p in asked)
         asked.clear()

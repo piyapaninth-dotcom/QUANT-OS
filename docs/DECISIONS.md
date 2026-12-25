@@ -689,3 +689,9 @@ The owner allowed Binance **public** market data for M2 (read-only, no credentia
 **Download runner.** `python -m tradeplat.market_data.download --days N` (1..11, default 7) fills BTCUSDT and ETHUSDT on all eight timeframes through the gated session and the existing fenced backfill, one pass under the worker lease. Only missing candles are requested, so a rerun repairs gaps. It does not repeat by itself.
 
 **First real run (2026-12-24, PostgreSQL 19 on the owner's computer).** Access allowed for this run, then revoked. `download --days 7`: all 16 series COMPLETE, 26,748 rows, no duplicate keys, no OHLC or volume violations, no recorded issue and no provider restriction. A rerun about a minute later stored only the newly closed 1m and 5m candles. CI and this project's tests use PostgreSQL 16; the run used 19.
+
+## D-039: trusted time for /health comes from the last measurement, in a local file (2026-12-25)
+
+The process that talks to Binance (today the download) saves the clock offset it measured to `clock_offset.local` (ignored by git). The served API reads it as its trusted-time supplier; `/health` still contacts nothing and writes nothing. The existing closure rules decide trust, so after 10 minutes without a new measurement, or if this computer's clock moves backwards while the API runs, every series is UNKNOWN again. There is no local-clock fallback.
+
+Limits: a clock moved backwards across an API restart, or a clock stepped by hand within the 10 minutes, is not detected. A file instead of a table, so no migration; an API in a container does not see a file written outside it.
