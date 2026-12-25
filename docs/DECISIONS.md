@@ -706,3 +706,5 @@ Limits: a clock moved backwards across an API restart, or a clock stepped by han
 
 **Limits.** One thread: during a long catch-up, messages wait in the client's buffer. A computer asleep for over a minute ends the run. Offline tests use a scripted connection, so real reconnect behaviour is only as verified as the real runs recorded here.
 
+**First real run (2026-12-25, PostgreSQL 19).** About 4 minutes with `--days 1`: all 16 series reconciled on connect, closed candles announced by the stream were fetched and stored, one deliberate client-side close was followed by a reconnect after 1 s and a second reconciliation, 1,668 messages, `/health` read 16 of 16 FRESH afterwards, then both accesses revoked. Not exercised for real: a network outage, the 24-hour disconnect, a server shutdown notice, a restriction.
+

@@ -59,7 +59,7 @@ class _NoRedirect(reconnect):
 def _dial(url: str) -> ClientConnection:
     return _NoRedirect(url, proxy=None, compression=None, open_timeout=_OPEN_TIMEOUT_S,
                        close_timeout=5, max_size=WS_POLICY.max_body_bytes, max_queue=1_024,
-                       user_agent_header="tradeplat").connect()
+                       user_agent_header="tradeplat").__enter__()  # the caller closes it
 
 
 def open_binance_stream_permit(engine: Engine, deployment: DeploymentIdentity) -> StreamPermit:
