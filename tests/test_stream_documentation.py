@@ -34,9 +34,9 @@ def test_the_repaired_slot_attribution_limit_is_recorded():
     assert "not necessarily this pass's inserts" in text
 
 
-def test_m2_is_still_incomplete_and_the_runtime_is_pending():
+def test_m2_is_closed_with_its_deferrals_and_limits_stated():
     (row,) = [line for line in doc("ROADMAP.md").splitlines() if line.startswith("| 2 |")]
-    assert "NOT complete" in row  # the client exists since D-040
+    assert "CoinGecko market cap and order book deferred" in row and "tested locally only" in row
     assert "do not prove live WebSocket behaviour" in row
 
 
