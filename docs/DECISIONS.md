@@ -689,3 +689,20 @@ The owner allowed Binance **public** market data for M2 (read-only, no credentia
 **Download runner.** `python -m tradeplat.market_data.download --days N` (1..11, default 7) fills BTCUSDT and ETHUSDT on all eight timeframes through the gated session and the existing fenced backfill, one pass under the worker lease. Only missing candles are requested, so a rerun repairs gaps. It does not repeat by itself.
 
 **First real run (2026-12-24, PostgreSQL 19 on the owner's computer).** Access allowed for this run, then revoked. `download --days 7`: all 16 series COMPLETE, 26,748 rows, no duplicate keys, no OHLC or volume violations, no recorded issue and no provider restriction. A rerun about a minute later stored only the newly closed 1m and 5m candles. CI and this project's tests use PostgreSQL 16; the run used 19.
+
+## D-039: trusted time for /health comes from the last measurement, in a local file (2026-12-25)
+
+The process that talks to Binance (today the download) saves the clock offset it measured to `clock_offset.local` (ignored by git). The served API reads it as its trusted-time supplier; `/health` still contacts nothing and writes nothing. The existing closure rules decide trust, so after 10 minutes without a new measurement, or if this computer's clock moves backwards while the API runs, every series is UNKNOWN again. There is no local-clock fallback.
+
+Limits: a clock moved backwards across an API restart, or a clock stepped by hand within the 10 minutes, is not detected. A file instead of a table, so no migration; an API in a container does not see a file written outside it.
+
+## D-040: the live notification stream (2026-12-25)
+
+`python -m tradeplat.market_data.live` keeps BTCUSDT and ETHUSDT candles current from Binance's public combined kline stream (`wss://data-stream.binance.vision/stream`, 16 series). It reuses the D-034 state machine: a "closed" message only asks the fenced REST backfill to run, and every (re)connection reconciles all series. One new dependency: `websockets`.
+
+**Permission.** A separate capability (`binance_ws_notify`) with its own compiled policy, switched on by `network_cli allow --stream`; REST permission never authorizes it. The capability gate is asked before every dial and every 10 s while connected, so a revocation disconnects within about 10 s. No redirects, no proxy, messages over 4,096 bytes refused. A 429/418/451 handshake is recorded as a restriction.
+
+**Stops instead of guessing.** A lost permission, a REST restriction, a lost lease, an unknown commit, an untrusted clock at start or ten failed reconnections end the process; it does not restart itself. After a crash, the REST marker can refuse a new start for up to a minute.
+
+**Limits.** One thread: during a long catch-up, messages wait in the client's buffer. A computer asleep for over a minute ends the run. Offline tests use a scripted connection, so real reconnect behaviour is only as verified as the real runs recorded here.
+

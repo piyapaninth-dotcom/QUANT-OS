@@ -454,6 +454,8 @@ def test_no_production_module_imports_the_session_or_calls_the_builder():
         if p == SOURCE or p.name == "network_binance.py":  # D-038: the one caller of the sealed builder
             continue
         text = p.read_text(encoding="utf-8")
+        if p.name == "live.py":  # D-040: it names the permit's type, nothing else from that module
+            text = text.replace("from tradeplat.market_data.network_session import StreamPermit\n", "")
         assert "network_session" not in text.replace("network_session_state", ""), p
         assert "_open_mock_session" not in text, p
     for p in (ROOT / "scripts").rglob("*.py"):

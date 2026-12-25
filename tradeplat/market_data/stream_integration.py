@@ -79,7 +79,7 @@ class PassReport:
     incomplete: str | None  # why the pass ended with a request still outstanding
 
 
-def _result(request_id: int, window: tuple[int, int], chosen_at_ms: int, out: BackfillOutcome,
+def backfill_result(request_id: int, window: tuple[int, int], chosen_at_ms: int, out: BackfillOutcome,
             series: tuple[object, str, object]) -> tuple[BackfillResult, bool]:
     proven = (out.status is BackfillStatus.COMPLETE and out.target == window and out.series == series
               and out.remaining_missing == 0 and out.deferred_slots == 0 and out.clock_history is not None)
@@ -183,7 +183,7 @@ def run_script(
                 elif out.status is BackfillStatus.CLOCK_REFUSED:
                     event = ClockRefused(request.request_id)
                 else:
-                    event, reported = _result(request.request_id, window, chosen, out, series)
+                    event, reported = backfill_result(request.request_id, window, chosen, out, series)
             clock_refusals += isinstance(event, ClockRefused)
             record(request.request_id, window, out, reported, label)
             for late in (arrivals or {}).get(request.request_id, ()):  # delivered while it was outstanding

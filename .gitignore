@@ -34,3 +34,4 @@ node_modules/
 .DS_Store
 Thumbs.db
 deployment_id.local
+clock_offset.local*

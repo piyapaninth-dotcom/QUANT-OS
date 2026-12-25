@@ -25,6 +25,7 @@ from tradeplat.market_data.candle_api import (
     parse_query,
     read_candle_page,
 )
+from tradeplat.market_data.clock_file import ClockFileTime
 from tradeplat.market_data.health import TrustedTimeProvider, market_data_health, no_trusted_time, unchecked
 from tradeplat.market_data.markets_api import MarketsPage, parse_markets_query, read_markets_page
 from tradeplat.paper.journal import JournalError
@@ -233,4 +234,4 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     return app
 
 
-app = create_app()
+app = create_app(trusted_time=ClockFileTime())  # the served app; tests keep the no-time default

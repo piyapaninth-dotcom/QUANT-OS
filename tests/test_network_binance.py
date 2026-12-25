@@ -33,4 +33,4 @@ def test_without_postgresql_there_is_no_session(tmp_path):
 def test_only_the_download_runner_opens_it():
     users = [p.name for p in (ROOT / "tradeplat").rglob("*.py")
              if "open_binance_session" in p.read_text(encoding="utf-8")]
-    assert sorted(users) == ["download.py", "network_binance.py"]
+    assert sorted(users) == ["download.py", "live.py", "network_binance.py"]

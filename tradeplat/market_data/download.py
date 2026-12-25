@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TextIO
 
 from sqlalchemy import Engine
@@ -15,6 +16,7 @@ from sqlalchemy import Engine
 from tradeplat.core.config import Settings
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import make_sessionmaker
+from tradeplat.market_data import clock_file
 from tradeplat.market_data.backfill import ALLOWED_SYMBOLS, BackfillStatus, run_backfill_on
 from tradeplat.market_data.backfill_plan import HARD_MAX_REQUESTS
 from tradeplat.market_data.closure import (
@@ -47,7 +49,8 @@ def target(timeframe: Timeframe, now_ms: int, days: int) -> tuple[int, int]:
 
 
 def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
-             local_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> bool:
+             local_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+             clock_path: Path | None = None) -> bool:
     """One pass over every series. True only when every series is complete."""
     lease = acquire(engine, LEASE_NAME, str(uuid.uuid4()), label="download")
     if isinstance(lease, AcquireRefusal):
@@ -60,6 +63,8 @@ def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
         if isinstance(first, ClockRefusal) or ceiling is None:
             print("refused: this computer's clock and Binance's clock disagree too much", file=out)
             return False
+        if clock_path is not None:
+            clock_file.save(offset, clock_path)  # lets /health judge freshness for the next 10 minutes (D-039)
         now = min(first.effective_ms, ceiling - MAX_ROUND_TRIP_MS // 2)
         complete = True
         for symbol in ALLOWED_SYMBOLS:
@@ -94,7 +99,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         with open_binance_session(engine, identity) as http:
-            return 0 if download(engine, http, args.days, sys.stdout) else 1
+            return 0 if download(engine, http, args.days, sys.stdout, clock_path=clock_file.PATH) else 1
     except ProviderError as exc:
         print(f"refused: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

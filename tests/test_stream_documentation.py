@@ -36,7 +36,7 @@ def test_the_repaired_slot_attribution_limit_is_recorded():
 
 def test_m2_is_still_incomplete_and_the_runtime_is_pending():
     (row,) = [line for line in doc("ROADMAP.md").splitlines() if line.startswith("| 2 |")]
-    assert "NOT complete" in row and "actual WebSocket client" in row
+    assert "NOT complete" in row  # the client exists since D-040
     assert "do not prove live WebSocket behaviour" in row
 
 
