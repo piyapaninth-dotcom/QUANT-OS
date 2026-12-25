@@ -1,9 +1,12 @@
 """The live stream (D-040), offline: a fake Binance REST behind a MockTransport and a scripted connection."""
 import io
 import json
+import threading
+import warnings
 
 import httpx
 import pytest
+from websockets.sync.server import serve
 
 from tests.test_download import NOW, fake
 from tradeplat.core.timeframes import Timeframe
@@ -12,6 +15,7 @@ from tradeplat.market_data.live import live, stream_name
 from tradeplat.market_data.network_binance import (
     WS_HOST,
     WS_POLICY,
+    _dial,
     _NoRedirect,
     open_binance_stream_permit,
 )
@@ -165,6 +169,17 @@ def test_the_stream_policy_is_complete_and_market_data_only():
 def test_a_redirect_is_never_followed():
     error = ValueError("redirect")
     assert _NoRedirect("wss://data-stream.binance.vision/stream").process_redirect(error) is error
+
+
+def test_the_real_dialler_reads_from_a_local_server_without_warnings():
+    with serve(lambda ws: ws.send("hello"), "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            conn = _dial(f"ws://127.0.0.1:{server.socket.getsockname()[1]}/stream")
+            assert conn.recv(timeout=5) == "hello"
+            conn.close()
+        server.shutdown()
 
 
 def test_the_stream_needs_its_own_permission_and_revoke_ends_it(postgres_db, tmp_path):
