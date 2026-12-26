@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QUANT OS: prices</title>
+<style>
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #0f1117; color: #d7dae0;
+         font: 14px system-ui, sans-serif; }
+  header, p { margin: 0; padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  button { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px;
+           cursor: pointer; }
+  button[aria-pressed="true"] { background: #2f6feb; border-color: #2f6feb; color: #fff; }
+  #chart { flex: 1; min-height: 240px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>QUANT OS <small>paper only</small></h1>
+  <div id="symbols" role="group" aria-label="Coin"></div>
+  <div id="timeframes" role="group" aria-label="Candle length"></div>
+</header>
+<div id="chart"></div>
+<p id="status" role="status">Loading…</p>
+<script src="/static/lightweight-charts.standalone.production.js"></script>
+<script>
+"use strict";
+const LENGTH_MS = { "1m": 6e4, "5m": 3e5, "15m": 9e5, "30m": 18e5, "1h": 36e5, "4h": 144e5, "1d": 864e5, "1w": 6048e5 };
+const CANDLES = 500;
+const chart = LightweightCharts.createChart(document.getElementById("chart"), {
+  autoSize: true,
+  layout: { background: { color: "#0f1117" }, textColor: "#d7dae0" },
+  grid: { vertLines: { color: "#1b1f2a" }, horzLines: { color: "#1b1f2a" } },
+  timeScale: { timeVisible: true },
+});
+const series = chart.addSeries(LightweightCharts.CandlestickSeries);
+let markets = [], symbol = "BTCUSDT", timeframe = "1h", asked = 0;
+
+const say = (text) => { document.getElementById("status").textContent = text; };
+const utc = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+
+async function getJson(url) {
+  const reply = await fetch(url);
+  if (!reply.ok) throw new Error("the app answered " + reply.status);
+  return reply.json();
+}
+
+function buttons(id, names, chosen, pick) {
+  document.getElementById(id).replaceChildren(...names.map((name) => {
+    const b = document.createElement("button");
+    b.textContent = name;
+    b.setAttribute("aria-pressed", String(name === chosen));
+    b.onclick = () => pick(name);
+    return b;
+  }));
+}
+
+async function show(refresh = false) {
+  const mine = ++asked;  // a slow earlier answer must not overwrite a newer choice
+  buttons("symbols", markets.map((m) => m.symbol), symbol, (name) => { symbol = name; show(); });
+  buttons("timeframes", Object.keys(LENGTH_MS), timeframe, (name) => { timeframe = name; show(); });
+  if (!refresh) series.setData([]);
+  const market = markets.find((m) => m.symbol === symbol);
+  const latest = market?.timeframes.find((t) => t.timeframe === timeframe)?.latest_stored_open_ms;
+  if (latest == null) return say("No " + symbol + " " + timeframe + " prices are stored yet. Run the download command.");
+  if (!refresh) say("Loading…");
+  try {
+    const start = Math.max(0, latest - (CANDLES - 1) * LENGTH_MS[timeframe]);
+    const page = await getJson("/api/v1/candles?" + new URLSearchParams(
+      { exchange: market.exchange, symbol, timeframe, start_ms: start, limit: CANDLES }));
+    if (mine !== asked) return;
+    series.setData(page.candles.map((c) => ({  // Number() is for drawing only, never for money
+      time: c.open_time_ms / 1000, open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close),
+    })));
+    if (!refresh) chart.timeScale().fitContent();  // a refresh keeps the user's zoom
+    // judged by this computer's clock, for the message only: the newest closed candle is at most two lengths old
+    const late = Date.now() - latest > 2 * LENGTH_MS[timeframe] + 60000;
+    say((late ? "NOT UPDATING: newer candles are missing. Is the live stream running? "
+              : "Updating: a new candle appears a few seconds after it closes. ") +
+        "Last stored candle opened " + utc(latest) + " (times are UTC).");
+  } catch (error) {
+    if (mine === asked) say("Could not load prices: " + error.message);
+  }
+}
+
+async function load(refresh) {
+  try {
+    markets = (await getJson("/api/v1/markets")).markets;
+    if (!markets.length) return say("No prices are stored yet. Run the download command.");
+    if (!markets.some((m) => m.symbol === symbol)) symbol = markets[0].symbol;
+    await show(refresh);
+  } catch (error) {
+    say("Could not load prices: " + error.message);
+  } finally {
+    setTimeout(() => load(true), 5000);  // one at a time: the next starts only after this one ends
+  }
+}
+load(false);
+</script>
+</body>
+</html>

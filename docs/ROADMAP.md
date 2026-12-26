@@ -16,7 +16,7 @@ Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not sta
 | 6 | Backtesting lab | ✅ **2026-12-21, owner sign-off.** Merged into `main`. GitHub Actions run #93 on `ea24bf3`: Python 3.14.10, PostgreSQL 16, 3855 passed, 0 skipped, all jobs green (M6 itself stores nothing in a database). Event-driven runner over the paper exchange, in/out-of-sample split, walk-forward, parameter sensitivity, Monte Carlo, execution metrics (version 3) with a buy-and-hold benchmark, fingerprinted records (docs/BACKTESTING.md, D-028). Limits: one symbol, long only, only the trend-following strategy, no funding or portfolio simulation, no database storage |
 | 7 | Portfolio & risk APIs | 🟡 **On `main` (D-029..D-031; CI run #104 passed).** `GET /paper/portfolio` and `/paper/risk` (operator token) over a verified journal. **Deferred, so not complete as scoped:** price correlation and drawdown history, which need stored price and equity history. Nothing in the running app creates a paper journal yet. Paths have no `/api/v1` prefix, like the other endpoints (D-025); rejected orders are in `/paper/risk` under `events` |
 | 8 | AI research copilot | ⬜ |
-| 9 | Frontend | ⬜ |
+| 9 | Frontend | 🟡 Started: one read-only price chart page at `/` (stored candles, BTC and ETH). The other pages are not built |
 | 10 | Hardening & release | ⬜ |
 
 Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the docs it touches are updated.
