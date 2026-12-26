@@ -15,6 +15,13 @@ Top-level keys: `status` ("ok" or "degraded"), `db`, `mode`, `live_trading_enabl
 - A storage inconsistency makes that series UNKNOWN (`STORAGE_<value>`), never FRESH.
 - Each series reports `missing_recent`: holes among its last 500 candles. A series that would be FRESH but has one is UNKNOWN (`RECENT_GAPS`). `completeness` is `{checked: true, window_candles: 500}` (`{checked: false}` when the database could not be read); older history is not measured.
 
+## GET / (price chart page)
+
+A read-only page that draws the last 500 stored candles (BTC and ETH, eight timeframes) from the two routes below.
+It contacts no one else: the chart library (TradingView Lightweight Charts 5.4.0, Apache-2.0) is served from
+`/static/`. It re-reads them every 5 seconds, so
+it moves only while the live command (or a download) is storing new closed candles; a forming candle is not shown.
+
 ## GET /api/v1/candles
 
 Stored candles only.

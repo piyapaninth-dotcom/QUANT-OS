@@ -5,10 +5,12 @@ import os
 import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
@@ -36,6 +38,7 @@ from tradeplat.paper.readmodel import UntrustedJournal, orders_view, reconciliat
 from tradeplat.paper.recovery import operator_allowlist
 
 log = logging.getLogger("api")
+STATIC = Path(__file__).parent / "static"  # the price chart page
 
 # Audit identities are decided by the server, never taken from the request (D-012). Defined in core/identity.py.
 
@@ -80,6 +83,11 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         yield
 
     app = FastAPI(title="tradeplat", lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def chart_page() -> FileResponse:
+        return FileResponse(STATIC / "index.html")  # reads stored prices through the routes below
 
     @app.exception_handler(UntrustedJournal)
     def untrusted_journal(_: Request, exc: UntrustedJournal) -> JSONResponse:
