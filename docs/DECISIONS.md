@@ -737,3 +737,9 @@ Owner decision, 2026-12-26. M2 is complete against its acceptance criteria: BTC 
 timeframes with no unexplained gaps, bad candles rejected and logged, reconnect recovers missed candles.
 Deferred: CoinGecko market metadata (offline adapter only; connecting to it was never approved) and order book
 snapshots (parser only). Limits are listed in docs/ROADMAP.md and D-042. CI run #128 on `main` passed.
+
+## D-044: AI research starts offline, and number grounding is strict (2026-12-26)
+
+`tradeplat/ai/` computes facts from stored candles, gives each a data ID, and treats the provider's reply as untrusted. A reply is rejected if it breaks the schema, cites an unknown ID, or writes any number that is not exactly the value of a cited ID. The only provider is `fake` (no model, key or network); choosing a real one is a later decision. The package imports nothing from paper, trading, signals, strategies or backtest, and a test holds that (D-004).
+
+Limits: a true number attached to the wrong claim, or a number written in words, is not caught. Reports are printed, not stored.
