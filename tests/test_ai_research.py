@@ -148,7 +148,7 @@ def test_there_is_no_path_between_ai_and_orders():
         if path.parent.name == "ai":
             banned = ("paper", "trading", "signals", "strategies", "backtest", "api")
             assert not [n for n in names if n.startswith(tuple(f"tradeplat.{b}" for b in banned))], path
-        else:
+        elif path.parent.name != "api":  # the API may show a report; nothing that trades may import it
             assert not [n for n in names if n.startswith("tradeplat.ai")], path
 
 

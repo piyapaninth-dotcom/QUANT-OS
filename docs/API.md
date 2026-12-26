@@ -22,6 +22,10 @@ It contacts no one else: the chart library (TradingView Lightweight Charts 5.4.0
 `/static/`. It re-reads them every 5 seconds, so
 it moves only while the live command (or a download) is storing new closed candles; a forming candle is not shown.
 
+## GET /api/v1/ai/report
+
+`?symbol=BTCUSDT&timeframe=1h`: the research summary of D-044, computed on request from stored candles and shown under the chart. Returns `verified_facts`, `bullish_factors`, `bearish_factors`, `data_references`, `unverified_market_regime`, `unverified_commentary`, `data_until`, `generated_at`. Errors: 400 and 503 as for candles; 409 `NO_REPORT` if there is nothing to report on. Read-only and open; only the pretend provider exists, and a paid one needs authentication and a budget first.
+
 ## GET /api/v1/candles
 
 Stored candles only.
