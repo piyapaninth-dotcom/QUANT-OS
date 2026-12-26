@@ -13,8 +13,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from tradeplat.ai.research import Report, ReportRejected, load_context, provider_for, research
+from tradeplat.analytics.errors import AnalyticsError
 from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
@@ -87,7 +90,8 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
 
     @app.get("/", include_in_schema=False)
     def chart_page() -> FileResponse:
-        return FileResponse(STATIC / "index.html")  # reads stored prices through the routes below
+        # no-cache: without it a browser can keep showing the page from before an update
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
     @app.exception_handler(UntrustedJournal)
     def untrusted_journal(_: Request, exc: UntrustedJournal) -> JSONResponse:
@@ -152,6 +156,27 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
             return read_markets_page(engine, query)
         except CandleApiError as e:
             return _api_error(e)
+
+    @app.get("/api/v1/ai/report", response_model=Report)
+    def ai_report(request: Request, symbol: str | None = None, timeframe: str | None = None,
+                  s: Session = Depends(session)) -> Any:
+        """A research summary of stored candles, computed on request. Read-only: it cannot touch orders (D-004)."""
+        # shortcut: open and uncached, fine for the offline pretend provider; a paid one needs auth and a budget first
+        try:
+            query = parse_query(exchange="binance", symbol=symbol, timeframe=timeframe, start_ms=0)
+            engine = s.get_bind()
+            if not isinstance(engine, Engine):
+                raise CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read")
+            context = load_context(engine, query.symbol, query.timeframe)
+            return research(context, provider_for(request.app.state.settings.ai_provider))
+        except CandleApiError as e:
+            return _api_error(e)
+        except DBAPIError:
+            return _api_error(CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read"))
+        except (ValueError, AnalyticsError) as e:
+            detail = str(e) if isinstance(e, ReportRejected) else "no report could be made"
+            log.warning("no research report: %s", type(e).__name__)
+            return JSONResponse({"error": "NO_REPORT", "detail": detail}, status_code=409)
 
     @app.get("/risk/config")
     def risk_config(request: Request) -> dict[str, Any]:

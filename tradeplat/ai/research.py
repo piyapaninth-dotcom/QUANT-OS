@@ -9,7 +9,7 @@ import argparse
 import json
 import re
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import NamedTuple, Protocol
@@ -84,6 +84,7 @@ RULES = {
 class Context(Strict):
     symbol: str
     timeframe: Timeframe
+    data_until: datetime  # when the newest candle used closed
     facts: dict[str, str]  # data ID ("...:<name>") -> exact text of the value
 
     @property
@@ -110,6 +111,7 @@ class Report(Strict):
     data_references: list[str]
     unverified_market_regime: Regime  # the provider's opinion, as is the commentary
     unverified_commentary: list[str]
+    data_until: datetime
     generated_at: datetime
 
 
@@ -156,7 +158,9 @@ def context_from(candles: Sequence[Candle]) -> Context:
             # 8 significant digits, not 2 decimals: a cheap coin's average must not print as 0.00
             values[f"sma_{period}"] = f"{Decimal(f'{average:.8g}'):f}"
     base = f"{last.exchange.value}:{last.symbol}:{last.timeframe.value}:{series.fingerprint[:12]}"
-    return Context(symbol=last.symbol, timeframe=last.timeframe, facts={f"{base}:{k}": v for k, v in values.items()})
+    closed = datetime.fromtimestamp((last.open_time_ms + last.timeframe.duration_ms) / 1000, UTC)
+    return Context(symbol=last.symbol, timeframe=last.timeframe, data_until=closed,
+                   facts={f"{base}:{k}": v for k, v in values.items()})
 
 
 def load_context(engine: Engine, symbol: str, timeframe: Timeframe) -> Context:
@@ -205,7 +209,8 @@ def check_report(raw: str, context: Context) -> Report:
         bullish_factors=[t for c, t in written.items() if RULES[c].side == "bullish"],
         bearish_factors=[t for c, t in written.items() if RULES[c].side == "bearish"],
         data_references=list(dict.fromkeys(named[n][0] for c in claims for n in RULES[c].needs)),
-        unverified_market_regime=draft.market_regime, unverified_commentary=draft.commentary, generated_at=utcnow())
+        unverified_market_regime=draft.market_regime, unverified_commentary=draft.commentary,
+        data_until=context.data_until, generated_at=utcnow())
 
 
 def research(context: Context, provider: Provider, external_texts: Sequence[str] = ()) -> Report:

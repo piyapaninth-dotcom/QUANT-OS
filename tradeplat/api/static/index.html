@@ -13,6 +13,10 @@
            cursor: pointer; }
   button[aria-pressed="true"] { background: #2f6feb; border-color: #2f6feb; color: #fff; }
   #chart { flex: 1; min-height: 240px; }
+  section { max-height: 35vh; overflow: auto; padding: 0 16px 10px; border-top: 1px solid #2c3242; }
+  h2 { font-size: 14px; margin: 10px 0 4px; }
+  ul { margin: 0; padding-left: 18px; }
+  section p { padding: 4px 0; color: #9aa0ac; }
 </style>
 </head>
 <body>
@@ -23,6 +27,12 @@
 </header>
 <div id="chart"></div>
 <p id="status" role="status">Loading…</p>
+<section aria-labelledby="summary-title">
+  <h2 id="summary-title">Summary</h2>
+  <ul id="facts"></ul>
+  <p id="comment"></p>
+  <p id="summary-note">Loading…</p>
+</section>
 <script src="/static/lightweight-charts.standalone.production.js"></script>
 <script>
 "use strict";
@@ -35,7 +45,7 @@ const chart = LightweightCharts.createChart(document.getElementById("chart"), {
   timeScale: { timeVisible: true },
 });
 const series = chart.addSeries(LightweightCharts.CandlestickSeries);
-let markets = [], symbol = "BTCUSDT", timeframe = "1h", asked = 0;
+let markets = [], symbol = "BTCUSDT", timeframe = "1h", asked = 0, summarised = "";
 
 const say = (text) => { document.getElementById("status").textContent = text; };
 const utc = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
@@ -56,11 +66,46 @@ function buttons(id, names, chosen, pick) {
   }));
 }
 
+function summaryText(facts, comment, note) {
+  document.getElementById("facts").replaceChildren(...facts.map((text) => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    return item;
+  }));
+  document.getElementById("comment").textContent = comment;
+  document.getElementById("summary-note").textContent = note;
+}
+
+// asked for again only when the coin, the candle length or the newest candle changes
+async function summary(mine, latest) {
+  const key = [symbol, timeframe, latest].join();
+  if (key === summarised) return;
+  if (!summarised.startsWith(symbol + "," + timeframe + ",")) summaryText([], "", "Loading…");
+  try {
+    const r = await getJson("/api/v1/ai/report?" + new URLSearchParams({ symbol, timeframe }));
+    if (mine !== asked) return;
+    const lean = (text) => r.bullish_factors.includes(text) ? "▲ points up: "
+      : r.bearish_factors.includes(text) ? "▼ points down: " : "";
+    summaryText(r.verified_facts.map((text) => lean(text) + text),
+      "AI comment (not checked): " + r.unverified_commentary.join(" "),
+      "Facts are worked out by the app from candles up to " + utc(Date.parse(r.data_until)) + ". Not advice.");
+    summarised = key;
+  } catch (error) {
+    if (mine !== asked) return;
+    summarised = "";
+    summaryText([], "", "No summary: " + error.message);
+  }
+}
+
 async function show(refresh = false) {
   const mine = ++asked;  // a slow earlier answer must not overwrite a newer choice
   buttons("symbols", markets.map((m) => m.symbol), symbol, (name) => { symbol = name; show(); });
   buttons("timeframes", Object.keys(LENGTH_MS), timeframe, (name) => { timeframe = name; show(); });
-  if (!refresh) series.setData([]);
+  if (!refresh) {
+    series.setData([]);
+    summarised = "";
+    summaryText([], "", "");
+  }
   const market = markets.find((m) => m.symbol === symbol);
   const latest = market?.timeframes.find((t) => t.timeframe === timeframe)?.latest_stored_open_ms;
   if (latest == null) return say("No " + symbol + " " + timeframe + " prices are stored yet. Run the download command.");
@@ -79,6 +124,7 @@ async function show(refresh = false) {
     say((late ? "NOT UPDATING: newer candles are missing. Is the live stream running? "
               : "Updating: a new candle appears a few seconds after it closes. ") +
         "Last stored candle opened " + utc(latest) + " (times are UTC).");
+    await summary(mine, latest);
   } catch (error) {
     if (mine === asked) say("Could not load prices: " + error.message);
   }
