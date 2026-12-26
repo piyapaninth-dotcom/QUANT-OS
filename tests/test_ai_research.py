@@ -35,49 +35,65 @@ def candles(n=60, skip=()):
 
 
 CTX = context_from(candles())
-IDS = {k.rsplit(":", 1)[1]: k for k in CTX.facts}
+VALUES = {name: value for name, (_, value) in CTX.named.items()}
 
 
-def reply(summary="Quiet market.", refs=("last_close",), **over):
-    body = {"summary": summary, "market_regime": "SIDEWAYS", "bullish_factors": [], "bearish_factors": [],
-            "risk_factors": [], "supporting_evidence": [], "contradicting_evidence": [], "invalidation_conditions": [],
-            "data_references": [IDS.get(r, r) for r in refs]}
+def reply(claims=("LAST_CLOSE",), commentary=(), **over):
+    body = {"claims": list(claims), "market_regime": "SIDEWAYS", "commentary": list(commentary)}
     return json.dumps(body | over)
 
 
 def test_context_ids_are_internal_and_only_the_gap_free_tail_is_used():
-    assert {"last_close", "high", "low", "rsi_14", "sma_20", "sma_50"} <= set(IDS)
+    assert {"last_close", "high", "low", "rsi_14", "sma_20", "sma_50"} <= set(VALUES)
     assert all(k.startswith("binance:BTCUSDT:1h:") for k in CTX.facts)
-    gappy = context_from(candles(skip=(40,)))
-    values = {k.rsplit(":", 1)[1]: v for k, v in gappy.facts.items()}
-    assert values["candle_count"] == "19" and "sma_20" not in values
+    gappy = context_from(candles(skip=(40,))).named
+    assert gappy["candle_count"][1] == "19" and "sma_20" not in gappy
 
 
-def test_cited_numbers_and_names_are_accepted():
-    close = CTX.facts[IDS["last_close"]]
-    rsi_value = CTX.facts[IDS["rsi_14"]]
-    out = check_report(reply(f"BTCUSDT 1h closed at ${close}, RSI(14) is {rsi_value}.", ("last_close", "rsi_14")), CTX)
+def test_the_app_writes_the_sentences_and_cites_the_data_it_used():
+    out = check_report(reply(("LAST_CLOSE", "ABOVE_SMA_20", "ABOVE_SMA_20")), CTX)
+    assert out.verified_facts == ["Last close 103.",
+                                  f"Last close 103 is above SMA(20) {VALUES['sma_20']}."]
+    assert out.bullish_factors == out.verified_facts[1:] and out.bearish_factors == []
+    assert out.data_references == [CTX.named["last_close"][0], CTX.named["sma_20"][0]]
     assert out.generated_at.tzinfo
 
 
+@pytest.mark.parametrize("claim", ["PRICE_FELL", "BELOW_SMA_20", "RSI_HIGH", "RSI_LOW"])
+def test_a_claim_the_data_does_not_support_rejects_the_reply(claim):
+    with pytest.raises(ReportRejected):
+        check_report(reply(("LAST_CLOSE", claim)), CTX)
+
+
+def test_a_claim_about_missing_data_is_rejected():
+    with pytest.raises(ReportRejected):
+        check_report(reply(("ABOVE_SMA_50",)), context_from(candles(30)))
+
+
+def test_a_cheap_coin_average_is_not_rounded_to_zero():
+    cheap = [c.model_copy(update={k: Decimal("0.00437") for k in ("open", "high", "low", "close")})
+             for c in candles()]
+    assert context_from(cheap).named["sma_20"][1] == "0.00437"
+
+
 @pytest.mark.parametrize("text", [
-    "Price will reach 70000.", "Price will reach $70,000.", "Target 100k.", "Target 1e5.", "A 10x move.",
-    "Up 103%.", "Range 103-200.", "Wait 4h.", "About ½ recovered.", "RSI(15) matters.",
+    "Price will reach 70000.", "Target 100k.", "A 10x move.", "About ½ recovered.", "RSI(15) matters.",
+    "Last close 103.",
 ])
-def test_a_number_not_in_the_cited_data_is_rejected(text):
-    assert CTX.facts[IDS["last_close"]] == "103"
+def test_commentary_may_not_contain_numbers(text):
     with pytest.raises(ReportRejected):
-        check_report(reply(text), CTX)
+        check_report(reply(commentary=[text]), CTX)
 
 
-def test_a_number_from_data_that_was_not_cited_is_rejected_in_any_field():
-    with pytest.raises(ReportRejected):
-        check_report(reply(risk_factors=[f"High was {CTX.facts[IDS['high']]}"]), CTX)
+def test_commentary_is_kept_apart_as_unverified():
+    out = check_report(reply(commentary=["RSI(14) on BTCUSDT 1h looks calm."]), CTX)
+    assert out.unverified_commentary == ["RSI(14) on BTCUSDT 1h looks calm."]
+    assert out.verified_facts == ["Last close 103."]
 
 
 @pytest.mark.parametrize("raw", [
-    "not json", "```json\n{}\n```", reply(order={"side": "BUY"}), reply(refs=()), reply(refs=("made:up",)),
-    reply(market_regime="MOON"), reply(generated_at="2020-01-01T00:00:00Z"),
+    "not json", "```json\n{}\n```", reply(order={"side": "BUY"}), reply(()), reply(("MOON",)),
+    reply(market_regime="MOON"), reply(verified_facts=["x"]),
 ])
 def test_bad_replies_are_rejected(raw):
     with pytest.raises(ReportRejected):
@@ -97,14 +113,14 @@ def test_external_text_cannot_leave_its_block():
 def test_a_provider_that_obeys_the_attack_is_rejected():
     class Obedient:
         def complete(self, prompt):
-            return reply("The price will be 999999.")
+            return reply(commentary=["The price will be 999999."])
 
     with pytest.raises(ReportRejected):
         research(CTX, Obedient(), [ATTACK])
 
 
 def test_fake_provider_passes_its_own_checks_and_is_the_only_one():
-    assert "PRETEND" in research(CTX, FakeProvider()).summary
+    assert "PRETEND" in research(CTX, FakeProvider()).unverified_commentary[0]
     with pytest.raises(ValueError):
         provider_for("something-paid")
 

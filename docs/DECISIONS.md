@@ -740,6 +740,8 @@ snapshots (parser only). Limits are listed in docs/ROADMAP.md and D-042. CI run 
 
 ## D-044: AI research starts offline, and number grounding is strict (2026-12-26)
 
-`tradeplat/ai/` computes facts from stored candles, gives each a data ID, and treats the provider's reply as untrusted. A reply is rejected if it breaks the schema, cites an unknown ID, or writes any number that is not exactly the value of a cited ID. The only provider is `fake` (no model, key or network); choosing a real one is a later decision. The package imports nothing from paper, trading, signals, strategies or backtest, and a test holds that (D-004).
+`tradeplat/ai/` computes facts from stored candles, gives each a data ID, and treats the provider's reply as untrusted. The provider writes no factual sentence: it picks claims from a fixed list, the app checks each pick against the facts and writes the sentence, and one false pick rejects the reply. Its own words and its market-regime opinion are reported as unverified, and the words may not contain digits. This replaces a first version that only checked that each number existed in the cited data, which let a true number be used for a false statement. It also narrows the report format of CLAUDE.md Part 12: no free-text summary, risk, evidence or invalidation lists, because nothing can check them yet.
 
-Limits: a true number attached to the wrong claim, or a number written in words, is not caught. Reports are printed, not stored.
+The only provider is `fake` (no model, key or network); choosing a real one is a later decision. The package imports nothing from paper, trading, signals, strategies or backtest, and a test holds that (D-004).
+
+Limits: in the unverified commentary, a number written in words or a false statement without numbers is not caught. Reports are printed, not stored.
