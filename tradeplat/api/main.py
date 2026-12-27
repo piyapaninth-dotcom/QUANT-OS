@@ -6,7 +6,7 @@ import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -21,6 +21,7 @@ from tradeplat.analytics.errors import AnalyticsError
 from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
+from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import SystemState, audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
 from tradeplat.market_data.candle_api import (
     DEFAULT_LIMIT,
@@ -33,6 +34,7 @@ from tradeplat.market_data.candle_api import (
 from tradeplat.market_data.clock_file import ClockFileTime
 from tradeplat.market_data.health import TrustedTimeProvider, market_data_health, no_trusted_time, unchecked
 from tradeplat.market_data.markets_api import MarketsPage, parse_markets_query, read_markets_page
+from tradeplat.paper.history import correlation_view, drawdown_view
 from tradeplat.paper.journal import JournalError
 from tradeplat.paper.journal_sql import SqlJournal
 from tradeplat.paper.paper_config import PaperConfig, load_paper_config
@@ -259,6 +261,17 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         # System state, not journal evidence: sampled last (freshest) and stamped, outside "provenance".
         st = s.get(SystemState, 1)  # not get_state: that would create the row, and a read writes nothing
         return {**out, "kill_switch": bool(st and st.kill_switch), "kill_switch_observed_at": utcnow().isoformat()}
+
+    @app.get("/paper/drawdown")
+    def paper_drawdown(request: Request, timeframe: Literal["1h", "1d"] = "1d",
+                       c: PaperConfig = Depends(paper_config), j: SqlJournal = Depends(paper_journal),
+                       s: Session = Depends(session)) -> dict[str, Any]:
+        return drawdown_view(j, s, request.app.state.risk, c.policy(), participation=c.participation,
+                             allowed=operator_allowlist(os.environ), now=utcnow(), timeframe=Timeframe(timeframe))
+
+    @app.get("/paper/correlation")  # market data only, so it works before any paper account exists
+    def paper_correlation(s: Session = Depends(session), _: str = Depends(operator)) -> dict[str, Any]:
+        return correlation_view(s)
 
     @app.get("/audit")
     def audit_log(s: Session = Depends(session), _: str = Depends(operator)) -> list[dict[str, Any]]:
