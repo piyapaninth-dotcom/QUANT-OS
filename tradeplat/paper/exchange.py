@@ -1086,9 +1086,9 @@ class PaperExchange:
                     c.active_from = bar.close_time
             if o.status is Status.FILLED:
                 o.reserved_cash = ZERO
-        elif pos.qty == 0:  # flat: cancel the sibling exit and any unfilled entry remainder
+        elif pos.qty == 0:  # flat: cancel every order still waiting
             for c in self.orders.values():
-                if c.symbol == o.symbol and c.status in LIVE and c.order_id != o.order_id:
+                if c.symbol == o.symbol and c.status in LIVE:  # also the exit that emptied it, if partly filled
                     self._cancel_order(c, "sibling_flat", fill_id, bar.close_time)
         return fill
 

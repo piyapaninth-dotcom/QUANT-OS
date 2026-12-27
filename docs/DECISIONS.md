@@ -761,3 +761,12 @@ waiting buy. A manual order carries confidence 0 and regime UNKNOWN.
 Limits: nothing runs automatically, so stops and targets act only when a command runs; editing `config/risk.toml` or
 `config/paper.toml` makes an existing account unreadable; candle gaps are warned about, not repaired; no halt-resume
 command.
+
+## D-046: a flat position leaves no waiting order (2026-12-27, owner approved)
+
+Found by the M5 acceptance tests: a stop that sold the rest after a partial take-profit stayed `PARTIALLY_FILLED`
+with nothing to sell. After a new entry in that symbol, touching the old stop raised `LifecycleError` and rolled the
+bar back every time, so the account could not advance. Now every order of the symbol still waiting is cancelled
+(`sibling_flat`), including the exit that emptied the position. Journals already written are not repaired. No
+such account is known to exist: only the unmerged `paper.cli` saves one outside tests, and it has not been run on real
+data. An old one would fail closed (the bar is refused and rolled back), not post wrong money.
