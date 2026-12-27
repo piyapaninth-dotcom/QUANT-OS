@@ -745,3 +745,31 @@ snapshots (parser only). Limits are listed in docs/ROADMAP.md and D-042. CI run 
 The only provider is `fake` (no model, key or network); choosing a real one is a later decision. The package imports nothing from paper, trading, signals, strategies or backtest, and a test holds that (D-004).
 
 Limits: in the unverified commentary, a number written in words or a false statement without numbers is not caught. Reports are printed, not stored.
+
+## D-045: pretend trades are placed from a local command (2026-12-27)
+
+`python -m tradeplat.paper.cli` (`buy`, `sell`, `cancel`, `update`, `status`) is the first thing outside tests that writes the
+paper journal. No HTTP endpoint places orders: there are no user accounts yet. Entries are market buys with a stop and
+a target, judged by the risk engine using only stored rules and tickers. Default size is 95% of the largest the risk
+budget and per-position limits allow, because the engine checks again at the fill price. `update` feeds stored closed
+candles (1m by default; a symbol keeps the timeframe it was first fed). The database kill switch refuses new buys and
+cancels waiting ones. `buy` and `sell` need the trusted exchange time (D-039) and refuse without it (a slow
+clock would let a sell fill on an earlier candle); `cancel`, `update` and `status` fall back to the computer clock.
+Stops and targets never use it. `cancel` takes only a
+waiting buy. A manual order carries confidence 0 and regime UNKNOWN.
+
+Limits: nothing runs automatically, so stops and targets act only when a command runs; editing `config/risk.toml` or
+`config/paper.toml` makes an existing account unreadable; candle gaps are warned about, not repaired; no halt-resume
+command.
+
+## D-046: a flat position leaves no waiting order (2026-12-27, owner approved)
+
+Found by the M5 acceptance tests: a stop that sold the rest after a partial take-profit stayed `PARTIALLY_FILLED`
+with nothing to sell. After a new entry in that symbol, touching the old stop raised `LifecycleError` and rolled the
+bar back every time, so the account could not advance. Now every order of the symbol still waiting is cancelled
+(`sibling_flat`), including the exit that emptied the position. Journals already written are not repaired. No
+such account is known to exist: only the unmerged `paper.cli` saves one outside tests, and it has not been run on real
+data. An old one still rebuilds, but a new buy of the affected symbol is refused (`legacy_orphaned_exit`); other
+symbols trade normally. If it had already accepted such a buy, then once a bar touches the old stop, that
+bar and every retry are refused and rolled back: no wrong money is posted, but the new position's own stop and
+target cannot run either, so such an account needs manual recovery (tested in `test_paper_m5_acceptance.py`).

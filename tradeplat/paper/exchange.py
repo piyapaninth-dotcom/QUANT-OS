@@ -592,6 +592,8 @@ class PaperExchange:
         violations = list(decision.violations)
         if any(o.symbol == p.symbol and o.side is Side.BUY and o.status in LIVE for o in self.orders.values()):
             violations.append("entry_order_already_pending")
+        if self._orphaned_exit(p.symbol):  # its stop could not run beside the leftover order
+            violations.append("legacy_orphaned_exit")
         # Prepare everything first; only then write (and undo the lot if any write fails).
         orders: list[Order] = []
         event = None
@@ -614,6 +616,13 @@ class PaperExchange:
                           decision.risk_config_sha256, now) if orders else None)
         self._commit_submission(p, sub, orders, event, (mkt.rules.tick_size, mkt.rules.step_size), life)
         return decision, orders[0] if orders else None
+
+    def _orphaned_exit(self, symbol: str) -> bool:
+        """A partly filled exit still waiting on a flat symbol: only journals written before D-046 hold one."""
+        pos = self.positions.get(symbol)
+        return (pos is None or pos.qty == 0) and any(
+            o.symbol == symbol and o.side is Side.SELL and o.status in LIVE and o.filled_qty > 0
+            for o in self.orders.values())
 
     def _commit_submission(self, p: TradeProposal, sub: Submission, orders: list[Order], event: RiskEvent | None,
                            rules: tuple[Decimal, Decimal], life: Lifecycle | None = None) -> None:
@@ -1086,9 +1095,9 @@ class PaperExchange:
                     c.active_from = bar.close_time
             if o.status is Status.FILLED:
                 o.reserved_cash = ZERO
-        elif pos.qty == 0:  # flat: cancel the sibling exit and any unfilled entry remainder
+        elif pos.qty == 0:  # flat: cancel every order still waiting
             for c in self.orders.values():
-                if c.symbol == o.symbol and c.status in LIVE and c.order_id != o.order_id:
+                if c.symbol == o.symbol and c.status in LIVE:  # also the exit that emptied it, if partly filled
                     self._cancel_order(c, "sibling_flat", fill_id, bar.close_time)
         return fill
 
