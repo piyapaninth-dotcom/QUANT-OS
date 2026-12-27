@@ -50,6 +50,30 @@ Keep both flags:
 
 Then open http://localhost:8000/health or http://localhost:8000/docs.
 
+## Pretend trades (paper only)
+
+No real money and no exchange account. Prices come from stored market data, and every buy goes through the risk
+engine, which refuses a price older than 60 seconds (measured with the exchange's time, which the download also
+records). So: download (needs network access switched on, see
+`python -m tradeplat.market_data.network_cli --help`), then buy within a minute.
+
+```powershell
+.venv\Scripts\python -m tradeplat.market_data.download --days 1
+```
+```powershell
+.venv\Scripts\python -m tradeplat.paper.cli buy BTCUSDT --stop <price below> --target <price above>
+```
+
+The order fills on a **later** candle. Download again (or run the live stream), then:
+
+```powershell
+.venv\Scripts\python -m tradeplat.paper.cli update
+```
+
+Also `sell BTCUSDT`, `cancel <order id>` (waiting buys only; `status` shows the ids) and `status`. Stops and targets
+are only checked when `update`, `buy`, `sell` or `cancel` runs.
+The first `buy` creates the account with 10,000 pretend USDT (`--cash` changes it).
+
 ## With Docker (PostgreSQL 16)
 
 Set `POSTGRES_PASSWORD` in `.env` first; there is no default, and Compose refuses to start without it. Then:

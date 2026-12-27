@@ -745,3 +745,19 @@ snapshots (parser only). Limits are listed in docs/ROADMAP.md and D-042. CI run 
 The only provider is `fake` (no model, key or network); choosing a real one is a later decision. The package imports nothing from paper, trading, signals, strategies or backtest, and a test holds that (D-004).
 
 Limits: in the unverified commentary, a number written in words or a false statement without numbers is not caught. Reports are printed, not stored.
+
+## D-045: pretend trades are placed from a local command (2026-12-27)
+
+`python -m tradeplat.paper.cli` (`buy`, `sell`, `cancel`, `update`, `status`) is the first thing outside tests that writes the
+paper journal. No HTTP endpoint places orders: there are no user accounts yet. Entries are market buys with a stop and
+a target, judged by the risk engine using only stored rules and tickers. Default size is 95% of the largest the risk
+budget and per-position limits allow, because the engine checks again at the fill price. `update` feeds stored closed
+candles (1m by default; a symbol keeps the timeframe it was first fed). The database kill switch refuses new buys and
+cancels waiting ones. `buy` and `sell` need the trusted exchange time (D-039) and refuse without it (a slow
+clock would let a sell fill on an earlier candle); `cancel`, `update` and `status` fall back to the computer clock.
+Stops and targets never use it. `cancel` takes only a
+waiting buy. A manual order carries confidence 0 and regime UNKNOWN.
+
+Limits: nothing runs automatically, so stops and targets act only when a command runs; editing `config/risk.toml` or
+`config/paper.toml` makes an existing account unreadable; candle gaps are warned about, not repaired; no halt-resume
+command.
