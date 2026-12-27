@@ -107,13 +107,30 @@ def test_pre_d046_journal_fails_closed_without_financial_mutation(cfg, migrated_
     stale = [o for o in ex.orders.values() if o.status == "PARTIALLY_FILLED"]
     assert [(o.kind, o.price) for o in stale] == [(OrderType.STOP_LOSS, D(99000))] and ex.positions["BTCUSDT"].qty == 0
     history = j.entries[:]
+    new = {"proposed_entry": "99000", "proposed_stop_loss": "98000", "proposed_take_profit": "102000"}
 
-    # While flat the leftover order is inert: the account is NOT refused yet, and it still accepts a new buy.
+    # A new buy of that symbol is refused (and the refusal recorded), before and after a restart. Others still trade.
     back = reopen()
-    assert back.on_bar(_bar(4, "99000", "99200", "98900", "99000")) == [] and money(back) == money(ex)
-    assert buy(back, "t-00000002", NOW + 5 * H, proposed_entry="99000", proposed_stop_loss="98000",
-               proposed_take_profit="102000")[0].approved
-    assert [f.order_id for f in back.on_bar(_bar(5, "99000", "99200", "98900", "99000"))] == ["t-00000002:entry"]
+    assert back.on_bar(_bar(4, "99000", "99200", "98900", "99000")) == []  # inert while flat
+    for trade, restart in (("t-00000002", False), ("t-00000003", True)):
+        e = reopen() if restart else back
+        orders, events = len(e.orders), len(e.risk_events)
+        decision, order = buy(e, trade, NOW + 5 * H, **new)
+        assert decision.violations == ["legacy_orphaned_exit"] and order is None
+        assert len(e.orders) == orders and e._reserved() == 0 and money(e) == money(ex) and len(e.risk_events) == events + 1
+    other = reopen()
+    decision, _ = other.submit_entry(
+        TradeProposal(**proposal_dict(trade_id="t-00000004", symbol="ETHUSDT", data_timestamps={"price": NOW + 5 * H}, **new)),
+        _market("0.001", "0.1").model_copy(update={"symbol": "ETHUSDT"}), kind=OrderType.MARKET, now=NOW + 5 * H, marks={})
+    assert decision.approved, decision.violations
+    assert SqlJournal.open(sm, genesis).entries[:len(history)] == history
+
+    # A buy accepted before this guard existed: its bar is refused once the leftover stop is touched.
+    back = reopen()
+    monkeypatch.setattr(PaperExchange, "_orphaned_exit", lambda self, symbol: False)
+    assert buy(back, "t-00000005", NOW + 5 * H, **new)[0].approved
+    monkeypatch.undo()
+    assert [f.order_id for f in back.on_bar(_bar(5, "99000", "99200", "98900", "99000"))] == ["t-00000005:entry"]
 
     held = state(back)
     for bar in (_bar(6, "99000", "99200", "98900", "99000"), _bar(6, "99000", "99200", "97000", "97500")):
