@@ -3,11 +3,14 @@ number below was worked out by hand: fee 0.1%, slippage 5 bps, tick 0.1, at most
 # ruff: noqa: E501, SLF001
 from decimal import Decimal as D
 
+import pytest
+
 from tests.conftest import NOW, proposal_dict
 from tests.test_paper_exchange_journal import H
 from tests.test_paper_journal_sql import count, sql_make
 from tests.test_paper_numeric import POL, _bar, _market
 from tradeplat.core.schemas import TradeProposal
+from tradeplat.paper.exchange import LifecycleError, PaperExchange
 from tradeplat.paper.fills import OrderType
 from tradeplat.paper.journal_sql import SqlJournal
 from tradeplat.paper.ledger import CASH, FEES, REALIZED
@@ -79,3 +82,43 @@ def test_a_rejected_order_is_stored_and_can_never_fill(cfg, migrated_db):
     assert ex.on_bar(BARS[0]) == [] and ex.cash == D(10_000) and ex.reconcile() == []
     back = rebuild_exchange(SqlJournal.open(sm, genesis), cfg, POL, participation=ex.participation, allowed=frozenset())
     assert [e.fingerprint for e in back.risk_events] == [e.fingerprint for e in ex.risk_events] and len(back.risk_events) == 1 and back.orders == {}
+
+
+def test_pre_d046_journal_fails_closed_without_financial_mutation(cfg, migrated_db, monkeypatch):
+    ex, j, sm, genesis = sql_make(cfg, migrated_db)
+    real = PaperExchange._cancel_order
+
+    def before_d046(self, o, reason, *a):  # the old rule spared the exit that had just filled
+        if not (reason == "sibling_flat" and o.order_id == self.fills[-1].order_id):
+            real(self, o, reason, *a)
+
+    def reopen():
+        return rebuild_exchange(SqlJournal.open(sm, genesis), cfg, POL, participation=ex.participation, allowed=frozenset())
+
+    def state(e):
+        return (count(sm), e.journal.head_hash, money(e), e.ledger.balance(CASH), len(e.ledger.entries), len(e.fills),
+                e.positions["BTCUSDT"].qty, {k: (o.status, o.filled_qty) for k, o in e.orders.items()})
+
+    monkeypatch.setattr(PaperExchange, "_cancel_order", before_d046)
+    buy(ex, "t-00000001", NOW)
+    for bar in BARS:
+        ex.on_bar(bar)
+    monkeypatch.undo()
+    stale = [o for o in ex.orders.values() if o.status == "PARTIALLY_FILLED"]
+    assert [(o.kind, o.price) for o in stale] == [(OrderType.STOP_LOSS, D(99000))] and ex.positions["BTCUSDT"].qty == 0
+    history = j.entries[:]
+
+    # While flat the leftover order is inert: the account is NOT refused yet, and it still accepts a new buy.
+    back = reopen()
+    assert back.on_bar(_bar(4, "99000", "99200", "98900", "99000")) == [] and money(back) == money(ex)
+    assert buy(back, "t-00000002", NOW + 5 * H, proposed_entry="99000", proposed_stop_loss="98000",
+               proposed_take_profit="102000")[0].approved
+    assert [f.order_id for f in back.on_bar(_bar(5, "99000", "99200", "98900", "99000"))] == ["t-00000002:entry"]
+
+    held = state(back)
+    for bar in (_bar(6, "99000", "99200", "98900", "99000"), _bar(6, "99000", "99200", "97000", "97500")):
+        for e in (back, back, reopen()):  # retry, and after another restart; the second bar is below the NEW stop too
+            with pytest.raises(LifecycleError, match="does not belong to the held lifecycle"):
+                e.on_bar(bar)
+            assert state(e) == held
+    assert SqlJournal.open(sm, genesis).entries[:len(history)] == history

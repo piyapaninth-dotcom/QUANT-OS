@@ -769,4 +769,6 @@ with nothing to sell. After a new entry in that symbol, touching the old stop ra
 bar back every time, so the account could not advance. Now every order of the symbol still waiting is cancelled
 (`sibling_flat`), including the exit that emptied the position. Journals already written are not repaired. No
 such account is known to exist: only the unmerged `paper.cli` saves one outside tests, and it has not been run on real
-data. An old one would fail closed (the bar is refused and rolled back), not post wrong money.
+data. An old one is not refused while flat and still accepts a new buy. Once a later bar touches the old stop, that
+bar and every retry are refused and rolled back: no wrong money is posted, but the new position's own stop and
+target cannot run either, so such an account needs manual recovery (tested in `test_paper_m5_acceptance.py`).
