@@ -789,3 +789,17 @@ Verification (2026-12-28, after the reviewer's audit): with no valued point `max
 null, not zero; `max_drawdown_is_lower_bound` says when a point is unknown; both responses carry `candles_sha256` of
 the candle rows used, so a correction is visible; only closed candles are read, all symbols in one query; drawdown
 answers 409 if the journal head moved during the request. Correlation is descriptive, not a cause.
+
+## D-048: first portfolio page, and two local-browser guards (2026-12-28, owner approved)
+
+`/portfolio` is a static page like the price chart. It reads `/paper/portfolio` and `/paper/risk`, shows their text
+unchanged, shows nothing if they describe different journal entries (3 tries), and keeps the operator token only in
+memory. No write controls.
+
+Guards: the app answers only to `localhost`, `127.0.0.1` and `[::1]` (against DNS rebinding), and refuses a non-GET
+request whose `Origin` is another site. Kill-switch engage stays without a token on purpose, so anything can stop
+trading; the reviewer asked for a token and the owner kept it open. Accepted risk: any program on this computer can
+engage it, because it sends no `Origin`; the check only stops other websites.
+
+Deferred by the owner: Next.js (with Vitest and Playwright) until there are more pages than plain files carry well, and
+user accounts and roles until more than one person needs the app.
