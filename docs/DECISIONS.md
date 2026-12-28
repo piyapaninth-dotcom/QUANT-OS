@@ -773,3 +773,19 @@ data. An old one still rebuilds, but a new buy of the affected symbol is refused
 symbols trade normally. If it had already accepted such a buy, then once a bar touches the old stop, that
 bar and every retry are refused and rolled back: no wrong money is posted, but the new position's own stop and
 target cannot run either, so such an account needs manual recovery (tested in `test_paper_m5_acceptance.py`).
+
+## D-047: drawdown history and price correlation are calculated on request (2026-12-27)
+
+`GET /paper/drawdown?timeframe=1h|1d` and `GET /paper/correlation`, both operator token, nothing stored. Drawdown
+takes cash and holdings from the verified journal and prices from the stored closed candles; a held symbol without a
+candle makes the point unknown, so `max_drawdown_pct` is only a lower bound when `unknown_points` is above zero.
+Correlation is Pearson on daily returns over the last 30 stored days, at least 20 shared, otherwise no number.
+
+Display only: the risk engine keeps its static `correlation_groups` and its own peak, which advances only at
+submissions, so `/paper/risk` and the history can show different drawdowns. Limits: candle closes only; a corrected
+candle changes the history; every point is recomputed and returned on each call.
+
+Verification (2026-12-28, after the reviewer's audit): with no valued point `max_drawdown_pct` and `peak_equity` are
+null, not zero; `max_drawdown_is_lower_bound` says when a point is unknown; both responses carry `candles_sha256` of
+the candle rows used, so a correction is visible; only closed candles are read, all symbols in one query; drawdown
+answers 409 if the journal head moved during the request. Correlation is descriptive, not a cause.
