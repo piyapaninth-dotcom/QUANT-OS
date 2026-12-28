@@ -784,3 +784,8 @@ Correlation is Pearson on daily returns over the last 30 stored days, at least 2
 Display only: the risk engine keeps its static `correlation_groups` and its own peak, which advances only at
 submissions, so `/paper/risk` and the history can show different drawdowns. Limits: candle closes only; a corrected
 candle changes the history; every point is recomputed and returned on each call.
+
+Verification (2026-12-28, after the reviewer's audit): with no valued point `max_drawdown_pct` and `peak_equity` are
+null, not zero; `max_drawdown_is_lower_bound` says when a point is unknown; both responses carry `candles_sha256` of
+the candle rows used, so a correction is visible; only closed candles are read, all symbols in one query; drawdown
+answers 409 if the journal head moved during the request. Correlation is descriptive, not a cause.

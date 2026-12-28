@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -22,7 +22,16 @@ from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
 from tradeplat.core.timeframes import Timeframe
-from tradeplat.db import SystemState, audit, db_ok, get_state, make_sessionmaker, recent_audit, utcnow
+from tradeplat.db import (
+    PaperJournalHeadRow,
+    SystemState,
+    audit,
+    db_ok,
+    get_state,
+    make_sessionmaker,
+    recent_audit,
+    utcnow,
+)
 from tradeplat.market_data.candle_api import (
     DEFAULT_LIMIT,
     CandleApiCode,
@@ -266,12 +275,17 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     def paper_drawdown(request: Request, timeframe: Literal["1h", "1d"] = "1d",
                        c: PaperConfig = Depends(paper_config), j: SqlJournal = Depends(paper_journal),
                        s: Session = Depends(session)) -> dict[str, Any]:
-        return drawdown_view(j, s, request.app.state.risk, c.policy(), participation=c.participation,
-                             allowed=operator_allowlist(os.environ), now=utcnow(), timeframe=Timeframe(timeframe))
+        out = drawdown_view(j, s, request.app.state.risk, c.policy(), participation=c.participation,
+                            allowed=operator_allowlist(os.environ), now=utcnow(), timeframe=Timeframe(timeframe))
+        # The journal was read before the candles: a trade recorded in between would be missing from the newest point.
+        head = select(PaperJournalHeadRow.head_hash).where(PaperJournalHeadRow.journal_id == j.journal_id)
+        if s.scalar(head) != j.head_hash:
+            raise HTTPException(409, "the paper journal changed while it was being read; try again")
+        return out
 
     @app.get("/paper/correlation")  # market data only, so it works before any paper account exists
     def paper_correlation(s: Session = Depends(session), _: str = Depends(operator)) -> dict[str, Any]:
-        return correlation_view(s)
+        return correlation_view(s, now=utcnow())
 
     @app.get("/audit")
     def audit_log(s: Session = Depends(session), _: str = Depends(operator)) -> list[dict[str, Any]]:
