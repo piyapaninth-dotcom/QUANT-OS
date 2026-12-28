@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from tradeplat.ai.research import Report, ReportRejected, load_context, provider_for, research
 from tradeplat.analytics.errors import AnalyticsError
@@ -52,7 +53,10 @@ from tradeplat.paper.readmodel import UntrustedJournal, orders_view, reconciliat
 from tradeplat.paper.recovery import operator_allowlist
 
 log = logging.getLogger("api")
-STATIC = Path(__file__).parent / "static"  # the price chart page
+STATIC = Path(__file__).parent / "static"  # the price chart and portfolio pages
+# The only names this localhost app answers to. Without the check, a website whose name is re-pointed at 127.0.0.1
+# (DNS rebinding) could use the routes that need no token.
+LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
 
 # Audit identities are decided by the server, never taken from the request (D-012). Defined in core/identity.py.
 
@@ -99,10 +103,27 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     app = FastAPI(title="tradeplat", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+    @app.middleware("http")
+    async def same_origin_writes(request: Request, call_next: Callable[[Request], Any]) -> Response:
+        # A browser names the page that sent a write; another website must not stop trading (D-048). Tools send none.
+        origin = request.headers.get("origin")
+        own = f"{request.url.scheme}://{request.headers.get('host')}"
+        if request.method not in ("GET", "HEAD") and origin is not None and origin != own:
+            return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+        response: Response = await call_next(request)
+        return response
+
+    test_host = ["testserver"] if settings.app_env == "test" else []  # the name FastAPI's test client sends
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS + test_host, www_redirect=False)
+
     @app.get("/", include_in_schema=False)
     def chart_page() -> FileResponse:
         # no-cache: without it a browser can keep showing the page from before an update
         return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/portfolio", include_in_schema=False)
+    def portfolio_page() -> FileResponse:  # holds no data itself: the page asks for it with the operator token
+        return FileResponse(STATIC / "portfolio.html", headers={"Cache-Control": "no-cache"})
 
     @app.exception_handler(UntrustedJournal)
     def untrusted_journal(_: Request, exc: UntrustedJournal) -> JSONResponse:
