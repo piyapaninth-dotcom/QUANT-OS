@@ -49,23 +49,28 @@ def test_page_logic():
     logic = re.search(r'<script id="logic">(.*?)</script>', PAGE.read_text("utf-8"), re.S).group(1)
     script = logic + """
 const answer = (seq) => ({ provenance: { journal_seq: seq, state_fingerprint: "f" + seq } });
+// one number per journal-stamped answer: portfolio, risk, portfolio again
 const run = async (seqs) => {
   let n = 0;
-  try { const [p] = await readBoth(async () => answer(seqs[n++])); return [p.provenance.journal_seq, n]; }
+  const get = async (url) => url.endsWith("orders") || url.endsWith("trades") ? [] : answer(seqs[n++]);
+  try { const [p] = await readAll(get); return [p.provenance.journal_seq, n]; }
   catch (e) { return ["refused", n]; }
 };
 (async () => {
   const p = { provenance: answer(1).provenance, valuation: "unavailable", equity: null, cash: "0.10000000000000000001",
     positions: [{ symbol: "BTCUSDT", qty: "1", cost: "2", mark: null, value: null, unrealized_pnl: null }] };
   const r = { limits: null, events: [], drawdown_pct: null, kill_switch: false };
-  console.log(JSON.stringify([await run([1, 1]), await run([1, 2, 2, 2]), await run([1, 2, 1, 2, 1, 2]),
-    sections(p, r)[1][2].slice(0, 2), sections(p, r)[2][2][0]]));
+  console.log(JSON.stringify([await run([1, 1, 1]), await run([1, 1, 2, 2, 2, 2]),
+    await run([1, 2, 1, 2, 1, 2, 1, 2, 1]),
+    sections(p, r, [], [])[1][2].slice(0, 2), sections(p, r, [], [])[2][2][0],
+    sections(p, r, [{ order_id: "a", terminal_reason: null }, { order_id: "b" }], [])[5][2].map((x) => [x[0], x[8]])]));
 })();
 """
     node = str(shutil.which("node"))  # our own script, on stdin
     out = subprocess.run([node, "-"], input=script, capture_output=True, text=True,  # noqa: S603
                          encoding="utf-8", check=True)
-    same, retried, never, money, position = json.loads(out.stdout)
-    assert same == [1, 2] and retried == [2, 4] and never == ["refused", 6]
+    same, retried, never, money, position, orders = json.loads(out.stdout)
+    assert same == [1, 3] and retried == [2, 6] and never[0] == "refused"
+    assert orders == [["b", ""], ["a", ""]]
     assert money == [["Equity", "unknown"], ["Cash", "0.10000000000000000001"]]
     assert position == ["BTCUSDT", "1", "2", "unknown", "unknown", "unknown", "unknown"]

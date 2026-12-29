@@ -42,17 +42,19 @@ const PROBLEMS = {
 // values are the app's own decimal text, shown unchanged: never converted to a float
 const shown = (value) => value === null || value === undefined ? "unknown" : String(value);
 
-// both answers must describe the same journal entry, or nothing is shown
-async function readBoth(get) {
+// all answers must describe the same journal entry, or nothing is shown. Orders and trades carry no entry number,
+// so the portfolio is read before and after them: the journal only grows, so no change at the ends means none between.
+async function readAll(get) {
+  const entry = (x) => x.provenance.journal_seq + " " + x.provenance.state_fingerprint;
   for (let i = 0; i < ATTEMPTS; i++) {
-    const [p, r] = await Promise.all([get("/paper/portfolio"), get("/paper/risk")]);
-    if (p.provenance.journal_seq === r.provenance.journal_seq
-        && p.provenance.state_fingerprint === r.provenance.state_fingerprint) return [p, r];
+    const p = await get("/paper/portfolio");
+    const [r, orders, trades] = await Promise.all(["/paper/risk", "/paper/orders", "/paper/trades"].map(get));
+    if (entry(r) === entry(p) && entry(await get("/paper/portfolio")) === entry(p)) return [p, r, orders, trades];
   }
   throw new Error("The account changed while it was being read. Press refresh.");
 }
 
-function sections(p, r) {
+function sections(p, r, orders, trades) {
   const money = [["Equity", "equity"], ["Cash", "cash"], ["Available cash", "available_cash"],
     ["Reserved cash", "reserved_cash"], ["Unrealized P&L", "unrealized_pnl"],
     ["Realized P&L (net)", "realized_pnl_net"], ["Realized today", "realized_pnl_today"],
@@ -76,6 +78,12 @@ function sections(p, r) {
     ["Risk limits", ["Limit", "Used", "Allowed", "Reached"], limits || [["unknown", "unknown", "unknown", "unknown"]]],
     ["Refused orders and risk events", ["When", "Kind", "Order", "Reasons"],
       r.events.map((e) => [e.at, e.kind, e.subject, e.violations.join(", ")])],
+    // shortcut: every order and trade is listed; page them once the account has hundreds
+    ["Orders (newest first)", ["Order", "Coin", "Side", "Kind", "Status", "Quantity", "Filled", "Remaining", "Ended because"],
+      orders.map((o) => [o.order_id, o.symbol, o.side, o.kind, o.status, o.original_qty, o.filled_qty,
+        o.remaining_qty, o.terminal_reason || ""]).reverse()],
+    ["Trades (newest first)", ["When", "Coin", "Side", "Quantity", "Price", "Fee", "Order"],
+      trades.map((x) => [x.at, x.symbol, x.side, x.qty, x.price, x.fee, x.order_id]).reverse()],
   ];
 }
 </script>
@@ -123,7 +131,7 @@ $("form").onsubmit = async (event) => {
   clear("Loading…");  // old numbers never stay on screen beside a new message
   const mine = asked;
   try {
-    const parts = sections(...await readBoth(get)).map(table);
+    const parts = sections(...await readAll(get)).map(table);
     if (mine !== asked) return;
     $("tables").replaceChildren(...parts);
     say("Read-only. This app never places or runs orders by itself; press refresh to read again.");
