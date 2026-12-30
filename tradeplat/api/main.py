@@ -1,8 +1,12 @@
 """HTTP API. Run: uvicorn tradeplat.api.main:app --host 127.0.0.1 --no-proxy-headers (after `alembic upgrade head`)."""
 import hmac
 import logging
+import math
 import os
 import re
+import threading
+import time
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -67,6 +71,9 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }
+
+# After this many wrong operator tokens within the window, protected routes answer 429, right token or not.
+MAX_WRONG_TOKENS, WRONG_TOKEN_WINDOW_S = 10, 60.0
 
 # Audit identities are decided by the server, never taken from the request (D-012). Defined in core/identity.py.
 
@@ -156,13 +163,28 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         with request.app.state.sessions() as s, s.begin():
             yield s
 
+    # shortcut: counted in this process only and reset by a restart; share the count if more than one process serves
+    wrong_tokens: deque[float] = deque()
+    wrong_tokens_lock = threading.Lock()  # routes run in threads: parallel guesses must not slip past the count
+
     def operator(request: Request, authorization: str = Header(default="")) -> str:
         secret = _operator_secret(request)
         # A blank `OPERATOR_TOKEN=` in .env parses as "", which would match a missing header: refuse instead.
         if not secret:
             raise HTTPException(503, "OPERATOR_TOKEN not configured")
-        if not _token_matches(secret, authorization):
-            raise HTTPException(401, "invalid operator token")
+        with wrong_tokens_lock:
+            now = time.monotonic()
+            while wrong_tokens and now - wrong_tokens[0] >= WRONG_TOKEN_WINDOW_S:
+                wrong_tokens.popleft()
+            if len(wrong_tokens) >= MAX_WRONG_TOKENS:
+                wait = str(math.ceil(wrong_tokens[0] + WRONG_TOKEN_WINDOW_S - now))
+                raise HTTPException(429, "too many wrong operator tokens", headers={"Retry-After": wait})
+            if not _token_matches(secret, authorization):
+                if authorization:  # a request that offers nothing guesses nothing
+                    wrong_tokens.append(now)
+                    if len(wrong_tokens) == MAX_WRONG_TOKENS:
+                        log.warning("too many wrong operator tokens: protected routes paused")
+                raise HTTPException(401, "invalid operator token")
         return LOCAL_OPERATOR
 
     @app.get("/health")

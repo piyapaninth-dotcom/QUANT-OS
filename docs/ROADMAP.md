@@ -17,7 +17,7 @@ Legend: ✅ done (acceptance met, tests pass) · 🟡 in progress · ⬜ not sta
 | 7 | Portfolio & risk APIs | ✅ **2026-12-28, owner sign-off** (D-029..D-031, D-047; CI run #143 on `0a867f9` passed). `GET /paper/portfolio` and `/paper/risk` (operator token) over a verified journal. Drawdown history and price correlation are calculated from the journal and stored candles (D-047), display only. Nothing in the running app creates a paper journal yet (only the local `paper.cli` does). Paths have no `/api/v1` prefix, like the other endpoints (D-025); rejected orders are in `/paper/risk` under `events` |
 | 8 | AI research copilot | ✅ Offline part, signed off by the owner 2026-12-26: `python -m tradeplat.ai.research` with a pretend provider, also shown under the price chart (`/api/v1/ai/report`). Not built: a real AI provider, news, portfolio-aware research, stored reports. AI-driven trading is not allowed (D-004) |
 | 9 | Frontend | 🟡 Started: read-only price chart at `/` and portfolio page with order and trade history, drawdown by day and price correlation at `/portfolio` (D-047, D-048), both plain pages. User accounts and Next.js are deferred by the owner. The other pages are not built |
-| 10 | Hardening & release | 🟡 Started: manual backup and restore with a records check (`python -m tradeplat.backup`, docs/DATABASE.md). No schedule. Not done: other failure drills, security review, performance check, documentation review |
+| 10 | Hardening & release | 🟡 Started: manual backup and restore with a records check (`python -m tradeplat.backup`, docs/DATABASE.md). No schedule. Browser safety headers, `/docs` off and a limit on wrong operator tokens are in place. Deferred: backup encryption and retention, removing inline scripts so the browser policy can forbid them. Not done: other failure drills, a full security review, performance check, a full documentation review |
 
 Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the docs it touches are updated.
 
@@ -174,7 +174,9 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 | 2.1 PostgreSQL behaviour (NUMERIC, correction race, rollback triggers, alembic check) has only run on SQLite so far | Medium | The tests exist (`tests/test_market_integrity.py`, `test_market_postgres.py`, parametrized `empty_db`/`migrated_db`) and run on the CI PostgreSQL 16 service; first CI run must be green before 2.2 relies on them |
 | `store_candles` does not check candle closure; same-slot insert race rolls back the loser's whole batch | Medium | Retry implemented in 2.3c (D-018), merged into `main`. Closure rule: applied by the offline 2.3d cycle (D-019), passed CI on its feature branch (run #14), since merged into `main`; `store_candles` itself still does not check it |
 | Migrations 0007 and 0008 both follow 0006 | Medium | ✅ Resolved 2026-12-23: joined by `0009` (D-036); a journal written at 0008 survives the upgrade (tested on PostgreSQL in CI run #106) |
-| No user accounts / rate limiting / CORS: localhost only | Medium | M9 |
+| No user accounts, CORS or general rate limiting (only wrong operator tokens are limited): localhost only | Medium | M9 |
+| The browser policy still allows inline scripts | Low | Use script hashes or separate files |
+| Backups are manual and unencrypted, with no retention rule | Low | Deferred |
 | Duplicate-trade protection relies on the caller's `seen_trade_ids` | Medium | M5 (persisted idempotency keys) |
 | Correlation groups are static | Low | M3/M7 |
 | `starlette.testclient` deprecation warning (`httpx`) | Low | Watch upstream |
