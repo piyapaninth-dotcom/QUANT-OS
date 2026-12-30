@@ -59,6 +59,7 @@ def save(url: str, target: Path) -> None:
     if target.exists():
         raise ValueError(f"{target} already exists; a backup is never overwritten")
     target.parent.mkdir(parents=True, exist_ok=True)
+    target.touch(mode=0o600, exist_ok=False)  # owner only; Windows ignores the mode and uses the folder's permissions
     # SQLite's own online backup: a consistent copy even while another process writes, unlike copying the file
     with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
         src.backup(dst)

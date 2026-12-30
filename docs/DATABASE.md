@@ -182,7 +182,7 @@ No new table, no migration (the schema is unchanged since revision 0006), no str
 
 ## Backups
 
-Manual only: nothing backs up on a schedule. A backup holds the database, not `.env` or `config/`. Keep a copy of
+Manual only: nothing backs up on a schedule, encrypts a backup or deletes old ones. On Linux a saved SQLite file is readable by its owner only; on Windows, and for the PostgreSQL dump, the folder's permissions apply. A backup holds the database, not `.env` or `config/`. Keep a copy of
 `config/risk.toml` and `config/paper.toml` with it: a changed one makes the paper account unreadable (D-045). Keep
 backups on another disk.
 
@@ -230,8 +230,8 @@ docker compose run --rm -T api python -m tradeplat.backup check
 docker compose up -d api
 ```
 
-CI runs these steps on an empty account (the kill switch is the marker). A PostgreSQL dump holding paper trades has not
-been restored in a test.
+CI runs these steps under Compose on an empty account (the kill switch is the marker). `tests/test_backup_drill.py`
+restores an account that holds trades, with `pg_dump` and `pg_restore` against CI's PostgreSQL 16, and rebuilds it.
 
 
 ## Network authorization (migration 0007, D-035)
