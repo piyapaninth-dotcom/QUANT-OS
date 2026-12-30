@@ -96,6 +96,20 @@ jobs:
           assert h['status'] == 'ok' and h['db'] is True, h
           assert h['mode'] == 'PAPER' and h['live_trading_enabled'] is False, h
           print('health ok:', h)"
+      - name: Backup and restore drill (docs/DATABASE.md)
+        run: |
+          curl -fsS -X POST http://127.0.0.1:8000/kill-switch/engage -H 'Content-Type: application/json' \
+            -d '{"reason": "backup drill marker"}'
+          docker compose exec -T db pg_dump -U tradeplat -Fc -f /tmp/tradeplat.dump tradeplat
+          docker compose cp db:/tmp/tradeplat.dump tradeplat.dump
+          docker compose stop api
+          docker compose cp tradeplat.dump db:/tmp/restore.dump
+          docker compose exec -T db createdb -U tradeplat tradeplat_restore
+          docker compose exec -T db pg_restore -U tradeplat -d tradeplat_restore --exit-on-error /tmp/restore.dump
+          docker compose exec -T db psql -U tradeplat -d postgres -v ON_ERROR_STOP=1 \
+            -c "ALTER DATABASE tradeplat RENAME TO tradeplat_old" -c "ALTER DATABASE tradeplat_restore RENAME TO tradeplat"
+          docker compose run --rm -T api python -m tradeplat.backup check | tee check.txt
+          grep -q "kill switch: ON" check.txt
       - name: Logs on failure
         if: failure()
         run: docker compose logs

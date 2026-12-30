@@ -182,7 +182,56 @@ No new table, no migration (the schema is unchanged since revision 0006), no str
 
 ## Backups
 
-Not configured yet (Milestone 10): `pg_dump` for Postgres. The SQLite dev database is disposable.
+Manual only: nothing backs up on a schedule. A backup holds the database, not `.env` or `config/`. Keep a copy of
+`config/risk.toml` and `config/paper.toml` with it: a changed one makes the paper account unreadable (D-045). Keep
+backups on another disk.
+
+`python -m tradeplat.backup check` verifies the paper journal (hash chain and replay), and prints the last entry hash,
+and the kill switch. A valid chain shows consistency, not that nothing is missing: an older
+copy also verifies, so compare the hash with the one printed when the backup was made.
+
+**After any restore**, review the provider restrictions before going online: the copy may predate a ban or block
+(D-020). The check command does not show them. Under Compose:
+
+```powershell
+docker compose exec -T db psql -U tradeplat -c "SELECT provider, manual_block, ban_until, cooldown_until FROM provider_state"
+```
+
+For SQLite, run the same `SELECT` on `tradeplat.db` in any SQLite tool. Empty ban and cooldown columns do not prove
+the exchange has lifted anything: if unsure, wait before going online.
+
+### SQLite (local)
+
+```powershell
+.venv\Scripts\python -m tradeplat.backup save backups\2026-12-30.db   # safe while the app runs; never overwrites
+```
+
+Restore: stop the app and every command, rename `tradeplat.db` (keep it), copy the backup to `tradeplat.db`, then run
+`.venv\Scripts\python -m tradeplat.backup check`.
+
+### PostgreSQL (Docker Compose)
+
+The dump is written inside the container and copied out, because PowerShell's `>` can damage binary files.
+
+```powershell
+docker compose exec -T db pg_dump -U tradeplat -Fc -f /tmp/tradeplat.dump tradeplat
+docker compose cp db:/tmp/tradeplat.dump backups/tradeplat.dump
+```
+
+Restore into a new database, so the old one is kept:
+
+```powershell
+docker compose stop api
+docker compose cp backups/tradeplat.dump db:/tmp/restore.dump
+docker compose exec -T db createdb -U tradeplat tradeplat_restore
+docker compose exec -T db pg_restore -U tradeplat -d tradeplat_restore --exit-on-error /tmp/restore.dump
+docker compose exec -T db psql -U tradeplat -d postgres -c "ALTER DATABASE tradeplat RENAME TO tradeplat_old" -c "ALTER DATABASE tradeplat_restore RENAME TO tradeplat"
+docker compose run --rm -T api python -m tradeplat.backup check
+docker compose up -d api
+```
+
+CI runs these steps on an empty account (the kill switch is the marker). A PostgreSQL dump holding paper trades has not
+been restored in a test.
 
 
 ## Network authorization (migration 0007, D-035)
