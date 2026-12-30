@@ -36,7 +36,7 @@ const ATTEMPTS = 3;
 const PROBLEMS = {
   401: "Wrong operator password.",
   404: "No paper account exists yet. Create one with the paper.cli command.",
-  409: "The paper records failed verification, so no numbers are shown.",
+  409: "The paper records failed verification or changed while being read. No numbers are shown; press refresh.",
   503: "The app is not configured for this (operator password or paper settings missing).",
 };
 // values are the app's own decimal text, shown unchanged: never converted to a float
@@ -44,17 +44,20 @@ const shown = (value) => value === null || value === undefined ? "unknown" : Str
 
 // all answers must describe the same journal entry, or nothing is shown. Orders and trades carry no entry number,
 // so the portfolio is read before and after them: the journal only grows, so no change at the ends means none between.
+// Correlation comes from stored prices only, not from the journal.
 async function readAll(get) {
   const entry = (x) => x.provenance.journal_seq + " " + x.provenance.state_fingerprint;
   for (let i = 0; i < ATTEMPTS; i++) {
     const p = await get("/paper/portfolio");
-    const [r, orders, trades] = await Promise.all(["/paper/risk", "/paper/orders", "/paper/trades"].map(get));
-    if (entry(r) === entry(p) && entry(await get("/paper/portfolio")) === entry(p)) return [p, r, orders, trades];
+    const [r, orders, trades, history, correlation] = await Promise.all(["/paper/risk", "/paper/orders",
+      "/paper/trades", "/paper/drawdown?timeframe=1d", "/paper/correlation"].map(get));
+    if (entry(r) === entry(p) && entry(history) === entry(p) && entry(await get("/paper/portfolio")) === entry(p))
+      return [p, r, orders, trades, history, correlation];
   }
   throw new Error("The account changed while it was being read. Press refresh.");
 }
 
-function sections(p, r, orders, trades) {
+function sections(p, r, orders, trades, history, correlation) {
   const money = [["Equity", "equity"], ["Cash", "cash"], ["Available cash", "available_cash"],
     ["Reserved cash", "reserved_cash"], ["Unrealized P&L", "unrealized_pnl"],
     ["Realized P&L (net)", "realized_pnl_net"], ["Realized today", "realized_pnl_today"],
@@ -84,6 +87,17 @@ function sections(p, r, orders, trades) {
         o.remaining_qty, o.terminal_reason || ""]).reverse()],
     ["Trades (newest first)", ["When", "Coin", "Side", "Quantity", "Price", "Fee", "Order"],
       trades.map((x) => [x.at, x.symbol, x.side, x.qty, x.price, x.fee, x.order_id]).reverse()],
+    // may differ from "Drawdown %" above: that one is the risk engine's, updated only when an order is submitted
+    ["Drawdown from daily closes", ["Item", "Value"], [
+      ["Largest drawdown %", (history.max_drawdown_is_lower_bound && history.max_drawdown_pct !== null
+        ? "at least " : "") + shown(history.max_drawdown_pct)],
+      ["Highest equity", shown(history.peak_equity)], ["Days without a price", history.unknown_points]]],
+    ["Equity by day (newest first)", ["Candle closed (UTC)", "Equity", "Drawdown %", "Missing price"],
+      history.points.map((x) => [x.at, shown(x.equity), shown(x.drawdown_pct), x.missing_prices.join(", ")]).reverse()],
+    ["Price correlation, last " + correlation.window_days + " days (1 = move together)",
+      ["Coins", "Correlation", "Days compared", "Why unknown"],
+      correlation.pairs.map((x) => [x.symbols.join(" / "), shown(x.correlation), x.shared_days,
+        (x.reason || "").replaceAll("_", " ")])],
   ];
 }
 </script>
