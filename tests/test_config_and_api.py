@@ -89,7 +89,8 @@ def test_blank_operator_token_from_env_file_locks_endpoints(tmp_path, method, pa
 
 
 @pytest.mark.parametrize("method,path,body", PROTECTED)
-def test_missing_or_wrong_credentials_rejected(client, method, path, body):
+def test_missing_or_wrong_credentials_rejected(client, monkeypatch, method, path, body):
+    monkeypatch.setattr("tradeplat.api.main.MAX_WRONG_TOKENS", 100)  # this test is about which forms are refused
     client.post("/kill-switch/engage", json={"reason": "engage first"})
     bad = [
         {}, {"Authorization": ""}, {"Authorization": "Bearer"}, {"Authorization": "Bearer "},
@@ -104,6 +105,22 @@ def test_missing_or_wrong_credentials_rejected(client, method, path, body):
     assert client.get("/health").json()["kill_switch"] is True  # still engaged: no bad credential released it
     actions = [a["action"] for a in client.get("/audit", headers={"Authorization": "Bearer op-secret"}).json()]
     assert "kill_switch_release" not in actions
+
+
+def test_wrong_tokens_are_limited_but_the_stop_still_works(client, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("tradeplat.api.main.time.monotonic", lambda: clock[0])
+    right, wrong = {"Authorization": "Bearer op-secret"}, {"Authorization": "Bearer nope"}
+    assert [client.get("/audit").status_code for _ in range(20)] == [401] * 20  # no token offered: not a guess
+    assert [client.get("/audit", headers=wrong).status_code for _ in range(10)] == [401] * 10
+    refused = client.get("/audit", headers=right)  # the right one too, or guessing would simply continue
+    assert refused.status_code == 429 and refused.headers["retry-after"] == "60"
+    assert client.post("/kill-switch/engage", json={"reason": "stop"}, headers=wrong).status_code == 200
+    clock[0] += 59.5
+    assert [client.get("/audit", headers=wrong).status_code for _ in range(20)] == [429] * 20
+    assert client.get("/audit", headers=right).headers["retry-after"] == "1"
+    clock[0] += 0.5  # guesses made while paused did not make the pause longer
+    assert client.get("/audit", headers=right).status_code == 200
 
 
 def test_bearer_scheme_is_case_insensitive(client):
