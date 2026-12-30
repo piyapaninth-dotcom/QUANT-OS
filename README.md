@@ -48,7 +48,8 @@ Keep both flags:
 - `--host 127.0.0.1`: the API has no user accounts yet and must not be reachable from other machines.
 - `--no-proxy-headers`: there is no proxy in front of the API, so a request's `X-Forwarded-For` header must not be able to fake the IP address recorded in the audit log.
 
-Then open http://localhost:8000/health or http://localhost:8000/docs.
+Then open http://localhost:8000/ (prices) or http://localhost:8000/portfolio. The list of API routes is at
+http://localhost:8000/openapi.json; the interactive `/docs` pages are off because they load code from other sites.
 
 ## Pretend trades (paper only)
 

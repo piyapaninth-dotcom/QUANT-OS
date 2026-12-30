@@ -29,6 +29,23 @@ def test_only_local_host_names_are_answered(migrated_db, host, status):
         assert c.get("/portfolio", headers={"Host": host}).status_code == status
 
 
+def test_no_page_runs_outside_code_and_every_answer_has_the_safety_headers(migrated_db):
+    with client(migrated_db, raise_server_exceptions=False) as c:
+        c.app.add_api_route("/crash", lambda: 1 / 0)
+        assert c.get("/docs").status_code == 404 and c.get("/redoc").status_code == 404
+        assert c.get("/openapi.json").status_code == 200
+        refused = c.post("/kill-switch/engage", json={"reason": "drill"}, headers={"Origin": "http://evil.example"})
+        others = [c.get("/audit"), c.put("/health"), c.get("/", headers={"Host": "evil.example"}), c.get("/crash")]
+        assert [r.status_code for r in (refused, *others)] == [403, 401, 405, 400, 500]
+        assert "op-secret" not in c.get("/openapi.json").text and migrated_db not in c.get("/openapi.json").text
+        for r in (c.get("/"), c.get("/portfolio"), c.get("/health"), c.get("/nothing"), refused, *others):
+            assert "default-src 'self'" in r.headers["content-security-policy"]
+            assert r.headers["x-frame-options"] == "DENY" and r.headers["x-content-type-options"] == "nosniff"
+            assert r.headers["referrer-policy"] == "no-referrer"
+    for page in PAGE.parent.glob("*.html"):
+        assert not re.search(r'(src|href)="(https?:)?//', page.read_text("utf-8"))
+
+
 @pytest.mark.parametrize("origin,status", [
     (None, 200), ("http://127.0.0.1:8000", 200), ("http://evil.example", 403), ("http://127.0.0.1:9999", 403),
     ("null", 403)])

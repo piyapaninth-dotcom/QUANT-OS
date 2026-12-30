@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
@@ -57,6 +57,16 @@ STATIC = Path(__file__).parent / "static"  # the price chart and portfolio pages
 # The only names this localhost app answers to. Without the check, a website whose name is re-pointed at 127.0.0.1
 # (DNS rebinding) could use the routes that need no token.
 LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+# The pages load and call only this app, and no other site may frame them. Their scripts and styles are inline.
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                               "style-src 'self' 'unsafe-inline'; "
+                               "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; "
+                               "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
 # Audit identities are decided by the server, never taken from the request (D-012). Defined in core/identity.py.
 
@@ -100,7 +110,8 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         log.info("started mode=%s risk_config=%s", settings.trading_mode, app.state.risk.sha256[:12])
         yield
 
-    app = FastAPI(title="tradeplat", lifespan=lifespan)
+    # no /docs or /redoc: they run scripts from a CDN on this app's origin, where the operator password is typed
+    app = FastAPI(title="tradeplat", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     @app.middleware("http")
@@ -115,6 +126,17 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
 
     test_host = ["testserver"] if settings.app_env == "test" else []  # the name FastAPI's test client sends
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS + test_host, www_redirect=False)
+
+    # added last so it is outermost: refusals by the two checks above carry the headers too
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next: Callable[[Request], Any]) -> Response:
+        response: Response = await call_next(request)
+        response.headers.update(SECURITY_HEADERS)
+        return response
+
+    @app.exception_handler(Exception)  # a crash is answered outside every middleware, so it sets them itself
+    def crashed(_: Request, __: Exception) -> Response:
+        return PlainTextResponse("Internal Server Error", status_code=500, headers=SECURITY_HEADERS)
 
     @app.get("/", include_in_schema=False)
     def chart_page() -> FileResponse:
