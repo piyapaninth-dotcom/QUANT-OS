@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -188,3 +190,19 @@ def test_server_launch_commands_ignore_proxy_headers():
 def test_risk_config_read_only(client):
     assert "live_trading_enabled" not in client.get("/risk/config").json()  # no live switch exists
     assert client.put("/risk/config", json={}).status_code == 405
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_an_oversized_body_is_refused_and_changes_nothing(client, chunked):
+    big = b'{"reason": "' + b"x" * 20_000 + b'"}'
+    content = iter([big[:9_000], big[9_000:]]) if chunked else big  # chunked: no Content-Length to trust
+    r = client.post("/kill-switch/engage", content=content, headers={"Content-Type": "application/json"})
+    assert r.status_code == 413 and len(r.content) < 100
+    assert r.headers["X-Frame-Options"] == "DENY"
+    assert client.get("/health").json()["kill_switch"] is False
+
+
+def test_the_longest_allowed_reason_still_engages(client):
+    body = json.dumps({"reason": "\U0001F6D1" * 500})  # each sent as 12 bytes of escapes: the worst case
+    r = client.post("/kill-switch/engage", content=body, headers={"Content-Type": "application/json"})
+    assert r.status_code == 200
