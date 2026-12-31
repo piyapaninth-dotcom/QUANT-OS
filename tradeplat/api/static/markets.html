@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QUANT OS: markets</title>
+<style>
+  body { margin: 0; background: #0f1117; color: #d7dae0; font: 14px system-ui, sans-serif; }
+  header, main, p { margin: 0; padding: 10px 16px; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 8px 0 6px; }
+  a { color: #7aa7ff; }
+  input { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
+  table { border-collapse: collapse; }
+  th, td { text-align: left; padding: 3px 18px 3px 0; border-bottom: 1px solid #2c3242; }
+  td { font-variant-numeric: tabular-nums; }
+  main { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>QUANT OS <small>paper only</small></h1>
+  <a href="/">Prices</a>
+  <a href="/portfolio">Portfolio</a>
+  <a href="/risk">Risk Center</a>
+  <label>Find a coin <input id="search" type="search" autocomplete="off"></label>
+</header>
+<p>Saved snapshots, not live prices: they change only when the download command runs. Market size is not collected.</p>
+<p id="status" role="status">Loading…</p>
+<main id="markets"></main>
+<script src="/static/table.js"></script>
+<script id="logic">
+"use strict";
+const OLD_AFTER_MS = 5 * 60000;
+// values are the app's own decimal text, shown unchanged: never converted to a float
+const shown = (value) => value === null || value === undefined ? "unknown" : String(value);
+const change = (text) => text === null ? "unknown"
+  : (text.startsWith("-") || /^[0.]+$/.test(text) ? "" : "+") + text + "%";
+
+// judged by this computer's clock, to warn only
+function saved(at, now) {
+  const age = now - Date.parse(at);
+  const minutes = Math.floor(age / 60000);
+  const ago = minutes < 60 ? minutes + " min" : minutes < 2880 ? Math.floor(minutes / 60) + " h"
+    : Math.floor(minutes / 1440) + " days";
+  return (age > OLD_AFTER_MS ? "OLD: " : "") + (minutes < 1 ? "just now" : ago + " ago");
+}
+
+async function readMarkets(get) {
+  const all = [];
+  let after = null;
+  do {
+    const page = await get("/api/v1/markets?limit=200" + (after ? "&after=" + encodeURIComponent(after) : ""));
+    all.push(...page.markets);
+    after = page.next_cursor;
+  } while (after);
+  return all;
+}
+
+function marketSection(markets, search, now) {
+  const wanted = search.trim().toUpperCase();
+  const rows = markets.filter((m) => m.symbol.includes(wanted)).map((m) => {
+    const t = m.ticker;
+    return [m.symbol, t ? t.last_price : "none saved", t ? change(t.price_change_pct_24h) : "unknown",
+      shown(t?.quote_volume_24h), shown(t?.bid), shown(t?.ask), t ? saved(t.fetched_at, now) : "never",
+      m.rules ? (m.rules.is_trading ? "trading" : "NOT trading") : "unknown"];
+  });
+  return ["Coins (" + rows.length + ")", ["Coin", "Last price", "24h change", "24h volume (quote currency)",
+    "Best bid", "Best ask", "Saved", "Exchange status when saved"], rows];
+}
+</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let markets = null;
+
+function draw() {
+  if (!markets) return;
+  const part = table(marketSection(markets, $("search").value, Date.now()));
+  part.querySelectorAll("td:first-child").forEach((cell) => cell.replaceChildren(Object.assign(
+    document.createElement("a"), { textContent: cell.textContent,
+      href: "/?symbol=" + encodeURIComponent(cell.textContent), title: "Price chart" })));
+  $("markets").replaceChildren(part);
+}
+
+async function get(url) {
+  const reply = await fetch(url, { cache: "no-store" });
+  if (!reply.ok) throw new Error("the app answered " + reply.status);
+  return reply.json();
+}
+
+async function load() {
+  try {
+    markets = await readMarkets(get);
+    $("status").textContent = markets.length ? "Click a coin for its price chart."
+      : "No prices are stored yet. Run the download command.";
+    draw();
+  } catch (error) {
+    markets = null;  // old numbers never stay on screen beside an error
+    $("markets").replaceChildren();
+    $("status").textContent = "Could not load markets: " + error.message;
+  } finally {
+    setTimeout(load, 10000);  // one at a time: the next starts only after this one ends
+  }
+}
+$("search").oninput = draw;
+load();
+</script>
+</body>
+</html>

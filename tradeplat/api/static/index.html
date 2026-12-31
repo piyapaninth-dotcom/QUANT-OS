@@ -22,6 +22,7 @@
 <body>
 <header>
   <h1>QUANT OS <small>paper only</small></h1>
+  <a href="/markets" style="color: #7aa7ff">Markets</a>
   <a href="/portfolio" style="color: #7aa7ff">Portfolio</a>
   <a href="/risk" style="color: #7aa7ff">Risk Center</a>
   <div id="symbols" role="group" aria-label="Coin"></div>
@@ -47,7 +48,7 @@ const chart = LightweightCharts.createChart(document.getElementById("chart"), {
   timeScale: { timeVisible: true },
 });
 const series = chart.addSeries(LightweightCharts.CandlestickSeries);
-let markets = [], symbol = "BTCUSDT", timeframe = "1h", asked = 0, summarised = "";
+let markets = [], symbol = new URLSearchParams(location.search).get("symbol") || "BTCUSDT", timeframe = "1h", asked = 0, summarised = "";
 
 const say = (text) => { document.getElementById("status").textContent = text; };
 const utc = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
