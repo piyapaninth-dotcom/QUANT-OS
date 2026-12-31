@@ -228,9 +228,22 @@ Restore: stop the app and every command, rename `tradeplat.db` (keep it), copy t
 The dump is written inside the container and copied out, because PowerShell's `>` can damage binary files.
 
 ```powershell
+New-Item -ItemType Directory -Force backups
 docker compose exec -T db pg_dump -U tradeplat -Fc -f /tmp/tradeplat.dump tradeplat
 docker compose cp db:/tmp/tradeplat.dump backups/tradeplat.dump
 ```
+
+Then copy the deployment identity next to it. It exists only once network access has been allowed, and it sits in the
+`state` volume (`docker volume ls` shows it as `<project>_state`), which these commands reach through the `api`
+container:
+
+```powershell
+docker compose cp api:/app/state/deployment_id.local backups/deployment_id.local
+(Get-Item backups/deployment_id.local).Length   # must be more than 0; there is no need to open the file
+```
+
+Keep the two files together and never edit the identity file or swap it for another installation's. Leave its file permissions
+as they are: after a restore the app has to read it.
 
 Restore into a new database, so the old one is kept:
 
@@ -240,11 +253,28 @@ docker compose cp backups/tradeplat.dump db:/tmp/restore.dump
 docker compose exec -T db createdb -U tradeplat tradeplat_restore
 docker compose exec -T db pg_restore -U tradeplat -d tradeplat_restore --exit-on-error /tmp/restore.dump
 docker compose exec -T db psql -U tradeplat -d postgres -c "ALTER DATABASE tradeplat RENAME TO tradeplat_old" -c "ALTER DATABASE tradeplat_restore RENAME TO tradeplat"
+docker compose create api                       # makes the container and `state` volume if they are gone
+docker compose cp backups/deployment_id.local api:/app/state/deployment_id.local   # skip if you never had one
 docker compose run --rm -T api python -m tradeplat.backup check
+docker compose run --rm -T api python -m tradeplat.market_data.network_cli status
+```
+
+`status` must not say `refused`. A missing or different identity file is refused: find the file that belongs to this
+database, and do not create a new one. If it says `ON`, the copy predates a later revoke or still holds an unexpired
+permission, so switch it off, and allow it again only after the restriction review above:
+
+```powershell
+docker compose run --rm -T api python -m tradeplat.market_data.network_cli revoke --reason "after restore" --confirm REVOKE
+```
+
+Then start the app:
+
+```powershell
 docker compose up -d api
 ```
 
-CI runs these steps under Compose on an empty account (the kill switch is the marker). `tests/test_backup_drill.py`
+CI runs these steps under Compose on an empty account (the kill switch is the marker), including losing the `state`
+volume and checking that a missing or wrong identity file is refused. `tests/test_backup_drill.py`
 restores an account that holds trades, with `pg_dump` and `pg_restore` against CI's PostgreSQL 16, and rebuilds it.
 
 
