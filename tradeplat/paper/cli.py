@@ -108,14 +108,23 @@ def _update(sm: sessionmaker[Session], ex: PaperExchange, timeframe: Timeframe, 
         print(f"warning: {len(ex.bar_gaps)} gap(s) in the candles; a stop inside a gap was not checked")
 
 
+def _note(sm: sessionmaker[Session], action: str, **detail: object) -> None:
+    """The audit note for what the journal already holds: failing to write it must not read as a refusal."""
+    try:
+        with sm() as s, s.begin():
+            audit(s, LOCAL_OPERATOR, action, **detail)
+    except DBAPIError as e:
+        print(f"warning: this command IS recorded, but its audit note could not be written ({type(e).__name__}). "
+              "Do not repeat it; check `status`.")
+
+
 def _cancel(sm: sessionmaker[Session], ex: PaperExchange, order_id: str, now: datetime) -> None:
     """Waiting buys only: cancelling a stop, target or sell would leave a holding unprotected."""
     order = ex.orders.get(order_id)
     if order is None or order.side is not Side.BUY or order.status not in LIVE:
         raise Refused("not a waiting buy order (see `status`); to leave a holding use `sell`")
     ex.cancel(order_id, action_id=uuid.uuid4().hex[:16], at=now, actor=LOCAL_OPERATOR)
-    with sm() as s, s.begin():
-        audit(s, LOCAL_OPERATOR, "paper_cancel", order_id=order_id)
+    _note(sm, "paper_cancel", order_id=order_id)
     print(f"cancelled {order_id}")
 
 
@@ -172,8 +181,7 @@ def _buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argp
                                               min_qty=rules.min_qty, max_qty=rules.max_qty,
                                               min_notional=rules.min_notional))
     decision, _ = ex.submit_entry(proposal, market, kind=OrderType.MARKET, now=now, marks=marks)
-    with sm() as s, s.begin():
-        audit(s, LOCAL_OPERATOR, "paper_buy", trade_id=trade_id, symbol=symbol, approved=decision.approved)
+    _note(sm, "paper_buy", trade_id=trade_id, symbol=symbol, approved=decision.approved)
     if not decision.approved:
         print("REJECTED by the risk engine: " + ", ".join(decision.violations))
         return 1
@@ -246,8 +254,7 @@ def main(argv: list[str] | None = None, *, clock: TrustedTimeProvider | None = N
             _cancel(sm, ex, a.order_id, now)
         elif a.command == "sell":
             ex.close_position(a.symbol, now, action_id=uuid.uuid4().hex[:16], actor=LOCAL_OPERATOR)
-            with sm() as s, s.begin():
-                audit(s, LOCAL_OPERATOR, "paper_sell", symbol=a.symbol)
+            _note(sm, "paper_sell", symbol=a.symbol)
             print(f"sell order placed for {a.symbol}; it fills on a later stored candle: run `update`")
         return 0
     except (ValueError, RuntimeError, JournalError, OSError) as e:  # RuntimeError: outdated schema

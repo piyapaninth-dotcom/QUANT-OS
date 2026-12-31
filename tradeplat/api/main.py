@@ -163,6 +163,9 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         with request.app.state.sessions() as s, s.begin():
             yield s
 
+    # scope="function": commit BEFORE the answer is sent, or a failed save would still be reported as done
+    db = Depends(session, scope="function")
+
     # shortcut: counted in this process only and reset by a restart; share the count if more than one process serves
     wrong_tokens: deque[float] = deque()
     wrong_tokens_lock = threading.Lock()  # routes run in threads: parallel guesses must not slip past the count
@@ -188,7 +191,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         return LOCAL_OPERATOR
 
     @app.get("/health")
-    def health(request: Request, s: Session = Depends(session)) -> dict[str, Any]:
+    def health(request: Request, s: Session = db) -> dict[str, Any]:
         ok = db_ok(s)
         st = get_state(s) if ok else None
         engine = s.get_bind()
@@ -208,7 +211,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     @app.get("/api/v1/candles", response_model=CandlePage)
     def candles(exchange: str | None = None, symbol: str | None = None, timeframe: str | None = None,
                 start_ms: str | None = None, end_ms: str | None = None, limit: str | None = None,
-                after: str | None = None, s: Session = Depends(session)) -> Any:
+                after: str | None = None, s: Session = db) -> Any:
         """Stored candles only, read-only; no provider is ever called. All validation is parse_query's."""
         try:
             query = parse_query(exchange=exchange, symbol=symbol, timeframe=timeframe, start_ms=_number(start_ms),
@@ -222,7 +225,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
             return _api_error(e)
 
     @app.get("/api/v1/markets", response_model=MarketsPage)
-    def markets(limit: str | None = None, after: str | None = None, s: Session = Depends(session)) -> Any:
+    def markets(limit: str | None = None, after: str | None = None, s: Session = db) -> Any:
         """Markets with stored candles or sync state, read-only; rules and tickers are null until they are stored."""
         try:
             query = parse_markets_query(limit=_number(limit), after=after)
@@ -235,7 +238,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
 
     @app.get("/api/v1/ai/report", response_model=Report)
     def ai_report(request: Request, symbol: str | None = None, timeframe: str | None = None,
-                  s: Session = Depends(session)) -> Any:
+                  s: Session = db) -> Any:
         """A research summary of stored candles, computed on request. Read-only: it cannot touch orders (D-004)."""
         # shortcut: open and uncached, fine for the offline pretend provider; a paid one needs auth and a budget first
         try:
@@ -264,7 +267,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         reason: str = Field(min_length=3, max_length=500)
 
     @app.post("/kill-switch/engage")
-    def engage(body: Reason, request: Request, s: Session = Depends(session),
+    def engage(body: Reason, request: Request, s: Session = db,
                authorization: str = Header(default="")) -> dict[str, bool]:
         # Unauthenticated on purpose: any component or person may stop trading. A wrong token still engages.
         actor = LOCAL_OPERATOR if _token_matches(_operator_secret(request), authorization) else UNAUTHENTICATED
@@ -276,7 +279,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         return {"kill_switch": True}
 
     @app.post("/kill-switch/release")
-    def release(body: Reason, s: Session = Depends(session), who: str = Depends(operator)) -> dict[str, bool]:
+    def release(body: Reason, s: Session = db, who: str = Depends(operator)) -> dict[str, bool]:
         st = get_state(s)
         st.kill_switch, st.kill_switch_reason, st.updated_at = False, None, utcnow()
         audit(s, who, "kill_switch_release", reason=body.reason)
@@ -330,7 +333,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
 
     @app.get("/paper/risk")
     def paper_risk(request: Request, c: PaperConfig = Depends(paper_config), j: SqlJournal = Depends(paper_journal),
-                   s: Session = Depends(session)) -> dict[str, Any]:
+                   s: Session = db) -> dict[str, Any]:
         out = money_view(risk_view, request, c, j)
         # System state, not journal evidence: sampled last (freshest) and stamped, outside "provenance".
         st = s.get(SystemState, 1)  # not get_state: that would create the row, and a read writes nothing
@@ -339,7 +342,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     @app.get("/paper/drawdown")
     def paper_drawdown(request: Request, timeframe: Literal["1h", "1d"] = "1d",
                        c: PaperConfig = Depends(paper_config), j: SqlJournal = Depends(paper_journal),
-                       s: Session = Depends(session)) -> dict[str, Any]:
+                       s: Session = db) -> dict[str, Any]:
         out = drawdown_view(j, s, request.app.state.risk, c.policy(), participation=c.participation,
                             allowed=operator_allowlist(os.environ), now=utcnow(), timeframe=Timeframe(timeframe))
         # The journal was read before the candles: a trade recorded in between would be missing from the newest point.
@@ -349,11 +352,11 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         return out
 
     @app.get("/paper/correlation")  # market data only, so it works before any paper account exists
-    def paper_correlation(s: Session = Depends(session), _: str = Depends(operator)) -> dict[str, Any]:
+    def paper_correlation(s: Session = db, _: str = Depends(operator)) -> dict[str, Any]:
         return correlation_view(s, now=utcnow())
 
     @app.get("/audit")
-    def audit_log(s: Session = Depends(session), _: str = Depends(operator)) -> list[dict[str, Any]]:
+    def audit_log(s: Session = db, _: str = Depends(operator)) -> list[dict[str, Any]]:
         return [{"at": a.at, "actor": a.actor, "action": a.action, "detail": a.detail} for a in recent_audit(s)]
 
     return app
