@@ -195,7 +195,8 @@ journal table holds a row, unless `-x confirm_erase_paper_journal=yes` is passed
 
 ## Backups
 
-Manual only: nothing backs up on a schedule, encrypts a backup or deletes old ones. On Linux a saved SQLite file is readable by its owner only; on Windows, and for the PostgreSQL dump, the folder's permissions apply. A backup holds the database, not `.env` or `config/`. Keep a copy of
+Manual only: nothing backs up on a schedule, encrypts a backup or deletes old ones. On Linux a saved SQLite file is readable by its owner only; on Windows, and for the PostgreSQL dump, the folder's permissions apply. A backup holds the database, not `.env`, `config/` or `deployment_id.local` (under Compose it is in the `state`
+volume). Without the matching identity file, a restored database refuses network access. Keep a copy of
 `config/risk.toml` and `config/paper.toml` with it: a changed one makes the paper account unreadable (D-045). Keep
 backups on another disk.
 

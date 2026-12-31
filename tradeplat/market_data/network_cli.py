@@ -16,7 +16,7 @@ from typing import TextIO
 
 from sqlalchemy import Engine
 
-from tradeplat.core.config import ROOT, Settings
+from tradeplat.core.config import STATE_DIR, Settings
 from tradeplat.db import make_sessionmaker
 from tradeplat.market_data.network_authorization_contract import (
     ActivationRef,
@@ -39,7 +39,7 @@ from tradeplat.market_data.network_deployment_repository import NetworkDeploymen
 from tradeplat.market_data.network_policy_repository import NetworkPolicyRepository
 
 OPERATOR = "local-operator"
-ID_PATH = ROOT / "deployment_id.local"
+ID_PATH = STATE_DIR / "deployment_id.local"
 EXIT_OK, EXIT_REFUSED = 0, 2
 
 

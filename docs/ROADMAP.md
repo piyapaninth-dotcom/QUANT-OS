@@ -180,6 +180,6 @@ Every milestone also requires: `pytest`, `ruff check .` and `mypy` pass, and the
 | Every paper read and command re-verifies the whole journal, so time grows with its length. Measured 2026-12-31 on the development PC (throwaway SQLite, one symbol, about 282 round trips reached): at 100 round trips `/paper/portfolio` 0.5s, a buy 0.4s; at 250, 1.1s and 0.7s. The portfolio page makes six such reads per refresh. Candle, chart and PostgreSQL speed not measured | Low | Revisit near 500 round trips: verify once per read, or keep the verified result until the journal head changes (that would stop noticing an edited old row, so decide first) |
 | Duplicate-trade protection relies on the caller's `seen_trade_ids` | Medium | ✅ The paper exchange keeps the ids and a rebuild restores them from the journal |
 | Correlation groups are static (the measured correlation is display only) | Low | Deferred |
-| Downloading prices needs PostgreSQL, and has not been tried under Docker Compose | Medium | Before release |
+| Under Docker Compose, network access could not be switched on (the container could not write its identity file) | Medium | ✅ Fixed: a `state` volume, checked in the CI Docker job. A real download inside Docker has not been run |
 | Minor security points from the 2026-12-31 review (docs/SECURITY.md, Known weaknesses) | Low | Before anything beyond one local user |
 | `starlette.testclient` deprecation warning (`httpx`) | Low | Watch upstream |

@@ -27,7 +27,9 @@ services:
     depends_on:
       db: {condition: service_healthy}
     ports: ["127.0.0.1:8000:8000"]   # localhost only: no user accounts yet
-    volumes: ["./config:/app/config:ro"]   # risk config mounted read-only
+    # risk config mounted read-only; `state` is shared by the API and every `compose run` command
+    volumes: ["./config:/app/config:ro", "state:/app/state"]
 
 volumes:
   pgdata:
+  state:
