@@ -753,7 +753,8 @@ paper journal. No HTTP endpoint places orders: there are no user accounts yet. E
 a target, judged by the risk engine using only stored rules and tickers. Default size is 95% of the largest the risk
 budget and per-position limits allow, because the engine checks again at the fill price. `update` feeds stored closed
 candles (1m by default; a symbol keeps the timeframe it was first fed). The database kill switch refuses new buys and
-cancels waiting ones. `buy` and `sell` need the trusted exchange time (D-039) and refuse without it (a slow
+cancels waiting ones, including ones that were waiting at an earlier stop that has since been released (the stop's
+audit note records the journal entry reached). `buy` and `sell` need the trusted exchange time (D-039) and refuse without it (a slow
 clock would let a sell fill on an earlier candle); `cancel`, `update` and `status` fall back to the computer clock.
 Stops and targets never use it. `cancel` takes only a
 waiting buy. A manual order carries confidence 0 and regime UNKNOWN.
