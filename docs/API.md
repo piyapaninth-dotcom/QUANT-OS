@@ -1,6 +1,24 @@
-# HTTP API (M2 read-only market data)
+# HTTP API
 
-Status: describes the code at `3b73cc0` (branch `feature/m2-market-data-completion`, CI run #36 green). Every field below was checked against the response models in `tradeplat/market_data/candle_api.py`, `markets_api.py` and `health.py`. These routes only read the database. They never call an exchange, never write, and are open (no token); see SECURITY.md for the deployment limits.
+The sections after the route list describe the read-only market-data routes. Their fields were checked at `3b73cc0` against the response models in `tradeplat/market_data/candle_api.py`, `markets_api.py` and `health.py`. These routes only read the database. They never call an exchange, never write, and are open (no token); see SECURITY.md for the deployment limits.
+
+## All routes
+
+| Method | Path | Operator token |
+|---|---|---|
+| GET | `/`, `/portfolio`, `/static/...` | no |
+| GET | `/health`, `/risk/config` | no |
+| GET | `/api/v1/candles`, `/api/v1/markets`, `/api/v1/ai/report` | no |
+| POST | `/kill-switch/engage` | optional (only changes the name in the audit log) |
+| POST | `/kill-switch/release` | yes |
+| GET | `/paper/orders`, `/paper/orders/{order_id}`, `/paper/trades`, `/paper/reconciliation` | yes |
+| GET | `/paper/portfolio`, `/paper/risk`, `/paper/drawdown?timeframe=1d`, `/paper/correlation` | yes |
+| GET | `/audit` | yes |
+
+There is no route that places, changes or cancels an order. Common refusals: 400 (unknown host name), 403 (a write
+from another website), 413 (body over 16 KB), 401 / 429 / 503 (wrong token / too many wrong tokens / no token
+configured). `/paper` routes also answer 404 (no paper account yet), 409 (the journal cannot be trusted or changed
+while being read) and 503 (paper config missing). Field lists for these are in `/openapi.json` and the code.
 
 Prices, quantities and volumes are JSON **strings** holding exact decimals (`PlainDecimal`), never floats. Times are UTC milliseconds (`*_ms`) or ISO-8601 UTC (`fetched_at`).
 
@@ -13,7 +31,7 @@ Top-level keys: `status` ("ok" or "degraded"), `db`, `mode`, `live_trading_enabl
 - Each series entry has `exchange`, `symbol`, `timeframe`, `storage_consistency`, `latest_stored_open_ms`, `expected_open_ms`, `lag_candles`, `lag_ms`, `last_sync_success_at` (informational only), `state` and `reason`.
 - `state` is FRESH, STALE, MISSING or UNKNOWN. **The default application has no trusted exchange-time supplier, so every series is UNKNOWN.** UNKNOWN must not be read as healthy.
 - A storage inconsistency makes that series UNKNOWN (`STORAGE_<value>`), never FRESH.
-- Each series reports `missing_recent`: holes among its last 500 candles. A series that would be FRESH but has one is UNKNOWN (`RECENT_GAPS`). `completeness` is `{checked: true, window_candles: 500}` (`{checked: false}` when the database could not be read); older history is not measured.
+- Each series reports `missing_recent`: holes among its last 500 candles. A series that would be FRESH but has one is UNKNOWN (`RECENT_GAPS`). `completeness` is `{checked: true, window_candles: 500}` (`{checked: false}`, both with a note, when the database could not be read); older history is not measured.
 
 ## GET / (price chart page)
 
@@ -45,7 +63,7 @@ Order is ascending `open_time_ms`. Response (`CandlePage`): `exchange`, `symbol`
 Each candle: `open_time_ms`, `open`, `high`, `low`, `close`, `volume`, `quote_volume` (nullable), `trade_count` (nullable), `provider_close_time_ms` (nullable), `source`, `fetched_at` (provenance, not exchange time), `revision`, `corrected` (true when revision > 1; a corrected candle carries its latest audited values).
 
 - `gaps_within_page` covers only first-to-last candle of that page: `scope`, `missing_slots` (exact), `gaps` (at most 100 entries of `first_open_ms`, `last_open_ms`, `count`), `truncated`.
-- `completeness` is `{checked: false}` and `freshness` is `{evaluated: false}`: a page proves nothing about the rest of the range or about how recent the data is.
+- `completeness` is `{checked: false}` (with a note) and `freshness` is `{evaluated: false}`: a page proves nothing about the rest of the range or about how recent the data is.
 - There is **no snapshot guarantee across requests**: candles can change between pages.
 - Errors: HTTP 400 `{"error": CODE, "detail": text}` for INVALID_EXCHANGE, INVALID_SYMBOL, INVALID_TIMEFRAME, MISSING_START, UNALIGNED_TIME, RANGE_INVERTED, LIMIT_OUT_OF_RANGE, INVALID_CURSOR; HTTP 503 for DATABASE_UNAVAILABLE and READ_INVARIANT_VIOLATED (the database answered in a way the reader cannot trust).
 
@@ -66,7 +84,7 @@ Response (`MarketsPage`): `markets`, `count`, `has_more`, `next_cursor`, `note`.
 - A page is read in one REPEATABLE READ read-only transaction on PostgreSQL. SQLite gives no such snapshot. Across pages there is never a snapshot guarantee. Ordering was checked for PostgreSQL compatibility in CI.
 - Errors: as for candles (INVALID_CURSOR, LIMIT_OUT_OF_RANGE, 503 codes).
 
-Nothing in the application writes rules or tickers yet (the fenced writers exist but no caller does), so in a normal deployment `rules` and `ticker` are null.
+Rules and tickers are written by the `download` command (D-041); until it has run, `rules` and `ticker` are null.
 
 ## CoinGecko metadata is not part of the HTTP API (D-033)
 

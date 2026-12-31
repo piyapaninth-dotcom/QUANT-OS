@@ -2,20 +2,25 @@
 
 ## Decisions
 
+Choices marked *planned* have no code yet.
+
 | Area | Choice | Why |
 |---|---|---|
-| Shape | **Modular monolith** (one Python package, one API process, one worker process) | One deploy, one DB, no network hops between risk and execution. Split out services only when load proves it. |
+| Shape | **Modular monolith** (one Python package, one API process; market data and paper trading run as local commands; a worker process is *planned*) | One deploy, one DB, no network hops between risk and execution. Split out services only when load proves it. |
 | Language | Python 3.14 everywhere: venv, Docker, CI (D-009) | Quant ecosystem, async I/O, Pydantic schemas. |
 | API | FastAPI + Uvicorn | Typed request/response validation, OpenAPI docs for free. |
 | Schemas | Pydantic v2, `extra="forbid"` | Every agent output and trade proposal is a validated object; unknown fields are rejected. |
 | DB | SQLAlchemy 2 + Alembic migrations (explicit, D-010). **SQLite in dev/test**, **PostgreSQL 16** in Docker and CI | The same models and migrations run on both. See DATABASE.md. |
 | Cache/coordination | None yet. Redis only when two processes need shared short-lived state. | YAGNI. |
 | Money math | `decimal.Decimal` everywhere in risk/sizing/execution | Float rounding in quantities and stops is a real-money bug. |
-| AI | Anthropic Claude API behind a provider interface (Phase 4) | Agents return JSON validated by Pydantic; text never reaches the exchange. |
-| Frontend | Next.js + TypeScript (Phase 10) | Talks only to the FastAPI API. |
-| Messaging | In-process async event bus (Phase 4) | No Kafka; persistence is the DB. |
+| AI | A provider interface with only a pretend, offline provider (D-044). A real provider is *planned*. | Reports are validated by Pydantic; AI output never reaches the exchange. |
+| Frontend | Two plain HTML pages served by the API (D-047, D-048). Next.js is *planned*. | Talks only to the FastAPI API. |
+| Messaging | None. An in-process event bus is *planned* if needed. | No Kafka; persistence is the DB. |
 
-## Layers
+## Layers (target design)
+
+The picture shows where the project is heading. News, the AI agents, the skeptic, the approval service and the
+self-improvement agent do not exist.
 
 ```mermaid
 flowchart LR
@@ -59,10 +64,11 @@ compiled policy -> authorization repositories -> capability request gate -> scop
 - The pure **verification contract** (`network_permission_contract.py`, `network_authorization_contract.py`) returns evidence, never permission.
 - The **capability request gate** (`network_request_gate.py`) re-reads the facts under the provider row lock on every attempt, writes the liveness marker, records restrictions and finishes the marker. The marker is not authorization.
 - The **scoped network session** (`network_session.py`, pure state machine in `network_session_state.py`) owns one gate and one transport and performs cleanup exactly once, on the request thread when a request is running.
-- The **Transport** is the existing HTTP client. A caller may pass only `httpx.MockTransport`; it builds a real one only behind a binding seal from the gate (D-038). It keeps its own in-process 418 ban memory.
+- The **Transport** is the existing HTTP client. A caller may pass only `httpx.MockTransport`; it builds a real one only behind a binding seal from the gate (D-038, used by `network_binance.py`). It keeps its own in-process 418 ban memory.
 - The **factory** (`network_factory.py`) validates a configuration and `open_real_session()` always refuses. No real session can be built.
 
-This path is not wired into ingestion, the API or any worker. Status: C8e completed and CI-verified; C8f-D committed and run-level CI-green (Pytest summaries of the green runs unread); C8f-E documentation pending review; C8f-F owner decisions pending; C9 and C10 not authorized. See D-035 for the guarantees and the limits.
+The `download` and `live` commands use this path (D-038, D-040); the API does not. Everything is off until
+`network_cli allow` switches it on, for at most 24 hours. See D-035 for the guarantees and the limits.
 
 ## Trust boundaries
 
@@ -70,7 +76,7 @@ This path is not wired into ingestion, the API or any worker. Status: C8e comple
 2. **Risk engine** (`tradeplat/trading/risk.py`) is pure deterministic code. Its config is a file loaded read-only at startup; there is no API to change it. The config hash is stored with every decision.
 3. **Execution service** is a paper simulator. No code in the app loads exchange trading credentials, and no setting exists for them. It accepts only `RiskDecision(approved=True)` plans.
 4. **Kill switch** state lives in the DB and is checked by the risk engine and the executor. Engaging is unauthenticated (any component may stop trading); releasing needs the operator token.
-5. **Network capability gate** (D-035): permission to send comes only from database authorization state verified on every attempt; the session marker is liveness. The only real paths are Binance public REST (D-038) and its notification stream (`live.py`, D-040), which write nothing but candles fetched over REST. The lock does not make check and send atomic, and a restored database can rewind this state.
+5. **Network capability gate** (D-035): permission to send comes only from database authorization state verified on every attempt; the session marker is liveness. The only real paths are Binance public REST (D-038) and its notification stream (`live.py`, D-040). The stream writes nothing itself; candles, symbol rules and tickers are stored from REST replies. The lock does not make check and send atomic, and a restored database can rewind this state.
 
 ## Trading modes
 
@@ -80,12 +86,20 @@ This path is not wired into ingestion, the API or any worker. Status: C8e comple
 
 ```
 tradeplat/
-  core/        config, logging, schemas (shared contracts)
-  trading/     risk engine + position sizing
-  api/         FastAPI app
-  db.py        SQLAlchemy models, session, schema-version check
+  core/         config, logging, schemas (shared contracts)
+  market_data/  providers, storage, validation, network permission, download and live commands
+  analytics/    indicators, market structure, volume, volatility
+  strategies/   four research strategies, scoring, explanations
+  signals/      signal history storage (PostgreSQL)
+  trading/      risk engine + position sizing
+  paper/        pretend exchange, journal, rebuild, portfolio numbers, `paper.cli`
+  backtest/     offline backtesting
+  ai/           research summary (pretend provider)
+  api/          FastAPI app and the two web pages
+  db.py         SQLAlchemy models, session, schema-version check
+  backup.py     save and check backups
 migrations/        Alembic migration scripts (alembic.ini at the root)
-config/risk.toml   risk limits (human-edited, read-only to the app)
+config/            risk.toml and paper.toml (human-edited, read-only to the app)
 tests/
 docs/
 .github/workflows/ci.yml

@@ -1,10 +1,13 @@
 # QUANT OS (package: `tradeplat`): crypto market intelligence and paper-trading platform
 
-**Status: Milestone 1 (foundation) done.** No market data, strategies or order simulation yet.
+**Paper trading only.** There is no live or testnet mode and no setting for exchange trading keys; nothing here can
+place a real order. v1 covers **spot** markets only, long-only, no leverage.
 
-**Paper trading only.** There is no live or testnet mode and no setting for exchange trading keys; nothing here can place a real order. v1 covers **spot** markets only, long-only, no leverage.
-
-See [docs/ROADMAP.md](docs/ROADMAP.md) for what exists and what's next, [docs/DECISIONS.md](docs/DECISIONS.md) for why, and [docs/](docs/) for design.
+**What works today:** stored Binance public market data, indicators and market structure, four research strategies, a
+backtester, a risk engine, a pretend exchange driven by a local command, and two read-only web pages (price chart,
+portfolio). **What does not:** user accounts, a real AI provider, news, anything that runs on a schedule, and most of
+the planned screens. The strategies are unproven research baselines. See [docs/ROADMAP.md](docs/ROADMAP.md) for the
+status of each milestone and [docs/DECISIONS.md](docs/DECISIONS.md) for why.
 
 ## Quick start (Windows / PowerShell)
 
@@ -51,16 +54,28 @@ Keep both flags:
 Then open http://localhost:8000/ (prices) or http://localhost:8000/portfolio. The list of API routes is at
 http://localhost:8000/openapi.json; the interactive `/docs` pages are off because they load code from other sites.
 
+## Market data (needs PostgreSQL)
+
+The default SQLite database can run the app and the tests, but **it cannot download prices**: the download and the
+live stream need PostgreSQL, with `DATABASE_URL` pointing to it, and network access that you switch on yourself for at
+most 24 hours.
+
+```powershell
+.venv\Scripts\python -m tradeplat.market_data.network_cli allow --reason "why" --confirm ALLOW
+```
+```powershell
+.venv\Scripts\python -m tradeplat.market_data.download --days 1
+```
+
+`network_cli status` shows whether access is on; `revoke` switches it off. The Docker Compose database publishes no
+port, and downloading from inside the Compose container has not been tried.
+
 ## Pretend trades (paper only)
 
 No real money and no exchange account. Prices come from stored market data, and every buy goes through the risk
 engine, which refuses a price older than 60 seconds (measured with the exchange's time, which the download also
-records). So: download (needs network access switched on, see
-`python -m tradeplat.market_data.network_cli --help`), then buy within a minute.
+records). So: download, then buy within a minute.
 
-```powershell
-.venv\Scripts\python -m tradeplat.market_data.download --days 1
-```
 ```powershell
 .venv\Scripts\python -m tradeplat.paper.cli buy BTCUSDT --stop <price below> --target <price above>
 ```
@@ -93,16 +108,21 @@ The API is published on `127.0.0.1:8000` only. The database has no published por
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push: Ruff, strict Mypy, pytest (migration tests on SQLite **and** PostgreSQL 16), `alembic check`, pip-audit, then a Docker build that runs the documented Compose startup sequence and checks `/health`. It needs no secrets.
+`.github/workflows/ci.yml` runs on every push: Ruff, strict Mypy, pytest (migration tests on SQLite **and** PostgreSQL 16), `alembic check`, pip-audit, then a Docker build that runs the documented Compose startup sequence, checks `/health` and drills a backup and restore. It needs no secrets.
 
 ## Endpoints
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/health` | – | DB, mode, kill switch, risk config hash |
+| GET | `/`, `/portfolio` | – | The two web pages |
+| GET | `/health` | – | DB, mode, kill switch, risk config hash, market data freshness |
+| GET | `/api/v1/candles`, `/api/v1/markets` | – | Stored market data |
+| GET | `/api/v1/ai/report` | – | Research summary (pretend AI provider) |
 | GET | `/risk/config` | – | Current risk limits (read-only) |
 | POST | `/kill-switch/engage` | – (token optional) | Stop all new trading. Body `{"reason": "..."}` |
 | POST | `/kill-switch/release` | operator token | Resume. Body `{"reason": "..."}` |
+| GET | `/paper/orders`, `/paper/orders/{id}`, `/paper/trades`, `/paper/reconciliation` | operator token | Pretend orders and trades |
+| GET | `/paper/portfolio`, `/paper/risk`, `/paper/drawdown`, `/paper/correlation` | operator token | Portfolio and risk numbers |
 | GET | `/audit` | operator token | Recent audit entries |
 
 Operator token: set `OPERATOR_TOKEN` in `.env` (generate with `python -c "import secrets; print(secrets.token_urlsafe(32))"`), send `Authorization: Bearer <token>`. If it is blank, the protected endpoints stay locked (HTTP 503).
@@ -111,15 +131,13 @@ The audit log records who acted, decided by the server and never by the request.
 
 ## Changing risk limits
 
-Edit `config/risk.toml`, restart. The app never writes this file. The SHA-256 of the file is shown on `/health` and stored with every risk decision.
+Edit `config/risk.toml`, restart. The app never writes this file. The SHA-256 of the file is shown on `/health` and stored with every risk decision. A changed file also makes an existing paper account unreadable (D-045).
 
 ## Docs
 
 - [Roadmap](docs/ROADMAP.md) · [Decisions](docs/DECISIONS.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Database & migrations](docs/DATABASE.md)
-- [Agent design](docs/AGENT_DESIGN.md)
-- [Risk management](docs/RISK_MANAGEMENT.md)
-- [Execution engine](docs/EXECUTION_ENGINE.md)
-- [Data pipeline](docs/DATA_PIPELINE.md)
+- [Architecture](docs/ARCHITECTURE.md) · [HTTP API](docs/API.md)
+- [Database, migrations and backups](docs/DATABASE.md)
+- [Risk management](docs/RISK_MANAGEMENT.md) · [Trading engine](docs/TRADING_ENGINE.md) · [Backtesting](docs/BACKTESTING.md)
 - [Security](docs/SECURITY.md)
+- Older designs, partly superseded: [Agent design](docs/AGENT_DESIGN.md) · [Execution engine](docs/EXECUTION_ENGINE.md) · [Data pipeline](docs/DATA_PIPELINE.md)

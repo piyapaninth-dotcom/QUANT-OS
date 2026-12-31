@@ -1,6 +1,7 @@
 # Trading engine (paper exchange)
 
-Status: local, unpushed, in-memory with an in-memory journal. No live trading exists or is planned for version 1.
+Status: in `main`. The exchange works in memory and records every step in a journal; `paper.cli` keeps that journal
+in the database (D-045). No live trading exists or is planned for version 1.
 
 ## Execution model
 - Orders: MARKET, LIMIT, STOP_LOSS, TAKE_PROFIT; an entry creates its protective stop and target, armed from the next bar.
@@ -32,8 +33,10 @@ Status: local, unpushed, in-memory with an in-memory journal. No live trading ex
   `may_resume_entries` (new entries allowed now) are separate. Loading never resumes trading or clears an integrity block.
 - Stale (older than the 60 s price age) or missing marks block new entries only.
 - Resume and integrity clearance are separate audited operator units, bound to the journal head and a state fingerprint,
-  by an actor in `QUANT_OPERATOR_IDS` (empty = nobody). Recovery honors them only if the bindings hold, so a forged
+  by an actor in the `QUANT_OPERATOR_IDS` environment variable (empty = nobody; it is read from the environment, not from
+  `.env`, outside Docker). Recovery honors them only if the bindings hold, so a forged
   history cannot lift a halt. The list is authorization; authenticating the caller is the API layer's job (not built).
+  The chain has no secret key, so this stops partial forgery, not someone who rewrites the whole chain.
 
 ## Known limits
 OHLCV fills (no tick data); caller-supplied marks; a valid chain proves internal consistency, not authenticity against
