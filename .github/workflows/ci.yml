@@ -111,14 +111,31 @@ jobs:
             -d '{"reason": "backup drill marker"}'
           docker compose exec -T db pg_dump -U tradeplat -Fc -f /tmp/tradeplat.dump tradeplat
           docker compose cp db:/tmp/tradeplat.dump tradeplat.dump
-          docker compose stop api
+          docker compose cp api:/app/state/deployment_id.local deployment_id.local
+          test -s deployment_id.local
+          # lose the container and the `state` volume, as on a new machine
+          docker compose rm -sf api
+          docker volume rm "$(docker volume ls -q --filter label=com.docker.compose.volume=state)"
           docker compose cp tradeplat.dump db:/tmp/restore.dump
           docker compose exec -T db createdb -U tradeplat tradeplat_restore
           docker compose exec -T db pg_restore -U tradeplat -d tradeplat_restore --exit-on-error /tmp/restore.dump
           docker compose exec -T db psql -U tradeplat -d postgres -v ON_ERROR_STOP=1 \
             -c "ALTER DATABASE tradeplat RENAME TO tradeplat_old" -c "ALTER DATABASE tradeplat_restore RENAME TO tradeplat"
+          docker compose create api
+          status() { docker compose run --rm -T api python -m tradeplat.market_data.network_cli status 2>&1 | tee status.txt; }
+          status
+          grep -q "does not match" status.txt
+          echo 00000000-0000-4000-8000-000000000000 > wrong.local
+          docker compose cp wrong.local api:/app/state/deployment_id.local
+          status
+          grep -q "does not match" status.txt
+          docker compose cp deployment_id.local api:/app/state/deployment_id.local
           docker compose run --rm -T api python -m tradeplat.backup check | tee check.txt
           grep -q "kill switch: ON" check.txt
+          status
+          grep -q "Binance public data: OFF (" status.txt
+          docker compose up -d api
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors http://127.0.0.1:8000/health
       - name: Logs on failure
         if: failure()
         run: docker compose logs
