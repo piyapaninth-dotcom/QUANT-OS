@@ -20,6 +20,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tradeplat.ai.research import Report, ReportRejected, load_context, provider_for, research
 from tradeplat.analytics.errors import AnalyticsError
@@ -75,6 +76,9 @@ SECURITY_HEADERS = {
 # After this many wrong operator tokens within the window, protected routes answer 429, right token or not.
 MAX_WRONG_TOKENS, WRONG_TOKEN_WINDOW_S = 10, 60.0
 
+# The largest body any route takes is a kill-switch reason of 500 characters: under 7 KB even fully escaped.
+MAX_BODY_BYTES = 16_384
+
 # Audit identities are decided by the server, never taken from the request (D-012). Defined in core/identity.py.
 
 
@@ -99,6 +103,34 @@ def _api_error(e: CandleApiError) -> JSONResponse:
     return JSONResponse({"error": e.code.value, "detail": e.detail}, status_code=status)
 
 
+class BodyLimit:
+    """Refuse a larger body while it arrives, with or without a Content-Length, before anything parses or echoes it."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        body, more = bytearray(), True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":  # the caller left: do not act on half a request
+                return
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > MAX_BODY_BYTES:
+                await JSONResponse({"detail": "request body too large"}, status_code=413)(scope, receive, send)
+                return
+        unread: list[Message] = [{"type": "http.request", "body": bytes(body), "more_body": False}]
+
+        async def replay() -> Message:
+            return unread.pop() if unread else await receive()
+
+        await self.app(scope, replay, send)
+
+
 def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvider = no_trusted_time) -> FastAPI:
     """`trusted_time` is the ONLY source of exchange time for /health freshness; the default supplies none (UNKNOWN)."""
     settings = settings or Settings()
@@ -120,6 +152,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     # no /docs or /redoc: they run scripts from a CDN on this app's origin, where the operator password is typed
     app = FastAPI(title="tradeplat", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.add_middleware(BodyLimit)  # added first so it is innermost: the refusals and headers below still apply
 
     @app.middleware("http")
     async def same_origin_writes(request: Request, call_next: Callable[[Request], Any]) -> Response:
