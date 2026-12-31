@@ -14,11 +14,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from tradeplat.core.config import ROOT
+from tradeplat.core.config import STATE_DIR
 from tradeplat.market_data.closure import OFFSET_WARN_MS, ClockOffset
 from tradeplat.market_data.trusted_clock import ClockRefusal, TrustedNow, trusted_now
 
-PATH = ROOT / "clock_offset.local"
+PATH = STATE_DIR / "clock_offset.local"
 log = logging.getLogger(__name__)
 
 

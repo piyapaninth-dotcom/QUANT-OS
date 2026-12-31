@@ -13,7 +13,9 @@ COPY config ./config
 COPY alembic.ini ./
 COPY migrations ./migrations
 
-RUN useradd --create-home app
+# The one folder the app may write to: deployment identity and clock note, kept in a volume by Compose.
+RUN useradd --create-home app && install -d -o app /app/state
+ENV STATE_DIR=/app/state
 USER app
 EXPOSE 8000
 

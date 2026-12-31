@@ -1,5 +1,8 @@
 """The trusted-time file (D-039): offline, fake clocks, a temporary folder."""
 import inspect
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -76,3 +79,11 @@ def test_an_unwritable_location_does_not_raise(tmp_path):
 
 def test_the_served_app_uses_the_file():
     assert "app = create_app(trusted_time=ClockFileTime())" in inspect.getsource(main)
+
+
+def test_state_dir_moves_both_written_files(tmp_path):
+    code = ("from tradeplat.market_data import clock_file, network_cli;"
+            "print(clock_file.PATH.parent); print(network_cli.ID_PATH.parent)")
+    out = subprocess.run([sys.executable, "-c", code], env={**os.environ, "STATE_DIR": str(tmp_path)},  # noqa: S603
+                         capture_output=True, text=True, check=True).stdout.split("\n")
+    assert out[:2] == [str(tmp_path), str(tmp_path)]

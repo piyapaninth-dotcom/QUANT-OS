@@ -1,5 +1,6 @@
 """Process settings (env) and risk limits (config/risk.toml)."""
 import hashlib
+import os
 import tomllib
 from decimal import Decimal
 from enum import StrEnum
@@ -9,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[2]
+# Where the app writes its two small local files (deployment identity, clock note). Docker sets a volume here.
+STATE_DIR = Path(os.environ.get("STATE_DIR") or ROOT)
 
 
 class TradingMode(StrEnum):

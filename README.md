@@ -67,8 +67,10 @@ most 24 hours.
 .venv\Scripts\python -m tradeplat.market_data.download --days 1
 ```
 
-`network_cli status` shows whether access is on; `revoke` switches it off. The Docker Compose database publishes no
-port, and downloading from inside the Compose container has not been tried.
+`network_cli status` shows whether access is on; `revoke` switches it off. With Docker, the database is PostgreSQL
+already: start it as below, then put `docker compose run --rm api` in front of each command, with `python` instead of
+`.venv\Scripts\python`, for example `docker compose run --rm api python -m tradeplat.market_data.download --days 1`.
+The paper commands work the same way.
 
 ## Pretend trades (paper only)
 

@@ -96,6 +96,15 @@ jobs:
           assert h['status'] == 'ok' and h['db'] is True, h
           assert h['mode'] == 'PAPER' and h['live_trading_enabled'] is False, h
           print('health ok:', h)"
+      # No step here contacts an exchange: `allow` only writes to the database, and the clock note is made up.
+      - name: Network access files survive between containers
+        run: |
+          docker compose run --rm -T api python -m tradeplat.market_data.network_cli allow --reason "ci check" --confirm ALLOW
+          docker compose run --rm -T api python -m tradeplat.market_data.network_cli status | tee status.txt
+          grep -q "Binance public data: ON" status.txt
+          docker compose run --rm -T api python -c "import time; from tradeplat.market_data import clock_file as c; c.save(c.ClockOffset(0, time.time_ns() // 1000000))"
+          curl -fsS http://127.0.0.1:8000/health | grep -q '"trusted_time":true'
+          docker compose run --rm -T api python -m tradeplat.market_data.network_cli revoke --reason "ci check" --confirm REVOKE
       - name: Backup and restore drill (docs/DATABASE.md)
         run: |
           curl -fsS -X POST http://127.0.0.1:8000/kill-switch/engage -H 'Content-Type: application/json' \
