@@ -274,7 +274,13 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         source = request.client.host if request.client else None
         st = get_state(s)
         st.kill_switch, st.kill_switch_reason, st.updated_at = True, body.reason, utcnow()
-        audit(s, actor, "kill_switch_engage", reason=body.reason, source_ip=source)
+        # how far the paper journal had got: paper.cli cancels every buy placed up to here, even after a release
+        # The switch is written first (SQLite then blocks other writers) and the head row is locked (PostgreSQL), so
+        # no paper command can add to the journal between this read and the save.
+        s.flush()
+        head = s.scalar(select(PaperJournalHeadRow.head_seq).where(
+            PaperJournalHeadRow.journal_id == SqlJournal.journal_id).with_for_update())
+        audit(s, actor, "kill_switch_engage", reason=body.reason, source_ip=source, journal_seq=head or 0)
         log.warning("KILL SWITCH ENGAGED by %s from %s: %s", actor, source, body.reason)
         return {"kill_switch": True}
 

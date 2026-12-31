@@ -65,7 +65,8 @@ Stored in the database (`system_state`).
 - **Engage:** `POST /kill-switch/engage`. No auth needed: anyone may stop trading.
 - **Release:** `POST /kill-switch/release`, with the operator bearer token.
 - **Audit:** every change is recorded with a server-decided identity, `local-operator` or `unauthenticated` (D-012).
-- **While engaged:** the risk engine rejects all new proposals. From Milestone 5, the paper exchange will also cancel open entry orders. Positions are not closed blindly.
+- **While engaged:** the risk engine rejects all new proposals, and the paper commands cancel waiting buys. Positions are not closed blindly: their stops and targets stay.
+- **After a release:** a buy placed before the stop stays void. The stop notes how far the paper journal had got, and the next paper command cancels every waiting buy up to there, before it reads a candle. Place it again if you still want it. The cancellation is written when that command runs, so `status` still lists the buy until then. A stop recorded before notes carried the entry number is compared by time instead.
 
 ## Defaults
 

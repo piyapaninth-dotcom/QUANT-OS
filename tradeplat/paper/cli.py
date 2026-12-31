@@ -17,6 +17,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Context, Decimal, InvalidOperation
 
+from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -32,7 +33,15 @@ from tradeplat.core.schemas import (
     TradeProposal,
 )
 from tradeplat.core.timeframes import Timeframe
-from tradeplat.db import MarketSymbolRow, SystemState, TickerRow, as_utc, audit, make_sessionmaker
+from tradeplat.db import (
+    AuditLog,
+    MarketSymbolRow,
+    SystemState,
+    TickerRow,
+    as_utc,
+    audit,
+    make_sessionmaker,
+)
 from tradeplat.market_data.clock_file import ClockFileTime
 from tradeplat.market_data.health import TrustedTimeProvider
 from tradeplat.market_data.models import Exchange
@@ -75,13 +84,33 @@ def _killed(sm: sessionmaker[Session]) -> bool:
         return bool(state and state.kill_switch)
 
 
+def _last_stop(sm: sessionmaker[Session]) -> AuditLog | None:
+    """The audit note of the latest emergency stop, released or not."""
+    with sm() as s:
+        return s.scalar(select(AuditLog).where(AuditLog.action == "kill_switch_engage")
+                        .order_by(AuditLog.id.desc()).limit(1))
+
+
+def _cancel_stopped_buy(ex: PaperExchange, order_id: str, now: datetime) -> None:
+    ex.cancel(order_id, action_id=f"kill-{uuid.uuid4().hex[:12]}", at=now, actor=LOCAL_OPERATOR)
+    print(f"kill switch: cancelled the waiting buy of {ex.orders[order_id].symbol}")
+
+
 def _update(sm: sessionmaker[Session], ex: PaperExchange, timeframe: Timeframe, now: datetime) -> None:
     """Feed every stored closed candle the account has not seen, for each symbol with a live order."""
-    if _killed(sm):  # waiting buys must not fill; stops and targets of what is held stay
-        for o in list(ex.orders.values()):
-            if o.side is Side.BUY and o.status in LIVE:
-                ex.cancel(o.order_id, action_id=f"kill-{uuid.uuid4().hex[:12]}", at=now, actor=LOCAL_OPERATOR)
-                print(f"kill switch: cancelled the waiting buy of {o.symbol}")
+    # Waiting buys must not fill during or after a stop; stops and targets of what is held stay.
+    stopped, stop = _killed(sm), _last_stop(sm)
+    reached = stop.detail.get("journal_seq") if stop else 0  # None: a stop recorded before notes carried it
+    assert ex.journal is not None  # noqa: S101  (this command only works on the stored account)
+    placed = {e.record[3]: entry.seq for entry in ex.journal.entries for e in entry.unit.evidence
+              if e.stream == "order_event" and e.record[5] == 0}  # order id -> entry that created it
+    for o in list(ex.orders.values()):
+        if o.side is not Side.BUY or o.status not in LIVE:
+            continue
+        # without the entry number, fall back to the two clocks
+        before = placed[o.order_id] <= reached if reached is not None else stop and o.created_at <= as_utc(stop.at)
+        if stopped or before:
+            _cancel_stopped_buy(ex, o.order_id, now)
     seen = len(ex.risk_events)
     for symbol in sorted({o.symbol for o in ex.orders.values() if o.status in LIVE}):
         tf = Timeframe(ex._bound_timeframe.get(symbol, timeframe))  # noqa: SLF001 - a symbol keeps its first one
@@ -131,6 +160,7 @@ def _cancel(sm: sessionmaker[Session], ex: PaperExchange, order_id: str, now: da
 def _buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argparse.Namespace,
          now: datetime) -> int:
     symbol = a.symbol
+    stop_before = getattr(_last_stop(sm), "id", None)
     if _killed(sm):
         with sm() as s, s.begin():
             audit(s, LOCAL_OPERATOR, "paper_buy_refused", symbol=symbol, reason="kill_switch_engaged")
@@ -180,10 +210,18 @@ def _buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argp
                             rules=SymbolRules(tick_size=rules.tick_size, step_size=rules.step_size,
                                               min_qty=rules.min_qty, max_qty=rules.max_qty,
                                               min_notional=rules.min_notional))
-    decision, _ = ex.submit_entry(proposal, market, kind=OrderType.MARKET, now=now, marks=marks)
+    decision, order = ex.submit_entry(proposal, market, kind=OrderType.MARKET, now=now, marks=marks)
     _note(sm, "paper_buy", trade_id=trade_id, symbol=symbol, approved=decision.approved)
     if not decision.approved:
         print("REJECTED by the risk engine: " + ", ".join(decision.violations))
+        return 1
+    # a stop that arrived while this buy was being placed may have noted the journal before the buy was in it
+    if order is not None and (_killed(sm) or getattr(_last_stop(sm), "id", None) != stop_before):
+        try:
+            _cancel_stopped_buy(ex, order.order_id, now)
+        except DBAPIError as e:
+            print(f"warning: the buy IS recorded and could not be cancelled ({type(e).__name__}). "
+                  f"Do not repeat it; run `cancel {order.order_id}`.")
         return 1
     print(f"accepted: buy {qty:f} {symbol}, stop {stop:f}, target {target:f}. It is NOT filled yet: after a later "
           f"{a.timeframe} candle is stored, run `update`.")
