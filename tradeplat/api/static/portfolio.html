@@ -22,6 +22,7 @@
 <header>
   <h1>QUANT OS <small>paper only</small></h1>
   <a href="/">Prices</a>
+  <a href="/risk">Risk Center</a>
 </header>
 <form id="form">
   <label>Operator password <input id="token" type="password" autocomplete="off" required></label>
@@ -30,6 +31,7 @@
 </form>
 <p id="status" role="status">Enter the operator password. It is kept only while this page is open.</p>
 <main id="tables"></main>
+<script src="/static/table.js"></script>
 <script id="logic">
 "use strict";
 const ATTEMPTS = 3;
@@ -108,23 +110,6 @@ const $ = (id) => document.getElementById(id);
 let token = "", asked = 0;
 
 const say = (text) => { $("status").textContent = text; };
-
-function table([title, heads, rows]) {
-  const part = document.createElement("section");
-  part.append(Object.assign(document.createElement("h2"), { textContent: title }));
-  if (!rows.length) {
-    part.append(Object.assign(document.createElement("p"), { textContent: "None." }));
-    return part;
-  }
-  const grid = document.createElement("table");
-  [heads, ...rows].forEach((cells, n) => {
-    const row = grid.insertRow();
-    cells.forEach((text) => row.append(
-      Object.assign(document.createElement(n ? "td" : "th"), { textContent: text })));
-  });
-  part.append(grid);
-  return part;
-}
 
 async function get(url) {
   const reply = await fetch(url, { headers: { Authorization: "Bearer " + token }, cache: "no-store" });

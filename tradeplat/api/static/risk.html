@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QUANT OS: risk center</title>
+<style>
+  body { margin: 0; background: #0f1117; color: #d7dae0; font: 14px system-ui, sans-serif; }
+  header, form, main, p { margin: 0; padding: 10px 16px; }
+  header, form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 18px 0 6px; }
+  a { color: #7aa7ff; }
+  input, button { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
+  #engage { background: #a12b2b; border-color: #a12b2b; color: #fff; }
+  #stop-state { font-size: 16px; font-weight: 600; }
+  table { border-collapse: collapse; }
+  th, td { text-align: left; padding: 3px 18px 3px 0; border-bottom: 1px solid #2c3242; }
+  td { font-variant-numeric: tabular-nums; }
+  main { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>QUANT OS <small>paper only</small></h1>
+  <a href="/">Prices</a>
+  <a href="/portfolio">Portfolio</a>
+</header>
+<p id="stop-state" role="status">Emergency stop: checking…</p>
+<form id="stop">
+  <label>Reason <input id="reason" maxlength="500" size="36"></label>
+  <button id="engage">Stop trading</button>
+  <button type="button" id="release">Release stop</button>
+</form>
+<p id="stop-result" role="status">Stopping needs no password. Releasing needs the password and a reason.</p>
+<form id="form">
+  <label>Operator password <input id="token" type="password" autocomplete="off"></label>
+  <button>Show / refresh account risk</button>
+  <button type="button" id="forget">Forget password</button>
+</form>
+<p id="status" role="status">Enter the operator password to see the account. It is kept only while this page is open.</p>
+<main id="account"></main>
+<main id="config"></main>
+<script src="/static/table.js"></script>
+<script id="logic">
+"use strict";
+const PROBLEMS = {
+  401: "Wrong operator password.",
+  404: "No paper account exists yet. Create one with the paper.cli command.",
+  429: "Too many wrong passwords. Wait a minute, then try again.",
+  409: "The paper records failed verification. No numbers are shown.",
+  503: "The app is not configured for this (operator password or paper settings missing).",
+};
+// values are the app's own decimal text, shown unchanged: never converted to a float
+const shown = (value) => value === null || value === undefined ? "unknown" : String(value);
+const words = (name) => name.replaceAll("_", " ");
+
+function accountSections(r) {
+  const limits = r.limits && Object.entries(r.limits).map(([name, x]) =>
+    [words(name), shown(x.used_pct ?? x.used), shown(x.limit_pct ?? x.limit), x.reached ? "REACHED" : "no"]);
+  return [
+    ["Account", ["Item", "Value"], [
+      ["Halted", r.halted ? "YES" : "no"], ["Integrity block", r.integrity_blocked ? "YES" : "no"],
+      ["Prices", { current: "current", stale: "STALE (old prices)", unavailable: "unavailable" }[r.valuation]],
+      ["Drawdown %", shown(r.drawdown_pct)], ["Calculated at", r.provenance.as_of],
+      ["Records verified up to entry", shown(r.provenance.journal_seq)]]],
+    ["Limit use (% of equity; positions is a count)", ["Limit", "Used", "Allowed", "Reached"],
+      limits || [["unknown", "unknown", "unknown", "unknown"]]],
+    ["Refused orders and risk events (newest first)", ["When", "Kind", "Order", "Reasons"],
+      r.events.map((e) => [e.at, e.kind, e.subject, e.violations.join(", ")]).reverse()],
+  ];
+}
+
+function configSection(config) {
+  const text = (v) => Array.isArray(v) ? v.map(text).join(Array.isArray(v[0]) ? "; " : ", ")
+    : v !== null && typeof v === "object" ? Object.entries(v).map(([k, x]) => k + " " + text(x)).join(", ")
+    : shown(v);
+  return ["Configured limits (change them in config/risk.toml)", ["Setting", "Value"],
+    Object.entries(config).map(([name, v]) => [words(name), text(v)])];
+}
+
+// Returns [url, options], or a message saying why nothing was sent.
+function stopRequest(release, reason, password) {
+  const why = reason.trim();
+  // a header cannot carry other alphabets (a Thai keyboard, say): the stop must still go out, without the password
+  const usable = /^[\x21-\x7e]+$/.test(password);
+  if (release && !usable) return "Enter the operator password to release the stop.";
+  if (release && why.length < 3) return "Write a reason (at least 3 characters) to release the stop.";
+  const headers = { "Content-Type": "application/json" };
+  if (usable) headers.Authorization = "Bearer " + password;
+  return ["/kill-switch/" + (release ? "release" : "engage"), { method: "POST", headers,
+    body: JSON.stringify({ reason: why.length < 3 ? "stopped from the Risk Center" : why }) }];
+}
+</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let token = "", asked = 0, looked = 0;
+
+const say = (id, text) => { $(id).textContent = text; };
+
+async function get(url) {
+  const headers = token ? { Authorization: "Bearer " + token } : {};
+  const reply = await fetch(url, { headers, cache: "no-store" });
+  if (!reply.ok) throw new Error(PROBLEMS[reply.status] || "The app answered " + reply.status + ".");
+  return reply.json();
+}
+
+function takePassword() {
+  token = $("token").value.trim() || token;
+  $("token").value = "";
+}
+
+async function showStop() {
+  const mine = ++looked;
+  let state = "UNKNOWN (the app or its database did not answer)";
+  try {
+    const health = await (await fetch("/health", { cache: "no-store" })).json();
+    if (health.kill_switch !== null) state = health.kill_switch ? "ON: trading is stopped" : "off";
+  } catch { /* stays unknown */ }
+  if (mine === looked) say("stop-state", "Emergency stop: " + state);
+}
+
+async function setStop(release) {
+  takePassword();
+  const request = stopRequest(release, $("reason").value, token);
+  if (typeof request === "string") return say("stop-result", request);
+  say("stop-result", "Sending…");
+  try {
+    const reply = await fetch(...request);
+    if (!reply.ok) throw new Error(PROBLEMS[reply.status] || "The app answered " + reply.status + ".");
+    say("stop-result", release ? "Stop released. Buys placed before the stop stay cancelled." : "Stop recorded.");
+    $("reason").value = "";
+  } catch (error) {
+    say("stop-result", "NOT DONE: " + error.message + " Check the state above.");
+  }
+  await showStop();
+}
+
+$("stop").onsubmit = (event) => { event.preventDefault(); setStop(false); };
+$("release").onclick = () => setStop(true);
+
+function clear(message) {
+  asked++;  // an answer still on its way must not come back
+  $("account").replaceChildren();
+  say("status", message);
+}
+
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  takePassword();
+  clear("Loading…");  // old numbers never stay on screen beside a new message
+  const mine = asked;
+  try {
+    const parts = accountSections(await get("/paper/risk")).map(table);
+    if (mine !== asked) return;
+    $("account").replaceChildren(...parts);
+    say("status", "Press refresh to read again.");
+  } catch (error) {
+    if (mine === asked) say("status", error.message);
+  }
+};
+
+function forget() {
+  token = "";
+  $("token").value = "";
+  clear("Password forgotten.");
+}
+$("forget").onclick = forget;
+addEventListener("pagehide", forget);  // also covers the browser's back/forward cache
+
+get("/risk/config").then((c) => $("config").replaceChildren(table(configSection(c))))
+  .catch((error) => say("config", "Configured limits could not be read. " + error.message));
+showStop();
+setInterval(showStop, 10000);  // another window or a command can change the stop
+</script>
+</body>
+</html>

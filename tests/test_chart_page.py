@@ -17,7 +17,7 @@ def test_the_page_and_its_library_are_served_from_this_app():
     assert page.status_code == 200 and "/api/v1/candles" in page.text
     assert page.headers["cache-control"] == "no-cache"
     loaded = re.findall(r'(?:src|href)="([^"]+)"', page.text)
-    assert loaded == ["/portfolio", "/static/lightweight-charts.standalone.production.js"]  # all from this app
+    assert loaded == ["/portfolio", "/risk", "/static/lightweight-charts.standalone.production.js"]  # all from this app
     assert client.get(loaded[1]).status_code == 200
     assert "http://" not in page.text and "https://" not in page.text
     assert "innerHTML" not in page.text
