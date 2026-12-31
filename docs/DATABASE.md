@@ -92,7 +92,7 @@ This is enforced by the code and its tests, **not by the database**: someone wit
 
 A **migration** is a numbered script that changes the database structure. The database records which scripts it has run, in the `alembic_version` table, so every copy of the database can be brought to exactly the same structure without losing data.
 
-- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables; `0003_worker_lease.py` creates `worker_lease`; `0004_provider_state.py` creates `provider_state` (persistent restrictions, D-020); `0005_provider_state_audit.py` creates `provider_state_audit` (the manual-clearance audit, application-enforced, not tamper-proof); `0006_signal_persistence.py` creates the six signal tables below; `0007_network_authorization.py` creates the four network authorization tables and adds two `provider_state` rows, see the section below). No production migration has been executed by this project; 0006 is verified only on throwaway PostgreSQL databases in CI (run #24).
+- Scripts: `migrations/versions/` (`0001_baseline.py` creates the three tables above; `0002_market_data.py` creates the five market data tables; `0003_worker_lease.py` creates `worker_lease`; `0004_provider_state.py` creates `provider_state` (persistent restrictions, D-020); `0005_provider_state_audit.py` creates `provider_state_audit` (the manual-clearance audit, application-enforced, not tamper-proof); `0006_signal_persistence.py` creates the six signal tables below; `0007_network_authorization.py` creates the four network authorization tables and adds two `provider_state` rows, see the section below). `0008_paper_journal.py` creates the four paper journal tables and `0009` joins the 0007 and 0008 branches. No production migration has been executed by this project.
 - Config: `alembic.ini` (contains **no** database URL), `migrations/env.py` (reads `DATABASE_URL`, like the app).
 
 ### Migrations are explicit (D-010)
@@ -100,7 +100,7 @@ A **migration** is a numbered script that changes the database structure. The da
 The app **never** changes the schema by itself. At startup it checks that the database is at the latest revision. If not, it refuses to start with:
 
 ```
-database schema is at revision None, code expects 0003: run `alembic upgrade head`
+database schema is at revision None, code expects 0009: run `alembic upgrade head`
 ```
 
 ### Startup sequence: local (PowerShell)
@@ -166,7 +166,7 @@ When migrations were introduced (2026-12-07), no database with data existed: the
 ## Symbol rules and tickers, latest row only (Milestone 2, D-032)
 
 - `market_symbols` holds one row per exchange and symbol (trading filters); `tickers` holds one latest 24h snapshot per symbol. There is **no ticker history** and **no order-book storage**.
-- Both are written only by the lease-fenced functions `store_symbols_fenced` and `store_tickers_fenced` in `market_data/lease.py` (PostgreSQL lease required). Nothing calls them yet.
+- Both are written only by the lease-fenced functions `store_symbols_fenced` and `store_tickers_fenced` in `market_data/lease.py` (PostgreSQL lease required). The `download` command calls them (D-041).
 - A changed symbol rule is updated in the same transaction as an `audit_log` row (action `market_symbol_rules_changed`, old and new values). Other outcomes (unchanged, stale) write nothing; rows are never deleted.
 - Prices and quantities use `ExactDecimal`.
 - `/api/v1/markets` discovers markets only from `candles` and `sync_state`, reads rules and tickers read-only, and writes nothing.
@@ -179,6 +179,19 @@ There is no CoinGecko table, migration or `provider_state` row, and `market_symb
 ## Stream recovery stores nothing (D-034)
 
 No new table, no migration (the schema is unchanged since revision 0006), no stream-derived candle rows and no stream sequence cursor. Candles remain insert-only; conflicts remain audited issues; operator corrections remain separate. `sync_state` is a high-water mark, not proof of completeness. After a restart the missing slots are re-derived from stored candles.
+
+## Paper journal, revisions 0008 and 0009 (M5, D-023)
+
+| Table | Holds |
+|---|---|
+| `paper_journal_head` | The one row that moves: newest sequence number, newest hash, writer epoch |
+| `paper_journal_entries` | One row per operation, each hashed together with the one before it |
+| `paper_journal_evidence` | The records inside each operation (orders, fills, money movements) |
+| `paper_journal_conflicts` | Writes that were refused |
+
+Triggers refuse changes to past rows. They and the hash chain are tamper **evidence**: the chain has no secret key,
+so someone who can write to the database can rebuild it. Downgrading 0008 erases the journal and is refused while any
+journal table holds a row, unless `-x confirm_erase_paper_journal=yes` is passed.
 
 ## Backups
 
@@ -236,7 +249,7 @@ restores an account that holds trades, with `pg_dump` and `pg_restore` against C
 
 ## Network authorization (migration 0007, D-035)
 
-Written by the repositories in `tradeplat/market_data/network_*_repository.py`, which are **PostgreSQL-only for writes**; SQLite is used for offline schema tests only. Migration 0007 grants nothing: it inserts **no** deployment identity, no policy snapshot and no authorization, so a fresh database refuses every real-network capability. Real-network access stays disabled.
+Written by the repositories in `tradeplat/market_data/network_*_repository.py`, which are **PostgreSQL-only for writes**; SQLite is used for offline schema tests only. Migration 0007 grants nothing: it inserts **no** deployment identity, no policy snapshot and no authorization, so a fresh database refuses every real-network capability. Access is off until an operator runs `network_cli allow` (D-038).
 
 | Table | Key | Meaning |
 |---|---|---|
