@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from decimal import Decimal
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session
 from tests.conftest import migrate
 from tests.test_candle_api import BTC, WHEN, add
 from tests.test_strategies_trend import zigzag
+from tradeplat.api import main
 from tradeplat.api.main import create_app
 from tradeplat.core.config import Settings
 from tradeplat.db import AuditLog, MarketSymbolRow, RiskDecisionRecord
@@ -64,6 +66,26 @@ def test_refusals_say_why(app_db):
     assert ask(client, timeframe="2h").status_code == 400
 
 
+def test_a_second_run_is_refused_while_one_is_running(app_db, monkeypatch):
+    client, _ = app_db
+    started, finish = threading.Event(), threading.Event()
+
+    def slow(*_):
+        started.set()
+        finish.wait(10)
+        return {}
+
+    monkeypatch.setattr(main, "run_strategy_test", slow)
+    first = threading.Thread(target=ask, args=(client,))
+    first.start()
+    try:
+        assert started.wait(10) and ask(client).status_code == 429
+    finally:
+        finish.set()
+        first.join()
+    assert ask(client).status_code == 200  # free again
+
+
 def test_a_run_reports_both_periods_and_writes_nothing(app_db):
     client, engine = app_db
     rules(engine)
@@ -78,10 +100,16 @@ def test_a_run_reports_both_periods_and_writes_nothing(app_db):
     if shutil.which("node") is None:
         pytest.skip("node is not installed")
     logic = re.search(r'<script id="logic">(.*?)</script>', PAGE.read_text("utf-8"), re.S).group(1)
-    script = logic + f"console.log(JSON.stringify(resultTables({json.dumps(r)})));"
+    script = logic + f"""
+const r = {json.dumps(r)};
+const bad = {{ ...r, later: {{ ...r.later, status: "failed_reconcile", metrics: null }} }};
+console.log(JSON.stringify([resultTables(r), resultTables(bad)]));"""
     node = str(shutil.which("node"))  # our own script, on stdin
     out = subprocess.run([node, "-"], input=script, capture_output=True, text=True,  # noqa: S603
                          encoding="utf-8", check=True)
-    results = json.loads(out.stdout)[1][2]
+    good, bad = json.loads(out.stdout)
+    results = good[1][2]
+    assert all(line[2] == "not trusted" for line in bad[1][2][:5])  # no numbers from a failed bookkeeping check
+    assert bad[1][2][-1][2] == "failed_reconcile"
     assert results[0][1:] == [r[p]["metrics"]["net_return"] for p in ("earlier", "later")]
     assert "undefined" not in out.stdout
