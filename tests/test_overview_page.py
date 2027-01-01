@@ -46,3 +46,16 @@ readAll((u) => Promise.resolve(answers[u])).then(([p, r, trades]) => console.log
     assert account[0][2][0] == ["Account value", answers["/paper/portfolio"]["equity"]]
     assert account[2][2][0][0] == "BTCUSDT" and len(account[3][2]) == 1
     assert coins[2][0][0] == "BTCUSDT" and "undefined" not in out.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_mixed_journal_entries_show_nothing_and_skipped_days_are_said():
+    script = LOGIC + """
+const answer = (seq) => ({ provenance: { journal_seq: seq, state_fingerprint: "f" } });
+readAll((u) => Promise.resolve(answer(u === "/paper/drawdown?timeframe=1d" ? 2 : 1)))
+  .catch((e) => console.log(JSON.stringify([e.message, curveNote(0), curveNote(3)])));"""
+    node = str(shutil.which("node"))  # our own script, on stdin
+    out = subprocess.run([node, "-"], input=script, capture_output=True, text=True,  # noqa: S603
+                         encoding="utf-8", check=True)
+    refused, whole, gappy = json.loads(out.stdout)
+    assert "changed" in refused and "WARNING" not in whole and "3 day(s) have no saved price" in gappy

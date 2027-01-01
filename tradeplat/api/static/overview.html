@@ -17,7 +17,7 @@
   td { font-variant-numeric: tabular-nums; }
   #tables, #coins { overflow-x: auto; padding: 0 16px; }
   #curve { height: 240px; margin: 0 16px; }
-  h2, #note, #no-curve { padding: 0 16px; }
+  h2, #note, #no-curve, #skipped { padding: 0 16px; }
   section h2 { padding: 0; }
 </style>
 </head>
@@ -39,7 +39,8 @@
 <p id="status" role="status">Enter the operator password to see the pretend account. It is kept only while this page is open.</p>
 <main id="tables"></main>
 <div id="graph" hidden>
-  <h2>Account value by day</h2>
+  <h2>Account value by day (history, not live)</h2>
+  <p id="skipped">Worked out from saved daily closing prices.</p>
   <p id="no-curve">No daily account values yet. They need trades and saved daily (1d) prices.</p>
   <div id="curve" role="img" aria-label="Account value by day. The same numbers are listed on the Portfolio page."></div>
 </div>
@@ -94,6 +95,9 @@ function sections(p, r, trades) {
       trades.slice(-5).reverse().map((x) => [x.at, x.symbol, x.side, x.qty, x.price, x.fee])],
   ];
 }
+
+const curveNote = (unknown) => "Worked out from saved daily closing prices." + (unknown
+  ? " WARNING: " + unknown + " day(s) have no saved price; the line joins across them." : "");
 
 // old prices are marked, judged by this computer's clock
 function coinSection(markets, now) {
@@ -152,8 +156,8 @@ $("form").onsubmit = async (event) => {
       : { time: Date.parse(x.at) / 1000, value: Number(x.equity) }));
     // the box was hidden a moment ago: fit only after the chart has taken its real width
     requestAnimationFrame(() => requestAnimationFrame(() => chart.timeScale().fitContent()));
-    say("Read-only. Press refresh to read again." + (history.unknown_points
-      ? " The value line joins across " + history.unknown_points + " day(s) with no saved price." : ""));
+    $("skipped").textContent = curveNote(history.unknown_points);
+    say("Read-only. Press refresh to read again.");
   } catch (error) {
     if (mine === asked) say(error.message);
   }
