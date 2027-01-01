@@ -201,6 +201,10 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     def overview_page() -> FileResponse:  # like the portfolio page: account numbers need the operator token
         return FileResponse(STATIC / "overview.html", headers={"Cache-Control": "no-cache"})
 
+    @app.get("/settings", include_in_schema=False)
+    def settings_page() -> FileResponse:
+        return FileResponse(STATIC / "settings.html", headers={"Cache-Control": "no-cache"})
+
     @app.get("/lab", include_in_schema=False)
     def lab_page() -> FileResponse:
         return FileResponse(STATIC / "lab.html", headers={"Cache-Control": "no-cache"})
@@ -341,6 +345,15 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
             return JSONResponse({"error": "NO_TEST", "detail": "the test could not be run"}, status_code=409)
         finally:
             backtest_running.release()
+
+    @app.get("/api/v1/system/status")
+    def system_status(request: Request) -> dict[str, Any]:
+        """How the app is set up, read-only. Fields are picked by name: never a secret or the database address."""
+        paper: PaperConfig | None = request.app.state.paper
+        return {"mode": request.app.state.settings.trading_mode, "live_trading_enabled": False,
+                "ai_provider": request.app.state.settings.ai_provider,
+                "operator_password_set": bool(_operator_secret(request)),
+                "paper": None if paper is None else paper.model_dump(mode="json")}
 
     @app.get("/risk/config")
     def risk_config(request: Request) -> dict[str, Any]:
