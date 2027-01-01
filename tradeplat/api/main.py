@@ -1,4 +1,5 @@
 """HTTP API. Run: uvicorn tradeplat.api.main:app --host 127.0.0.1 --no-proxy-headers (after `alembic upgrade head`)."""
+import argparse
 import hmac
 import logging
 import math
@@ -9,6 +10,8 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,6 +54,7 @@ from tradeplat.market_data.candle_api import (
 from tradeplat.market_data.clock_file import ClockFileTime
 from tradeplat.market_data.health import TrustedTimeProvider, market_data_health, no_trusted_time, unchecked
 from tradeplat.market_data.markets_api import MarketsPage, parse_markets_query, read_markets_page
+from tradeplat.paper.cli import Refused, place_buy
 from tradeplat.paper.history import correlation_view, drawdown_view
 from tradeplat.paper.journal import JournalError
 from tradeplat.paper.journal_sql import SqlJournal
@@ -77,6 +81,9 @@ SECURITY_HEADERS = {
 
 # After this many wrong operator tokens within the window, protected routes answer 429, right token or not.
 MAX_WRONG_TOKENS, WRONG_TOKEN_WINDOW_S = 10, 60.0
+
+# A plain number in text: no sign, exponent or float. Zero is refused by the buy itself.
+AMOUNT = r"^[0-9]{1,12}(\.[0-9]{1,10})?$"
 
 # The largest body any route takes is a kill-switch reason of 500 characters: under 7 KB even fully escaped.
 MAX_BODY_BYTES = 16_384
@@ -429,6 +436,45 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
                    j: SqlJournal) -> dict[str, Any]:
         return view(j, request.app.state.risk, c.policy(), participation=c.participation,
                     allowed=operator_allowlist(os.environ), now=utcnow())
+
+    class Buy(BaseModel):
+        model_config = {"extra": "forbid"}
+        symbol: str = Field(pattern=r"^[A-Z0-9]{5,20}$")
+        stop: str = Field(pattern=AMOUNT)
+        target: str = Field(pattern=AMOUNT)
+        qty: str | None = Field(default=None, pattern=AMOUNT)
+        request_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,40}$")  # the same id is never placed twice
+
+    # shortcut: one buy at a time in this process; the journal's writer fence covers other processes
+    buying = threading.Lock()
+
+    @app.post("/paper/orders")
+    def paper_buy(body: Buy, request: Request, c: PaperConfig = Depends(paper_config)) -> Any:
+        """A pretend market buy, by the same function and risk checks as `paper.cli buy` (D-049). Fills on a later
+        candle."""
+        time_now = trusted_time()
+        if not isinstance(time_now, int):
+            raise HTTPException(409, "no trusted exchange time (older than 10 minutes, or none): run the download "
+                                     "command first")
+        # 10000 is the command's own starting cash, used only if no account exists yet
+        order = argparse.Namespace(symbol=body.symbol, stop=Decimal(body.stop), target=Decimal(body.target),
+                                   qty=None if body.qty is None else Decimal(body.qty), cash=Decimal(10_000),
+                                   timeframe="1m")
+        messages: list[str] = []
+        with buying:
+            try:
+                code = place_buy(request.app.state.sessions, request.app.state.risk, c, order,
+                                 datetime.fromtimestamp(time_now / 1000, UTC), messages.append,
+                                 body.request_id)
+            except Refused as e:
+                raise HTTPException(409, str(e)) from None
+            except (ValueError, RuntimeError, JournalError, OSError) as e:
+                log.warning("web buy refused: %s", type(e).__name__)
+                raise HTTPException(409, f"refused: {e}") from None
+            except DBAPIError as e:
+                log.error("web buy: database error %s", type(e).__name__)
+                raise HTTPException(503, "the database could not be used") from None
+        return {"accepted": code == 0, "messages": messages}
 
     @app.get("/paper/portfolio")
     def paper_portfolio(request: Request, c: PaperConfig = Depends(paper_config),

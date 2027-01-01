@@ -11,9 +11,11 @@ Prices come only from what the market-data commands stored. The risk engine judg
 (D-039), never the computer's clock alone. Orders fill on a LATER closed candle.
 """
 import argparse
+import hashlib
 import json
 import os
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Context, Decimal, InvalidOperation
 
@@ -91,12 +93,16 @@ def _last_stop(sm: sessionmaker[Session]) -> AuditLog | None:
                         .order_by(AuditLog.id.desc()).limit(1))
 
 
-def _cancel_stopped_buy(ex: PaperExchange, order_id: str, now: datetime) -> None:
+Say = Callable[[str], None]  # where messages go: the terminal here, the reply for the web form
+
+
+def _cancel_stopped_buy(ex: PaperExchange, order_id: str, now: datetime, say: Say = print) -> None:
     ex.cancel(order_id, action_id=f"kill-{uuid.uuid4().hex[:12]}", at=now, actor=LOCAL_OPERATOR)
-    print(f"kill switch: cancelled the waiting buy of {ex.orders[order_id].symbol}")
+    say(f"kill switch: cancelled the waiting buy of {ex.orders[order_id].symbol}")
 
 
-def _update(sm: sessionmaker[Session], ex: PaperExchange, timeframe: Timeframe, now: datetime) -> None:
+def _update(sm: sessionmaker[Session], ex: PaperExchange, timeframe: Timeframe, now: datetime,
+            say: Say = print) -> None:
     """Feed every stored closed candle the account has not seen, for each symbol with a live order."""
     # Waiting buys must not fill during or after a stop; stops and targets of what is held stay.
     stopped, stop = _killed(sm), _last_stop(sm)
@@ -110,7 +116,7 @@ def _update(sm: sessionmaker[Session], ex: PaperExchange, timeframe: Timeframe, 
         # without the entry number, fall back to the two clocks
         before = placed[o.order_id] <= reached if reached is not None else stop and o.created_at <= as_utc(stop.at)
         if stopped or before:
-            _cancel_stopped_buy(ex, o.order_id, now)
+            _cancel_stopped_buy(ex, o.order_id, now, say)
     seen = len(ex.risk_events)
     for symbol in sorted({o.symbol for o in ex.orders.values() if o.status in LIVE}):
         tf = Timeframe(ex._bound_timeframe.get(symbol, timeframe))  # noqa: SLF001 - a symbol keeps its first one
@@ -127,23 +133,23 @@ def _update(sm: sessionmaker[Session], ex: PaperExchange, timeframe: Timeframe, 
                 for f in ex.on_bar(Bar(symbol=symbol, timeframe=tf.value, open_time=opened,
                                        close_time=opened + timedelta(milliseconds=tf.duration_ms), open=c.open,
                                        high=c.high, low=c.low, close=c.close, volume=c.volume, closed=True)):
-                    print(f"filled: {f.side} {f.qty} {symbol} at {f.price} (fee {f.fee})")
+                    say(f"filled: {f.side} {f.qty} {symbol} at {f.price} (fee {f.fee})")
                 count += 1
             start_ms = page[-1].open_time_ms + 1
-        print(f"{symbol}: read {count} stored {tf.value} candle(s)")
+        say(f"{symbol}: read {count} stored {tf.value} candle(s)")
     for event in ex.risk_events[seen:]:
-        print(f"risk event for {event.trade_id}: " + ", ".join(event.violations))
+        say(f"risk event for {event.trade_id}: " + ", ".join(event.violations))
     if ex.bar_gaps:
-        print(f"warning: {len(ex.bar_gaps)} gap(s) in the candles; a stop inside a gap was not checked")
+        say(f"warning: {len(ex.bar_gaps)} gap(s) in the candles; a stop inside a gap was not checked")
 
 
-def _note(sm: sessionmaker[Session], action: str, **detail: object) -> None:
+def _note(sm: sessionmaker[Session], action: str, say: Say = print, **detail: object) -> None:
     """The audit note for what the journal already holds: failing to write it must not read as a refusal."""
     try:
         with sm() as s, s.begin():
             audit(s, LOCAL_OPERATOR, action, **detail)
     except DBAPIError as e:
-        print(f"warning: this command IS recorded, but its audit note could not be written ({type(e).__name__}). "
+        say(f"warning: this command IS recorded, but its audit note could not be written ({type(e).__name__}). "
               "Do not repeat it; check `status`.")
 
 
@@ -157,9 +163,31 @@ def _cancel(sm: sessionmaker[Session], ex: PaperExchange, order_id: str, now: da
     print(f"cancelled {order_id}")
 
 
-def _buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argparse.Namespace,
-         now: datetime) -> int:
+def _earlier(sm: sessionmaker[Session], prefix: str) -> tuple[str, bool] | None:
+    """(trade id, approved) of the recorded buy whose trade id starts with `prefix`."""
+    journal = SqlJournal.load(sm)
+    for entry in journal.entries if journal else []:
+        for ev in entry.unit.evidence:
+            if ev.stream == "submission" and str(ev.record[1]).startswith(prefix):
+                return str(ev.record[1]), bool(ev.record[3])
+    return None
+
+
+def place_buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argparse.Namespace,
+              now: datetime, say: Say = print, request_id: str | None = None) -> int:
+    """The one way a pretend buy is placed. A caller's `request_id` is recorded at most once: the same order again
+    answers with the first outcome, a different order under the same id is refused."""
     symbol = a.symbol
+    trade_id = f"manual-{uuid.uuid4().hex[:16]}"
+    if request_id is not None:
+        wanted = "|".join([symbol, *("" if x is None else f"{x.normalize():f}" for x in (a.stop, a.target, a.qty))])
+        trade_id = f"web-{request_id}.{hashlib.sha256(wanted.encode()).hexdigest()[:16]}"
+        if earlier := _earlier(sm, f"web-{request_id}."):
+            if earlier[0] != trade_id:
+                raise Refused("this request id was already used for a different order")
+            say("this request was already received and " + ("accepted" if earlier[1] else "REJECTED by the risk engine")
+                + "; nothing new was placed. See the Portfolio page for its current state.")
+            return 0 if earlier[1] else 1
     stop_before = getattr(_last_stop(sm), "id", None)
     if _killed(sm):
         with sm() as s, s.begin():
@@ -179,7 +207,7 @@ def _buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argp
                  else as_utc(ticker.fetched_at))
 
     ex = _open(sm, cfg, paper, now, new_cash=a.cash)
-    _update(sm, ex, Timeframe(a.timeframe), now)
+    _update(sm, ex, Timeframe(a.timeframe), now, say)
     marks = dict(ex._marks)  # noqa: SLF001
     equity = ex.portfolio_snapshot(marks, now).equity
     qty = a.qty
@@ -191,7 +219,6 @@ def _buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argp
         qty = floor_to_step(largest * Decimal("0.95"), rules.step_size)
     if qty <= 0:
         raise Refused("the allowed size is zero")
-    trade_id = f"manual-{uuid.uuid4().hex[:16]}"
     fee, slip = cfg.taker_fee_rate, cfg.slippage_bps / 10_000
     proposal = TradeProposal(
         trade_id=trade_id, symbol=symbol, market_type=MarketType.SPOT, direction=Direction.LONG,
@@ -211,20 +238,20 @@ def _buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a: argp
                                               min_qty=rules.min_qty, max_qty=rules.max_qty,
                                               min_notional=rules.min_notional))
     decision, order = ex.submit_entry(proposal, market, kind=OrderType.MARKET, now=now, marks=marks)
-    _note(sm, "paper_buy", trade_id=trade_id, symbol=symbol, approved=decision.approved)
+    _note(sm, "paper_buy", say, trade_id=trade_id, symbol=symbol, approved=decision.approved)
     if not decision.approved:
-        print("REJECTED by the risk engine: " + ", ".join(decision.violations))
+        say("REJECTED by the risk engine: " + ", ".join(decision.violations))
         return 1
     # a stop that arrived while this buy was being placed may have noted the journal before the buy was in it
     if order is not None and (_killed(sm) or getattr(_last_stop(sm), "id", None) != stop_before):
         try:
-            _cancel_stopped_buy(ex, order.order_id, now)
+            _cancel_stopped_buy(ex, order.order_id, now, say)
         except DBAPIError as e:
-            print(f"warning: the buy IS recorded and could not be cancelled ({type(e).__name__}). "
+            say(f"warning: the buy IS recorded and could not be cancelled ({type(e).__name__}). "
                   f"Do not repeat it; run `cancel {order.order_id}`.")
         return 1
-    print(f"accepted: buy {qty:f} {symbol}, stop {stop:f}, target {target:f}. It is NOT filled yet: after a later "
-          f"{a.timeframe} candle is stored, run `update`.")
+    say(f"accepted: buy {qty:f} {symbol}, stop {stop:f}, target {target:f}, checked at price {entry:f}. "
+          f"It is NOT filled yet: after a later {a.timeframe} candle is stored, run `update`.")
     return 0
 
 
@@ -270,7 +297,7 @@ def main(argv: list[str] | None = None, *, clock: TrustedTimeProvider | None = N
         paper = load_paper_config(settings.paper_config_path)
         sm = make_sessionmaker(settings.database_url)
         if a.command == "buy":
-            return _buy(sm, cfg, paper, a, now)
+            return place_buy(sm, cfg, paper, a, now)
         if a.command == "status":
             journal = SqlJournal.load(sm)
             if journal is None:

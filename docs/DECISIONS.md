@@ -804,3 +804,13 @@ engage it, because it sends no `Origin`; the check only stops other websites.
 
 Deferred by the owner: Next.js (with Vitest and Playwright) until there are more pages than plain files carry well, and
 user accounts and roles until more than one person needs the app.
+
+## D-049: pretend buys can be placed from the price chart (owner approved)
+
+Supersedes D-045's "no HTTP endpoint places orders". `POST /paper/orders` needs the operator token and calls the same
+function as `paper.cli buy`, so the kill switch, trusted exchange time, stored rules and price, and the risk engine all
+apply unchanged. The page shows the order before it is sent. The caller sends a `request_id`; the same id is never
+placed twice, and a different order under it is refused. Between processes (web and command) the journal's writer
+fence refuses the overtaken one. Only a market buy with a stop and a target: sell, cancel and update stay commands. Paper only: no
+exchange is contacted and there is still no live path. Limits: one operator password, no user accounts; the review
+step shows the last saved price, not the price at submission.
