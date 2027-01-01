@@ -9,6 +9,7 @@ The sections after the route list describe the read-only market-data routes. The
 | GET | `/`, `/markets`, `/portfolio`, `/risk`, `/research`, `/lab`, `/overview`, `/settings`, `/static/...` | no |
 | GET | `/health`, `/risk/config` | no |
 | GET | `/api/v1/candles`, `/api/v1/markets`, `/api/v1/ai/report`, `/api/v1/backtest`, `/api/v1/system/status` | no |
+| POST | `/paper/orders` | yes (pretend market buy, D-049) |
 | POST | `/kill-switch/engage` | optional (only changes the name in the audit log) |
 | POST | `/kill-switch/release` | yes |
 | GET | `/paper/orders`, `/paper/orders/{order_id}`, `/paper/trades`, `/paper/reconciliation` | yes |
@@ -99,3 +100,12 @@ The CoinGecko-style adapter in `tradeplat/market_data/providers/coingecko/` is a
 ## Stream recovery is not part of the HTTP API (D-034)
 
 There is no public WebSocket endpoint and no streaming or live-subscription API. `python -m tradeplat.market_data.live` is a command-line client of Binance's public stream (D-040). The served API takes trusted time from the last clock measurement saved by the download or the live command (D-039); without a recent one `/health` freshness stays UNKNOWN. `/api/v1/candles` serves stored REST-authoritative candles and `/api/v1/markets` stays read-only. Existing contracts are unchanged.
+
+## POST /paper/orders
+
+Body: `symbol`, `stop`, `target`, optional `qty` (all amounts as plain decimal text) and `request_id` (8 to 40 letters,
+digits or `-`). Answers `{"accepted": bool, "messages": [...]}`; `accepted` false means the risk rules or a stop
+refused it. A repeated `request_id` places nothing: the same order answers with the first outcome, a different order under the
+same id is 409. 409 with a reason when it cannot be tried (no trusted
+time, no stored price, stop/price/target out of order, emergency stop). It fills only on a later candle after
+`paper.cli update`. On a 503 or no answer, send the same `request_id` again.
