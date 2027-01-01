@@ -95,7 +95,7 @@ tradeplat/
   paper/        pretend exchange, journal, rebuild, portfolio numbers, `paper.cli`
   backtest/     offline backtesting
   ai/           research summary (pretend provider)
-  api/          FastAPI app and the six web pages
+  api/          FastAPI app and the seven web pages
   db.py         SQLAlchemy models, session, schema-version check
   backup.py     save and check backups
 migrations/        Alembic migration scripts (alembic.ini at the root)

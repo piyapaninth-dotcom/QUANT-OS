@@ -51,7 +51,7 @@ Keep both flags:
 - `--host 127.0.0.1`: the API has no user accounts yet and must not be reachable from other machines.
 - `--no-proxy-headers`: there is no proxy in front of the API, so a request's `X-Forwarded-For` header must not be able to fake the IP address recorded in the audit log.
 
-Then open http://localhost:8000/ (prices), http://localhost:8000/markets, http://localhost:8000/portfolio, http://localhost:8000/risk, http://localhost:8000/research or http://localhost:8000/lab. The list of API routes is at
+Then open http://localhost:8000/ (prices), http://localhost:8000/overview, http://localhost:8000/markets, http://localhost:8000/portfolio, http://localhost:8000/risk, http://localhost:8000/research or http://localhost:8000/lab. The list of API routes is at
 http://localhost:8000/openapi.json; the interactive `/docs` pages are off because they load code from other sites.
 
 ## Market data (needs PostgreSQL)
@@ -116,7 +116,7 @@ The API is published on `127.0.0.1:8000` only. The database has no published por
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/`, `/markets`, `/portfolio`, `/risk`, `/research`, `/lab` | – | The six web pages |
+| GET | `/`, `/markets`, `/portfolio`, `/risk`, `/research`, `/lab`, `/overview` | – | The seven web pages |
 | GET | `/api/v1/backtest` | – | Test trend following on stored candles; nothing is saved |
 | GET | `/health` | – | DB, mode, kill switch, risk config hash, market data freshness |
 | GET | `/api/v1/candles`, `/api/v1/markets` | – | Stored market data |

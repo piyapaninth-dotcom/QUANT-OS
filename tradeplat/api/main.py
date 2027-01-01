@@ -197,6 +197,10 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     def research_page() -> FileResponse:
         return FileResponse(STATIC / "research.html", headers={"Cache-Control": "no-cache"})
 
+    @app.get("/overview", include_in_schema=False)
+    def overview_page() -> FileResponse:  # like the portfolio page: account numbers need the operator token
+        return FileResponse(STATIC / "overview.html", headers={"Cache-Control": "no-cache"})
+
     @app.get("/lab", include_in_schema=False)
     def lab_page() -> FileResponse:
         return FileResponse(STATIC / "lab.html", headers={"Cache-Control": "no-cache"})

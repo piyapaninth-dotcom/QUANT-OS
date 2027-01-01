@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QUANT OS: overview</title>
+<style>
+  body { margin: 0; background: #0f1117; color: #d7dae0; font: 14px system-ui, sans-serif; }
+  header, form, main, #status { margin: 0; padding: 10px 16px; }
+  header, form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 18px 0 6px; }
+  a { color: #7aa7ff; }
+  input, button { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
+  table { border-collapse: collapse; }
+  th, td { text-align: left; padding: 3px 18px 3px 0; border-bottom: 1px solid #2c3242; }
+  td { font-variant-numeric: tabular-nums; }
+  #tables, #coins { overflow-x: auto; padding: 0 16px; }
+  #curve { height: 240px; margin: 0 16px; }
+  h2, #note, #no-curve, #skipped { padding: 0 16px; }
+  section h2 { padding: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>QUANT OS <small>paper only</small></h1>
+  <a href="/">Prices</a>
+  <a href="/markets">Markets</a>
+  <a href="/portfolio">Portfolio</a>
+  <a href="/risk">Risk Center</a>
+  <a href="/research">AI Research</a>
+  <a href="/lab">Strategy Lab</a>
+</header>
+<form id="form">
+  <label>Operator password <input id="token" type="password" autocomplete="off" required></label>
+  <button>Show / refresh</button>
+  <button type="button" id="forget">Forget password</button>
+</form>
+<p id="status" role="status">Enter the operator password to see the pretend account. It is kept only while this page is open.</p>
+<main id="tables"></main>
+<div id="graph" hidden>
+  <h2>Account value by day (history, not live)</h2>
+  <p id="skipped">Worked out from saved daily closing prices.</p>
+  <p id="no-curve">No daily account values yet. They need trades and saved daily (1d) prices.</p>
+  <div id="curve" role="img" aria-label="Account value by day. The same numbers are listed on the Portfolio page."></div>
+</div>
+<div id="coins"></div>
+<p id="note">Trading signals are not shown yet.</p>
+<script src="/static/table.js"></script>
+<script src="/static/lightweight-charts.standalone.production.js"></script>
+<script id="logic">
+"use strict";
+const ATTEMPTS = 3;
+const COINS = 5;
+const OLD_AFTER_MS = 5 * 60000;
+const PROBLEMS = {
+  401: "Wrong operator password.",
+  404: "No paper account exists yet. Create one with the paper.cli command.",
+  429: "Too many wrong passwords. Wait a minute, then try again.",
+  409: "The paper records failed verification or changed while being read. No numbers are shown; press refresh.",
+  503: "The app is not configured for this (operator password or paper settings missing).",
+};
+// values are the app's own decimal text, shown unchanged: never converted to a float
+const shown = (value) => value === null || value === undefined ? "unknown" : String(value);
+const change = (text) => text === null ? "unknown"
+  : (text.startsWith("-") || /^[0.]+$/.test(text) ? "" : "+") + text + "%";
+
+// all answers must describe the same journal entry; trades carry no entry number, so the portfolio is read again after
+async function readAll(get) {
+  const entry = (x) => x.provenance.journal_seq + " " + x.provenance.state_fingerprint;
+  for (let i = 0; i < ATTEMPTS; i++) {
+    const p = await get("/paper/portfolio");
+    const [r, trades, history] = await Promise.all(
+      ["/paper/risk", "/paper/trades", "/paper/drawdown?timeframe=1d"].map(get));
+    if (entry(r) === entry(p) && entry(history) === entry(p) && entry(await get("/paper/portfolio")) === entry(p))
+      return [p, r, trades, history];
+  }
+  throw new Error("The account changed while it was being read. Press refresh.");
+}
+
+function sections(p, r, trades) {
+  const money = [["Account value", "equity"], ["Available cash", "available_cash"], ["Cash", "cash"],
+    ["Unrealized P&L (open positions)", "unrealized_pnl"], ["Realized P&L, all time", "realized_pnl_net"],
+    ["Realized today", "realized_pnl_today"], ["Realized this week", "realized_pnl_week"]];
+  return [
+    ["Pretend account", ["Item", "Value"], money.map(([label, key]) => [label, shown(p[key])])],
+    ["Safety", ["Item", "Value"], [
+      ["Prices", { current: "current", stale: "STALE (old prices)", unavailable: "unavailable" }[p.valuation]],
+      ["Emergency stop", r.kill_switch ? "ON" : "off"], ["Halted", p.halted ? "YES" : "no"],
+      ["Integrity block", p.integrity_blocked ? "YES" : "no"], ["Drawdown %", shown(r.drawdown_pct)],
+      ["Calculated at", p.provenance.as_of]]],
+    ["Open positions", ["Coin", "Quantity", "Value", "Share of account (1 = all)", "Unrealized P&L"],
+      p.positions.map((x) => [x.symbol, x.qty, shown(x.value), shown(x.allocation), shown(x.unrealized_pnl)])],
+    ["Last 5 trades", ["When", "Coin", "Side", "Quantity", "Price", "Fee"],
+      trades.slice(-5).reverse().map((x) => [x.at, x.symbol, x.side, x.qty, x.price, x.fee])],
+  ];
+}
+
+const curveNote = (unknown) => "Worked out from saved daily closing prices." + (unknown
+  ? " WARNING: " + unknown + " day(s) have no saved price; the line joins across them." : "");
+
+// old prices are marked, judged by this computer's clock
+function coinSection(markets, now) {
+  return ["Markets (first " + COINS + " by name)", ["Coin", "Last price", "24h change", "Saved price"],
+    markets.slice(0, COINS).map((m) => {
+      const t = m.ticker;
+      return [m.symbol, t ? t.last_price : "none saved", t ? change(t.price_change_pct_24h) : "unknown",
+        !t ? "never" : now - Date.parse(t.fetched_at) > OLD_AFTER_MS ? "OLD" : "recent"];
+    })];
+}
+</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let token = "", asked = 0;
+const chart = LightweightCharts.createChart($("curve"), {
+  autoSize: true,
+  layout: { background: { color: "#0f1117" }, textColor: "#d7dae0" },
+  grid: { vertLines: { color: "#1b1f2a" }, horzLines: { color: "#1b1f2a" } },
+});
+const line = chart.addSeries(LightweightCharts.LineSeries);
+
+const say = (text) => { $("status").textContent = text; };
+
+async function get(url) {
+  const reply = await fetch(url, { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+  if (!reply.ok) throw new Error(PROBLEMS[reply.status] || "The app answered " + reply.status + ".");
+  return reply.json();
+}
+
+function clear(message) {
+  asked++;  // an answer still on its way must not come back
+  $("tables").replaceChildren();
+  $("graph").hidden = true;
+  line.setData([]);
+  say(message);
+}
+
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  token = $("token").value.trim() || token;
+  $("token").value = "";
+  $("token").required = false;
+  clear("Loading…");  // old numbers never stay on screen beside a new message
+  const mine = asked;
+  try {
+    const [p, r, trades, history] = await readAll(get);
+    if (mine !== asked) return;
+    $("tables").replaceChildren(...sections(p, r, trades).map(table));
+    $("graph").hidden = false;
+    const valued = history.points.some((x) => x.equity !== null);
+    $("curve").hidden = !valued;  // an empty chart box would look broken
+    $("no-curve").hidden = valued;
+    // Number() is for drawing only, never for money shown as text
+    line.setData(history.points.map((x) => x.equity === null ? { time: Date.parse(x.at) / 1000 }
+      : { time: Date.parse(x.at) / 1000, value: Number(x.equity) }));
+    // the box was hidden a moment ago: fit only after the chart has taken its real width
+    requestAnimationFrame(() => requestAnimationFrame(() => chart.timeScale().fitContent()));
+    $("skipped").textContent = curveNote(history.unknown_points);
+    say("Read-only. Press refresh to read again.");
+  } catch (error) {
+    if (mine === asked) say(error.message);
+  }
+};
+
+function forget() {
+  token = "";
+  $("token").value = "";
+  $("token").required = true;
+  clear("Password forgotten.");
+}
+$("forget").onclick = forget;
+addEventListener("pagehide", forget);  // also covers the browser's back/forward cache
+
+// prices need no password
+fetch("/api/v1/markets", { cache: "no-store" }).then(async (reply) => {
+  if (!reply.ok) throw new Error();
+  $("coins").replaceChildren(table(coinSection((await reply.json()).markets, Date.now())));
+}).catch(() => { $("coins").textContent = "Could not load the markets."; });
+</script>
+</body>
+</html>
