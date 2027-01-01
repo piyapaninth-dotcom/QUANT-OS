@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QUANT OS: AI research</title>
+<style>
+  body { margin: 0; background: #0f1117; color: #d7dae0; font: 14px system-ui, sans-serif; }
+  header, form, main, p { margin: 0; padding: 10px 16px; }
+  header, form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 18px 0 6px; }
+  a { color: #7aa7ff; }
+  select, button { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
+  table { border-collapse: collapse; }
+  th, td { text-align: left; padding: 3px 0; border-bottom: 1px solid #2c3242; overflow-wrap: anywhere; }
+  th { display: none; }  /* one column: the section title names it */
+</style>
+</head>
+<body>
+<header>
+  <h1>QUANT OS <small>paper only</small></h1>
+  <a href="/">Prices</a>
+  <a href="/markets">Markets</a>
+  <a href="/portfolio">Portfolio</a>
+  <a href="/risk">Risk Center</a>
+</header>
+<p>No real AI is connected: the comments below come from a pretend stand-in. Not advice.</p>
+<form id="form">
+  <label>Coin <select id="symbol"></select></label>
+  <label>Candle length <select id="timeframe"></select></label>
+  <button>Show report</button>
+</form>
+<p id="status" role="status">Loading…</p>
+<main id="report"></main>
+<script src="/static/table.js"></script>
+<script id="logic">
+"use strict";
+const LENGTH_MS = { "1m": 6e4, "5m": 3e5, "15m": 9e5, "30m": 18e5, "1h": 36e5, "4h": 144e5, "1d": 864e5, "1w": 6048e5 };
+
+// judged by this computer's clock, to warn only: the newest closed candle should be at most one length old
+function age(dataUntil, timeframe, now) {
+  return now - Date.parse(dataUntil) > LENGTH_MS[timeframe] + 60000
+    ? "OLD DATA: newer candles are missing. This report does not describe the market now." : "Up to date.";
+}
+
+function reportSections(r, timeframe, now) {
+  const section = (title, lines) => [title, ["Text"], lines.map((line) => [line])];
+  return [
+    section("Data used", ["Candles up to " + r.data_until, age(r.data_until, timeframe, now),
+      "Report made " + r.generated_at]),
+    section("Facts (worked out by the app from stored candles)", r.verified_facts),
+    section("Points up", r.bullish_factors),
+    section("Points down", r.bearish_factors),
+    section("Pretend AI's opinion (not checked)",
+      ["Market state: " + r.unverified_market_regime, ...r.unverified_commentary]),
+    section("Sources (internal data IDs)", r.data_references),
+  ];
+}
+</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let asked = 0;
+
+const say = (text) => { $("status").textContent = text; };
+const options = (id, names) => $(id).replaceChildren(...names.map((name) =>
+  Object.assign(document.createElement("option"), { textContent: name })));
+
+async function get(url) {
+  const reply = await fetch(url, { cache: "no-store" });
+  if (reply.ok) return reply.json();
+  const body = await reply.json().catch(() => ({}));
+  throw new Error(body.detail || "the app answered " + reply.status);
+}
+
+function clear(message) {
+  asked++;  // an answer still on its way must not come back
+  $("report").replaceChildren();
+  say(message);
+}
+
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  const symbol = $("symbol").value, timeframe = $("timeframe").value;
+  clear("Loading…");
+  const mine = asked;
+  try {
+    const r = await get("/api/v1/ai/report?" + new URLSearchParams({ symbol, timeframe }));
+    if (mine !== asked) return;
+    $("report").replaceChildren(...reportSections(r, timeframe, Date.now()).map(table));
+    say(symbol + " " + timeframe + ". Press the button to read again.");
+  } catch (error) {
+    if (mine === asked) say("No report: " + error.message);
+  }
+};
+// an old report never stays beside a new choice
+$("symbol").onchange = $("timeframe").onchange = () => clear("Press Show report.");
+
+options("timeframe", Object.keys(LENGTH_MS));
+$("timeframe").value = "1h";
+// shortcut: the first 200 coins only; follow next_cursor if more are ever stored
+get("/api/v1/markets?limit=200").then((page) => {
+  options("symbol", page.markets.map((m) => m.symbol));
+  say(page.markets.length ? "Press Show report." : "No prices are stored yet. Run the download command.");
+}).catch((error) => say("Could not load the coins: " + error.message));
+</script>
+</body>
+</html>

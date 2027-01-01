@@ -58,7 +58,7 @@ from tradeplat.paper.readmodel import UntrustedJournal, orders_view, reconciliat
 from tradeplat.paper.recovery import operator_allowlist
 
 log = logging.getLogger("api")
-STATIC = Path(__file__).parent / "static"  # the price chart, markets, portfolio and risk pages
+STATIC = Path(__file__).parent / "static"  # the web pages and their one library
 # The only names this localhost app answers to. Without the check, a website whose name is re-pointed at 127.0.0.1
 # (DNS rebinding) could use the routes that need no token.
 LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
@@ -190,6 +190,10 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     @app.get("/markets", include_in_schema=False)
     def markets_page() -> FileResponse:
         return FileResponse(STATIC / "markets.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/research", include_in_schema=False)
+    def research_page() -> FileResponse:
+        return FileResponse(STATIC / "research.html", headers={"Cache-Control": "no-cache"})
 
     @app.get("/risk", include_in_schema=False)
     def risk_page() -> FileResponse:  # like the portfolio page: no data in the file itself
