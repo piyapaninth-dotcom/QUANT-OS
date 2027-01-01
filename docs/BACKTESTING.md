@@ -1,6 +1,7 @@
 # Backtesting (M6)
 
-Offline, historical, paper only. Nothing here contacts an exchange or a database, and no result says anything about
+Offline, historical, paper only. Nothing here contacts an exchange; only `web.py` reads the database (stored candles and
+trading rules for the Strategy Lab page). No result says anything about
 future profit. Code: `tradeplat/backtest/`; tests: `tests/test_backtest_*.py` (synthetic, hand-written bars only).
 
 ## Data and time
@@ -111,6 +112,6 @@ Each record type sets its own rule for failed candidates (see its module docstri
 ## Limits
 
 Single symbol, long only, one strategy (trend following). No funding costs, no portfolio-level or multi-asset
-simulation, no order-book data. Records live in memory or as JSON text; no database storage and no API. Tests use
+simulation, no order-book data. Records live in memory or as JSON text; no database storage; the only web route (`/api/v1/backtest`) keeps nothing. Tests use
 synthetic data only. CI run #93 on `ea24bf3` passed (PostgreSQL 16, 3855 passed, 0 skipped); M6 has no database storage, so
 that says nothing about persisting backtests.

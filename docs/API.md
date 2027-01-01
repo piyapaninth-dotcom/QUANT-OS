@@ -6,9 +6,9 @@ The sections after the route list describe the read-only market-data routes. The
 
 | Method | Path | Operator token |
 |---|---|---|
-| GET | `/`, `/markets`, `/portfolio`, `/risk`, `/research`, `/static/...` | no |
+| GET | `/`, `/markets`, `/portfolio`, `/risk`, `/research`, `/lab`, `/static/...` | no |
 | GET | `/health`, `/risk/config` | no |
-| GET | `/api/v1/candles`, `/api/v1/markets`, `/api/v1/ai/report` | no |
+| GET | `/api/v1/candles`, `/api/v1/markets`, `/api/v1/ai/report`, `/api/v1/backtest` | no |
 | POST | `/kill-switch/engage` | optional (only changes the name in the audit log) |
 | POST | `/kill-switch/release` | yes |
 | GET | `/paper/orders`, `/paper/orders/{order_id}`, `/paper/trades`, `/paper/reconciliation` | yes |
@@ -39,6 +39,12 @@ A read-only page that draws the last 500 stored candles (BTC and ETH, eight time
 It contacts no one else: the chart library (TradingView Lightweight Charts 5.4.0, Apache-2.0) is served from
 `/static/`. It re-reads them every 5 seconds, so
 it moves only while the live command (or a download) is storing new closed candles; a forming candle is not shown.
+
+## GET /api/v1/backtest
+
+`symbol` and `timeframe` as for candles. Runs trend following with its default settings on the newest unbroken run of
+stored candles (200 to 500 needed and used), 70% earlier and 30% later, with pretend money. Nothing is saved and no
+order is placed. One test at a time (429 otherwise); 409 with a reason when no test can be made.
 
 ## GET /api/v1/ai/report
 
