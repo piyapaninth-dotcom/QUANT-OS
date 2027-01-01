@@ -24,6 +24,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tradeplat.ai.research import Report, ReportRejected, load_context, provider_for, research
 from tradeplat.analytics.errors import AnalyticsError
+from tradeplat.backtest.dataset import DatasetError
+from tradeplat.backtest.web import run as run_strategy_test
 from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.identity import LOCAL_OPERATOR, UNAUTHENTICATED
 from tradeplat.core.logging import setup_logging
@@ -195,6 +197,10 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
     def research_page() -> FileResponse:
         return FileResponse(STATIC / "research.html", headers={"Cache-Control": "no-cache"})
 
+    @app.get("/lab", include_in_schema=False)
+    def lab_page() -> FileResponse:
+        return FileResponse(STATIC / "lab.html", headers={"Cache-Control": "no-cache"})
+
     @app.get("/risk", include_in_schema=False)
     def risk_page() -> FileResponse:  # like the portfolio page: no data in the file itself
         return FileResponse(STATIC / "risk.html", headers={"Cache-Control": "no-cache"})
@@ -301,6 +307,36 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
             detail = str(e) if isinstance(e, ReportRejected) else "no report could be made"
             log.warning("no research report: %s", type(e).__name__)
             return JSONResponse({"error": "NO_REPORT", "detail": detail}, status_code=409)
+
+    backtest_running = threading.Lock()
+
+    @app.get("/api/v1/backtest")
+    def backtest(request: Request, symbol: str | None = None, timeframe: str | None = None,
+                 s: Session = db) -> Any:
+        """Test trend following on stored candles, computed on request. Nothing is saved and no order is placed."""
+        paper: PaperConfig | None = request.app.state.paper
+        if paper is None:
+            raise HTTPException(503, "paper config missing or invalid")
+        # no password, like the report above; a run takes real CPU, so only one at a time
+        if not backtest_running.acquire(blocking=False):
+            raise HTTPException(429, "a test is already running; try again shortly")
+        try:
+            query = parse_query(exchange="binance", symbol=symbol, timeframe=timeframe, start_ms=0)
+            engine = s.get_bind()
+            if not isinstance(engine, Engine):
+                raise CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read")
+            return run_strategy_test(engine, query.symbol, query.timeframe, request.app.state.risk, paper.policy())
+        except CandleApiError as e:
+            return _api_error(e)
+        except DBAPIError:
+            return _api_error(CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read"))
+        except DatasetError as e:
+            return JSONResponse({"error": "NO_TEST", "detail": str(e)}, status_code=409)
+        except (ValueError, AnalyticsError) as e:
+            log.warning("no backtest: %s", type(e).__name__)
+            return JSONResponse({"error": "NO_TEST", "detail": "the test could not be run"}, status_code=409)
+        finally:
+            backtest_running.release()
 
     @app.get("/risk/config")
     def risk_config(request: Request) -> dict[str, Any]:

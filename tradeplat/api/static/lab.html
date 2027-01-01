@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QUANT OS: Strategy Lab</title>
+<style>
+  body { margin: 0; background: #0f1117; color: #d7dae0; font: 14px system-ui, sans-serif; }
+  header, form, main, p { margin: 0; padding: 10px 16px; }
+  header, form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 18px 0 6px; }
+  a { color: #7aa7ff; }
+  select, button { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
+  table { border-collapse: collapse; }
+  th, td { text-align: left; padding: 3px 12px 3px 0; border-bottom: 1px solid #2c3242; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>QUANT OS <small>paper only</small></h1>
+  <a href="/">Prices</a>
+  <a href="/markets">Markets</a>
+  <a href="/portfolio">Portfolio</a>
+  <a href="/risk">Risk Center</a>
+  <a href="/research">AI Research</a>
+</header>
+<p>Tests the trend following idea on stored past prices with pretend money. Past results say nothing about the future. Not advice.</p>
+<p>The risk rules can refuse orders, so a result may reflect very few of the times the idea wanted to buy.</p>
+<p>The mean reversion, breakout and momentum strategies exist but cannot be tested yet.</p>
+<form id="form">
+  <label>Coin <select id="symbol"></select></label>
+  <label>Candle length <select id="timeframe"></select></label>
+  <button>Run test</button>
+</form>
+<p id="status" role="status">Loading…</p>
+<main id="result"></main>
+<script src="/static/table.js"></script>
+<script id="logic">
+"use strict";
+const LENGTHS = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"];
+
+function resultTables(r) {
+  const row = (title, read) => [title, read(r.earlier), read(r.later)];
+  const metric = (title, key) => row(title, (p) => (p.metrics ? p.metrics[key] : "not trusted"));
+  return [
+    ["What was tested", ["Item", "Value"], [
+      ["Strategy", "Trend following, default settings"],
+      ["Prices", r.symbol + " " + r.timeframe + ", " + r.candles + " candles"],
+      ["From", r.from], ["To", r.to],
+      ["Pretend starting money", r.start_cash],
+      ["Fee on each fill (share)", r.fee_rate],
+      ["Slippage (hundredths of a percent)", r.slippage_bps],
+    ]],
+    ["Results", ["Measure", "Earlier 70%", "Later 30%"], [
+      metric("Result after fees", "net_return"),
+      metric("Result before fees and slippage", "gross_return"),
+      metric("Just buying and holding", "benchmark_return"),
+      metric("Worst fall from a high", "max_drawdown"),
+      metric("Winning trades", "win_rate"),
+      row("Finished trades", (p) => p.trades),
+      row("Orders the risk rules refused", (p) => p.orders_rejected),
+      row("Still holding at the end", (p) => (p.open_position ? "yes" : "no")),
+      row("Bookkeeping check", (p) => p.status),
+    ]],
+  ];
+}
+</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let asked = 0;
+
+const say = (text) => { $("status").textContent = text; };
+const options = (id, names) => $(id).replaceChildren(...names.map((name) =>
+  Object.assign(document.createElement("option"), { textContent: name })));
+
+async function get(url) {
+  const reply = await fetch(url, { cache: "no-store" });
+  if (reply.ok) return reply.json();
+  const body = await reply.json().catch(() => ({}));
+  throw new Error(body.detail || "the app answered " + reply.status);
+}
+
+function clear(message) {
+  asked++;  // an answer still on its way must not come back
+  $("result").replaceChildren();
+  say(message);
+}
+
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  const symbol = $("symbol").value, timeframe = $("timeframe").value;
+  clear("Testing… this can take a while.");
+  const mine = asked;
+  try {
+    const r = await get("/api/v1/backtest?" + new URLSearchParams({ symbol, timeframe }));
+    if (mine !== asked) return;
+    $("result").replaceChildren(...resultTables(r).map(table));
+    say("Done. Only a few trades prove very little.");
+  } catch (error) {
+    if (mine === asked) say("No result: " + error.message);
+  }
+};
+// an old result never stays beside a new choice
+$("symbol").onchange = $("timeframe").onchange = () => clear("Press Run test.");
+
+options("timeframe", LENGTHS);
+$("timeframe").value = "1h";
+// shortcut: the first 200 coins only; follow next_cursor if more are ever stored
+get("/api/v1/markets?limit=200").then((page) => {
+  options("symbol", page.markets.map((m) => m.symbol));
+  say(page.markets.length ? "Press Run test." : "No prices are stored yet. Run the download command.");
+}).catch((error) => say("Could not load the coins: " + error.message));
+</script>
+</body>
+</html>
