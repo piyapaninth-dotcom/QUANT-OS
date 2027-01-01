@@ -6,9 +6,9 @@ The sections after the route list describe the read-only market-data routes. The
 
 | Method | Path | Operator token |
 |---|---|---|
-| GET | `/`, `/markets`, `/portfolio`, `/risk`, `/research`, `/lab`, `/overview`, `/static/...` | no |
+| GET | `/`, `/markets`, `/portfolio`, `/risk`, `/research`, `/lab`, `/overview`, `/settings`, `/static/...` | no |
 | GET | `/health`, `/risk/config` | no |
-| GET | `/api/v1/candles`, `/api/v1/markets`, `/api/v1/ai/report`, `/api/v1/backtest` | no |
+| GET | `/api/v1/candles`, `/api/v1/markets`, `/api/v1/ai/report`, `/api/v1/backtest`, `/api/v1/system/status` | no |
 | POST | `/kill-switch/engage` | optional (only changes the name in the audit log) |
 | POST | `/kill-switch/release` | yes |
 | GET | `/paper/orders`, `/paper/orders/{order_id}`, `/paper/trades`, `/paper/reconciliation` | yes |

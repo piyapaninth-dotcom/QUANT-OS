@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QUANT OS: settings</title>
+<style>
+  body { margin: 0; background: #0f1117; color: #d7dae0; font: 14px system-ui, sans-serif; }
+  header, form, main, p { margin: 0; padding: 10px 16px; }
+  header, form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 18px 0 6px; }
+  a { color: #7aa7ff; }
+  select, button { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
+  table { border-collapse: collapse; }
+  th, td { text-align: left; padding: 3px 12px 3px 0; border-bottom: 1px solid #2c3242; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>QUANT OS <small>paper only</small></h1>
+  <a href="/overview">Overview</a>
+  <a href="/">Prices</a>
+  <a href="/markets">Markets</a>
+  <a href="/portfolio">Portfolio</a>
+  <a href="/risk">Risk Center</a>
+  <a href="/research">AI Research</a>
+  <a href="/lab">Strategy Lab</a>
+</header>
+<p>Read-only. To change a setting, edit the files in the config folder or the .env file, then restart the app.</p>
+<p>Risk limits are listed on the <a href="/risk">Risk Center</a>. Watchlists and notifications are not built yet.</p>
+<p id="status" role="status">Loading…</p>
+<main id="settings"></main>
+<script src="/static/table.js"></script>
+<script id="logic">
+"use strict";
+const shown = (value) => value === null || value === undefined ? "unknown" : String(value);
+
+function settingsSections(s, h) {
+  const data = h.market_data;
+  return [
+    ["App", ["Setting", "Value"], [
+      ["Trading mode", s.mode], ["Real-money trading", s.live_trading_enabled ? "ON" : "does not exist"],
+      ["Operator password", s.operator_password_set ? "set" : "NOT set (account pages will not work)"],
+      ["AI provider", s.ai_provider === "fake" ? "pretend stand-in (no real AI)" : s.ai_provider],
+      ["Price source", "Binance public data"]]],
+    ["Pretend account rules", ["Setting", "Value"],
+      s.paper ? Object.entries(s.paper).map(([name, value]) => [name.replaceAll("_", " "), shown(value)])
+        : [["Settings file", "missing or invalid"]]],
+    ["Health now", ["Item", "Value"], [
+      ["App", h.status === "ok" ? "ok" : "PROBLEM"], ["Database", h.db ? "readable" : "NOT readable"],
+      ["Emergency stop", h.kill_switch === null ? "unknown" : h.kill_switch ? "ON" : "off"],
+      ["Exchange clock", data.checked ? (data.trusted_time ? "known" : "not available, so price age is unknown")
+        : "not checked"],
+      ["Checked at", h.time]]],
+    ["Stored prices (BTCUSDT and ETHUSDT only)", ["Coin", "Candle length", "State", "Why"],
+      data.checked ? data.series.map((x) => [x.symbol, x.timeframe, x.state, x.reason.replaceAll("_", " ")])
+        : [["unknown", "unknown", "unknown", data.reason]]],
+  ];
+}
+</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+async function get(url) {
+  const reply = await fetch(url, { cache: "no-store" });
+  if (!reply.ok) throw new Error("the app answered " + reply.status);
+  return reply.json();
+}
+
+Promise.all(["/api/v1/system/status", "/health"].map(get)).then(([s, h]) => {
+  $("settings").replaceChildren(...settingsSections(s, h).map(table));
+  $("status").textContent = "Reload the page to read again.";
+}).catch((error) => { $("status").textContent = "Could not load the settings: " + error.message; });
+</script>
+</body>
+</html>
