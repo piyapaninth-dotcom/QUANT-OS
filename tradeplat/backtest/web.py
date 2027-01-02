@@ -19,8 +19,8 @@ from tradeplat.paper.fills import Bar
 from tradeplat.paper.numeric import NumericPolicy
 from tradeplat.strategies.trend import STRATEGY_ID, TrendFollowing, TrendFollowingConfig
 
-# shortcut: the run time grows with the square of the candle count; raise this once indicators update incrementally
-MAX_CANDLES = 500
+# shortcut: about 20 ms a candle (a minute for 3000); raise this once indicators update incrementally
+MAX_CANDLES = 3000
 MIN_CANDLES = 200
 WARMUP_BARS = 50  # the slow average needs this many before it has a value
 SPREAD_BPS = Decimal(1)  # an assumption: candles carry no bid or ask

@@ -36,7 +36,8 @@ decides, and every entry goes through `PaperExchange.submit_entry` (the risk eng
 Long only, one symbol, one timeframe. **Only the trend-following strategy can be backtested**; the other three have no
 input builder and are refused, as is a config needing a higher timeframe. Entry is a limit order; size comes from the
 risk budget, made smaller when it would break the position or order limit (adapter version 2; results recorded under
-version 1 differ); the risk engine can still reject. Bid/ask are the close plus/minus a spread the caller declares; the spread
+version 1 differ); the risk engine can still reject. The strategy reads at most the newest 500 candles at each
+decision (`LOOKBACK_BARS`, adapter version 3), so long runs stay fast and runs of 500 candles or fewer are unchanged. Bid/ask are the close plus/minus a spread the caller declares; the spread
 is used only by the risk check (`spread_too_wide`), fills do not pay it, so results exclude any spread cost.
 
 ## Evaluation

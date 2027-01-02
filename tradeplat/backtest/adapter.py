@@ -65,7 +65,9 @@ from tradeplat.trading.sizing import floor_to_step, max_quantity
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MS = timedelta(milliseconds=1)
-ADAPTER_VERSION = 2  # bump when the signal-to-intent mapping changes a result; 2: size fits the limits
+ADAPTER_VERSION = 3  # bump when a change alters a result; 2: size fits the limits; 3: LOOKBACK_BARS
+# the strategy reads at most this many newest bars, so a long run costs the same per candle as a short one
+LOOKBACK_BARS = 500
 _BUILDERS: dict[type, Callable[[Any, Any], TimeframeInputs]] = {TrendFollowingConfig: trend_inputs}
 
 
@@ -149,7 +151,7 @@ def view_to_context(view: View, symbol: str, config: StrategyConfig, *, settle_m
         raise AdapterError(Diag.UNSUPPORTED_STRATEGY)
     if getattr(config, "require_higher_timeframe", False) is not False:
         raise AdapterError(Diag.UNSUPPORTED_MULTI_TIMEFRAME)
-    bars = view.history(symbol)
+    bars = view.history(symbol)[-LOOKBACK_BARS:]
     if not bars or bars[-1] not in view.last_batch or any(not b.closed or b.close_time > view.now for b in bars):
         raise AdapterError(Diag.CONTEXT_UNAVAILABLE)  # nothing yet, or this symbol did not close at this view
     as_of = _ms(view.now) + settle_ms
