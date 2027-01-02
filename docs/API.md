@@ -109,15 +109,15 @@ digits or `-`). Answers `{"accepted": bool, "messages": [...]}`; `accepted` fals
 refused it. A repeated `request_id` places nothing: the same order answers with the first outcome, a different order under the
 same id is 409. 409 with a reason when it cannot be tried (no trusted
 time, no stored price, stop/price/target out of order, emergency stop). It fills only on a later candle after
-`paper.cli update`. On a 503 or no answer, send the same `request_id` again.
+the live stream or `paper.cli update` takes that candle. On a 503 or no answer, send the same `request_id` again.
 
 ## POST /paper/sell
 
 Body: `symbol` and `request_id`. Sells the whole holding at market; its stop, target and any waiting buy are cancelled
-at once, and the sell fills only on a later candle after `paper.cli update`. Allowed during an emergency stop, like the
+at once, and the sell fills only on a later candle (live stream or `paper.cli update`). Allowed during an emergency stop, like the
 command. The same `request_id` sells once; with another symbol it is 409. While a sell is waiting, another request
 places nothing and says so. 409 also when there is no holding or no trusted time. On a 503 or no answer, send the same
 `request_id` again.
 Until it fills the holding has no stop loss. It never expires and a partial fill carries on with later candles. If it
-has not filled, download prices and run `paper.cli update`; `paper.cli status` lists it under waiting orders. A sell that
+has not filled and the live stream is off, download prices and run `paper.cli update`; `paper.cli status` lists it under waiting orders. A sell that
 fails to save leaves the stop and target in place.
