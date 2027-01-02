@@ -82,14 +82,15 @@ records). So: download, then buy within a minute.
 .venv\Scripts\python -m tradeplat.paper.cli buy BTCUSDT --stop <price below> --target <price above>
 ```
 
-The order fills on a **later** candle. Download again (or run the live stream), then:
+The order fills on a **later** candle. The live stream (`python -m tradeplat.market_data.live`) runs the update
+by itself after it stores candles. Without it, download again, then:
 
 ```powershell
 .venv\Scripts\python -m tradeplat.paper.cli update
 ```
 
 Also `sell BTCUSDT`, `cancel <order id>` (waiting buys only; `status` shows the ids) and `status`. Stops and targets
-are only checked when `update`, `buy`, `sell` or `cancel` runs.
+are only checked when the live stream stores candles, or when `update`, `buy`, `sell` or `cancel` runs.
 The first `buy` creates the account with 10,000 pretend USDT (`--cash` changes it).
 
 ## With Docker (PostgreSQL 16)

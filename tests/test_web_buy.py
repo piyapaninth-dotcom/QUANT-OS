@@ -8,15 +8,17 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, select
 
 from tests.conftest import NOW
 from tests.test_paper_cli import MIN, candle, main, sm, state  # noqa: F401 - `sm` is a fixture
 from tradeplat.api.main import create_app
-from tradeplat.core.config import Settings
-from tradeplat.db import SystemState
+from tradeplat.core.config import Settings, load_risk_config
+from tradeplat.db import AuditLog, SystemState
 from tradeplat.paper import cli
+from tradeplat.paper.journal import JournalError
 from tradeplat.paper.journal_sql import SqlJournal
+from tradeplat.paper.paper_config import load_paper_config
 from tradeplat.paper.readmodel import orders_view
 
 PAGE = Path(__file__).parents[1] / "tradeplat" / "api" / "static" / "index.html"
@@ -271,3 +273,158 @@ def test_a_slow_or_partial_sell_stays_waiting_until_it_is_done(sm, migrated_db):
     assert "already waiting" in again["messages"][-1]
     candle(sm, 3)
     assert main(["update"], now=NOW + 5 * MIN) == 0 and held() == (2, ["FILLED"])
+
+
+def test_the_automatic_update_fills_like_the_command_and_never_raises(sm, migrated_db, monkeypatch):  # noqa: F811
+    settings = Settings(_env_file=None)
+    cfg, paper = load_risk_config(settings.risk_config_path), load_paper_config(settings.paper_config_path)
+    said: list[str] = []
+    cli.auto_update(sm, cfg, paper, NOW, said.append)  # no account yet
+    assert said == [] and count(sm) == 0
+    with app(migrated_db) as c:
+        assert c.post("/paper/orders", json=ORDER, headers=AUTH).json()["accepted"]
+    candle(sm, 0)
+    cli.auto_update(sm, cfg, paper, NOW + 2 * MIN, said.append)
+    assert state(sm)[0]["entry"] == "FILLED" and said and said[0].startswith("filled: BUY")
+    candle(sm, 1, low="98000")  # through the stop
+    real = cli._update
+
+    def overtaken(*args):
+        raise JournalError("another writer moved the journal head")
+
+    monkeypatch.setattr(cli, "_update", overtaken)
+    cli.auto_update(sm, cfg, paper, NOW + 3 * MIN, said.append)
+    assert "trying again" in said[-1] and state(sm)[0]["sl"] == "OPEN"
+    monkeypatch.setattr(cli, "_update", real)
+    cli.auto_update(sm, cfg, paper, NOW + 3 * MIN, said.append)
+    assert state(sm)[0]["sl"] == "FILLED"
+
+
+def configs():
+    settings = Settings(_env_file=None)
+    return load_risk_config(settings.risk_config_path), load_paper_config(settings.paper_config_path)
+
+
+def test_a_half_saved_update_is_finished_later_without_doing_anything_twice(sm, migrated_db):  # noqa: F811
+    with app(migrated_db) as c:
+        assert c.post("/paper/orders", json=ORDER, headers=AUTH).json()["accepted"]
+    candle(sm, 0)
+    candle(sm, 1, low="98000")  # through the stop
+    writes, said = [], []
+
+    def fail(conn, cursor, statement, *args):
+        if statement.startswith("INSERT INTO paper_journal_evidence"):
+            writes.append(1)
+            if len(writes) > 1:  # the first candle is saved, the second breaks halfway
+                raise OSError("disk full")
+
+    event.listen(Engine, "before_cursor_execute", fail)
+    try:
+        cli.auto_update(sm, *configs(), NOW + 3 * MIN, said.append)
+    finally:
+        event.remove(Engine, "before_cursor_execute", fail)
+    assert "trying again" in said[-1] and [t["side"] for t in state(sm)[1]] == ["BUY"]
+    cli.auto_update(sm, *configs(), NOW + 3 * MIN, said.append)  # rebuilt from the database, as after a restart
+    done = state(sm)
+    assert done[0]["sl"] == "FILLED" and [t["side"] for t in done[1]] == ["BUY", "SELL"]
+    cli.auto_update(sm, *configs(), NOW + 3 * MIN, said.append)
+    assert state(sm) == done
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_an_emergency_stop_beats_a_waiting_buy(sm, migrated_db, monkeypatch, when):  # noqa: F811
+    with app(migrated_db) as c:
+        assert c.post("/paper/orders", json=ORDER, headers=AUTH).json()["accepted"]
+    candle(sm, 0)
+
+    def stop():
+        with app(migrated_db) as c:
+            assert c.post("/kill-switch/engage", json={"reason": "drill"}).status_code == 200
+
+    if when == "before":
+        stop()
+    else:
+        real = cli.read_candles
+
+        def pressed_now(*args, **kwargs):  # after the update's first look at the switch
+            if not cli._killed(sm):
+                stop()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(cli, "read_candles", pressed_now)
+    said: list[str] = []
+    cli.auto_update(sm, *configs(), NOW + 2 * MIN, said.append)
+    assert state(sm) == ({"entry": "CANCELED", "sl": "CANCELED", "tp": "CANCELED"}, []) and "kill switch" in said[0]
+
+
+def test_an_update_overtaken_by_a_web_sell_changes_nothing(sm, migrated_db, monkeypatch):  # noqa: F811
+    with app(migrated_db) as c:
+        holding(sm, c)
+    candle(sm, 2, low="98000")  # the update would stop the holding out
+    real, said = cli.read_candles, []
+
+    def sold_meanwhile(*args, **kwargs):
+        monkeypatch.setattr(cli, "read_candles", real)
+        # its own update takes the candle first: the stop sells everything, so nothing is left to sell
+        assert main(["sell", "BTCUSDT"], now=NOW + 2 * MIN) == 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "read_candles", sold_meanwhile)
+    cli.auto_update(sm, *configs(), NOW + 3 * MIN, said.append)
+    assert "trying again" in said[-1], said
+    statuses, trades = state(sm)  # also checks that the journal reconciles
+    assert statuses["sl"] == "FILLED" and [t["side"] for t in trades] == ["BUY", "SELL"]
+
+
+def test_a_stop_that_lands_after_the_last_check_still_refuses_the_fill(sm, migrated_db, monkeypatch):  # noqa: F811
+    with app(migrated_db) as c:
+        assert c.post("/paper/orders", json=ORDER, headers=AUTH).json()["accepted"]
+        assert c.post("/kill-switch/engage", json={"reason": "drill"}).status_code == 200
+    candle(sm, 0)
+    real = cli._killed
+    monkeypatch.setattr(cli, "_killed", lambda sm: False)  # as if the stop arrived after the update asked
+    monkeypatch.setattr(cli, "_last_stop", lambda sm: None)
+    said: list[str] = []
+    cli.auto_update(sm, *configs(), NOW + 2 * MIN, said.append)
+    assert "trying again" in said[-1] and state(sm) == ({"entry": "OPEN", "sl": "OPEN", "tp": "OPEN"}, [])
+    monkeypatch.setattr(cli, "_killed", real)
+    cli.auto_update(sm, *configs(), NOW + 2 * MIN, said.append)
+    assert state(sm)[0]["entry"] == "CANCELED"
+
+
+def test_a_fill_that_is_being_saved_goes_first_and_the_stop_waits(sm, migrated_db):  # noqa: F811
+    if not migrated_db.startswith("postgresql"):
+        pytest.skip("row locks: PostgreSQL only")
+    with app(migrated_db) as c:
+        assert c.post("/paper/orders", json=ORDER, headers=AUTH).json()["accepted"]
+    candle(sm, 0)
+    saving, go, stopped = threading.Event(), threading.Event(), threading.Event()
+
+    def hold(conn, cursor, statement, *args):  # inside the fill's transaction, after it asked about the stop
+        if statement.startswith("INSERT INTO paper_journal_evidence") and not saving.is_set():
+            saving.set()
+            assert go.wait(30)
+
+    with app(migrated_db) as c:
+        def engage():
+            assert c.post("/kill-switch/engage", json={"reason": "drill"}).status_code == 200
+            stopped.set()
+
+        event.listen(Engine, "after_cursor_execute", hold)
+        try:
+            update = threading.Thread(target=cli.auto_update, args=(sm, *configs(), NOW + 2 * MIN))
+            update.start()
+            assert saving.wait(30)
+            stop = threading.Thread(target=engage)
+            stop.start()
+            assert not stopped.wait(2), "the stop must wait for the fill being saved"
+            go.set()
+            update.join(30)
+            stop.join(30)
+        finally:
+            go.set()
+            event.remove(Engine, "after_cursor_execute", hold)
+    assert stopped.is_set() and state(sm)[0]["entry"] == "FILLED"
+    with sm() as s:
+        note = s.scalars(select(AuditLog).where(AuditLog.action == "kill_switch_engage")).one()
+    assert note.detail["journal_seq"] == SqlJournal.load(sm).entries[-1].seq  # the stop came after the fill

@@ -45,7 +45,7 @@
 </section>
 <section aria-labelledby="buy-title">
   <h2 id="buy-title">Pretend buy and sell</h2>
-  <p>Pretend money only. The same risk rules as the command line decide. It fills only after a later 1-minute price is stored and "paper.cli update" is run.</p>
+  <p>Pretend money only. The same risk rules as the command line decide. Orders fill, and stop loss and take profit are checked, by themselves ONLY while the live price stream is running. Without it nothing happens until "paper.cli update" is run.</p>
   <form id="buy">
     <label>Stop loss <input id="stop" inputmode="decimal" required autocomplete="off"></label>
     <label>Take profit <input id="target" inputmode="decimal" required autocomplete="off"></label>

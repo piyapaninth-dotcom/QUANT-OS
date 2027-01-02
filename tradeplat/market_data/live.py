@@ -13,12 +13,13 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any, TextIO
 
 from sqlalchemy import Engine
 from websockets.exceptions import InvalidStatus, WebSocketException
 
-from tradeplat.core.config import Settings
+from tradeplat.core.config import Settings, load_risk_config
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import make_sessionmaker
 from tradeplat.market_data import clock_file
@@ -70,6 +71,8 @@ from tradeplat.market_data.stream_recovery import (
     target_range,
 )
 from tradeplat.market_data.trusted_clock import ClockRefusal, TrustedNow, trusted_now
+from tradeplat.paper.cli import auto_update
+from tradeplat.paper.paper_config import load_paper_config
 
 PERMIT_EVERY_S = 10.0  # permission is re-checked and the lease renewed this often
 CLOCK_EVERY_S = 20.0  # also keeps the REST session's marker alive (it lives 60 s)
@@ -112,8 +115,9 @@ class _Series:
 class _Runtime:
     def __init__(self, engine: Engine, http: JsonGetter, permit: StreamPermit, days: int, out: TextIO,
                  local_ms: Callable[[], int], monotonic: Callable[[], float], sleep: Callable[[float], None],
-                 clock_path: Any, lease: Lease) -> None:
+                 clock_path: Any, lease: Lease, after_candles: Callable[[int], None] | None = None) -> None:
         self.lease = lease
+        self.after_candles, self.new_candles = after_candles, False
         self.engine, self.http, self.permit, self.days, self.out = engine, http, permit, days, out
         self.local_ms, self.monotonic, self.sleep, self.clock_path = local_ms, monotonic, sleep, clock_path
         self.adapter = BinanceSpotAdapter(http, local_ms=local_ms)
@@ -227,7 +231,12 @@ class _Runtime:
         """Run at most one due reconciliation, so messages keep being read between them."""
         now_s = self.monotonic()
         ready = [s for s in self.series.values() if s.pending is not None and s.due <= now_s]
-        if not ready:
+        if not ready:  # everything due is stored: tell whoever waits for prices, once per batch
+            if self.new_candles and self.after_candles is not None:
+                now = self.trusted()
+                if not isinstance(now, ClockRefusal):
+                    self.new_candles = False
+                    self.after_candles(now.effective_ms)
             return
         one = min(ready, key=lambda s: s.due)
         request, one.pending = one.pending, None
@@ -257,6 +266,7 @@ class _Runtime:
             else:
                 event, _ = backfill_result(request.request_id, window, chosen, out, key)
             if out.inserted:
+                self.new_candles = True
                 self.say(f"{one.config.symbol} {one.config.timeframe.value:>3}: stored={out.inserted}")
         one.feed(event, self.monotonic())
 
@@ -286,13 +296,14 @@ class _Runtime:
 def live(engine: Engine, http: JsonGetter, permit: StreamPermit, days: int, out: TextIO, *,
          local_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
          monotonic: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-         clock_path: Any = None, keep_running: Callable[[], bool] = lambda: True) -> bool:
+         clock_path: Any = None, keep_running: Callable[[], bool] = lambda: True,
+         after_candles: Callable[[int], None] | None = None) -> bool:
     """True when `keep_running` ended it; False when something stopped it."""
     lease = acquire(engine, LEASE_NAME, str(uuid.uuid4()), label="live")
     if isinstance(lease, AcquireRefusal):
         print(f"refused: another market data process is running ({lease.value})", file=out)
         return False
-    runtime = _Runtime(engine, http, permit, days, out, local_ms, monotonic, sleep, clock_path, lease)
+    runtime = _Runtime(engine, http, permit, days, out, local_ms, monotonic, sleep, clock_path, lease, after_candles)
     try:
         runtime.run(keep_running)
         return True
@@ -312,7 +323,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--days", type=int, default=1, choices=range(1, MAX_DAYS + 1), metavar=f"1..{MAX_DAYS}",
                         help="how far back missing candles are repaired (default 1)")
     args = parser.parse_args(argv)
-    engine = make_sessionmaker(Settings().database_url).kw["bind"]
+    settings = Settings()
+    sessions = make_sessionmaker(settings.database_url)
+    engine = sessions.kw["bind"]
     identity = read_identity()
     if identity is None:
         print("refused: access has never been allowed here (see network_cli allow --stream)", file=sys.stderr)
@@ -320,7 +333,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with open_binance_session(engine, identity) as http:
             permit = open_binance_stream_permit(engine, identity)
-            return 0 if live(engine, http, permit, args.days, sys.stdout, clock_path=clock_file.PATH) else 1
+            cfg, paper = load_risk_config(settings.risk_config_path), load_paper_config(settings.paper_config_path)
+
+            def fill_orders(now_ms: int) -> None:  # pretend orders, stops and targets; no request to Binance
+                auto_update(sessions, cfg, paper, datetime.fromtimestamp(now_ms / 1000, UTC),
+                            lambda line: print(line, flush=True))
+
+            return 0 if live(engine, http, permit, args.days, sys.stdout, clock_path=clock_file.PATH,
+                             after_candles=fill_orders) else 1
     except KeyboardInterrupt:
         print("stopped by you")
         return 0

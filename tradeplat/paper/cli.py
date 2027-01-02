@@ -1,7 +1,7 @@
 """Pretend trades from the command line (D-045). Paper only: no network, no exchange account, no real money.
 
     python -m tradeplat.paper.cli buy BTCUSDT --stop 95000 --target 110000
-    python -m tradeplat.paper.cli update      # let newly stored candles fill orders, stops and targets
+    python -m tradeplat.paper.cli update      # fill orders, stops and targets (the live stream also does this)
     python -m tradeplat.paper.cli sell BTCUSDT
     python -m tradeplat.paper.cli cancel ORDER_ID   # a waiting buy
     python -m tradeplat.paper.cli status
@@ -130,6 +130,11 @@ def _update(sm: sessionmaker[Session], ex: PaperExchange, timeframe: Timeframe, 
                 break
             for c in page:
                 opened = datetime.fromtimestamp(c.open_time_ms / 1000, UTC)
+                # a stop pressed while this runs must still beat a waiting buy, so ask again before each candle
+                waiting = [o.order_id for o in ex.orders.values() if o.side is Side.BUY and o.status in LIVE]
+                if waiting and _killed(sm):
+                    for order_id in waiting:
+                        _cancel_stopped_buy(ex, order_id, now, say)
                 for f in ex.on_bar(Bar(symbol=symbol, timeframe=tf.value, open_time=opened,
                                        close_time=opened + timedelta(milliseconds=tf.duration_ms), open=c.open,
                                        high=c.high, low=c.low, close=c.close, volume=c.volume, closed=True)):
@@ -251,7 +256,8 @@ def place_buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a:
                   f"Do not repeat it; run `cancel {order.order_id}`.")
         return 1
     say(f"accepted: buy {qty:f} {symbol}, stop {stop:f}, target {target:f}, checked at price {entry:f}. "
-          f"It is NOT filled yet: after a later {a.timeframe} candle is stored, run `update`.")
+          f"It is NOT filled yet: it fills after a later {a.timeframe} candle is stored. The live stream does that by "
+          "itself; without it, download prices and run `update`.")
     return 0
 
 
@@ -271,11 +277,29 @@ def place_sell(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, s
     order = ex.close_position(symbol, now, action_id=action_id, actor=LOCAL_OPERATOR)
     if order.order_id != wanted:
         say(f"a sell of {symbol} is already waiting; nothing new was placed. It fills when newer prices are stored: "
-            "download prices, then run `update`.")
+            "keep the live stream running, or download prices and run `update`.")
         return
     _note(sm, "paper_sell", say, symbol=symbol)
     say(f"sell order placed for {symbol}. Until it fills there is NO stop loss. It fills when a newer price is stored: "
-        "download prices, then run `update`.")
+        "keep the live stream running, or download prices and run `update`.")
+
+
+def auto_update(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, now: datetime,
+                say: Say = print) -> None:
+    """`update` without anyone typing it: the live stream calls this after it stored new candles. A failure changes
+    nothing and is tried again with the next candle, so it never stops the stream."""
+    def news(line: str) -> None:
+        if ": read " not in line:  # said every minute; fills, cancels, risk events and gaps are the news
+            say(line)
+
+    try:
+        journal = SqlJournal.load(sm)
+        if journal is None or not journal.entries:
+            return  # nobody has bought anything yet
+        # shortcut: rebuilds the whole account each time, keep the account open when that takes seconds
+        _update(sm, _open(sm, cfg, paper, now), Timeframe.M1, now, news)
+    except (ValueError, RuntimeError, JournalError, OSError, DBAPIError) as e:
+        say(f"paper update failed ({type(e).__name__}); trying again with the next candle")
 
 
 def _amount(text: str) -> Decimal:
@@ -327,7 +351,7 @@ def main(argv: list[str] | None = None, *, clock: TrustedTimeProvider | None = N
                 raise Refused("there is no paper account yet: the first `buy` creates one")
             view = portfolio_view(journal, cfg, paper.policy(), participation=paper.participation,
                                   allowed=operator_allowlist(os.environ), now=now)
-            view["monitoring"] = "MANUAL: stops and targets are checked only when buy, sell, cancel or update runs"
+            view["monitoring"] = "MANUAL without the live stream: checked only when buy, sell, cancel or update runs"
             view["last_processed_candle"] = {
                 f"{symbol} {tf}": opened.isoformat()
                 for (symbol, tf), opened in project(journal, operator_allowlist(os.environ)).checkpoints.items()}

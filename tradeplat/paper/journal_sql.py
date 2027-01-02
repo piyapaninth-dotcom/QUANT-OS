@@ -17,6 +17,7 @@ from tradeplat.db import (
     PaperJournalEntryRow,
     PaperJournalEvidenceRow,
     PaperJournalHeadRow,
+    SystemState,
 )
 from tradeplat.paper.journal import (
     AckLost,
@@ -132,6 +133,12 @@ class SqlJournal(InMemoryJournal):
             ).values(head_seq=en.seq, head_hash=en.entry_hash))).rowcount
             if n != 1:
                 raise StaleWriter("another writer moved the journal head")
+            # The emergency stop beats a buy fill in the same transaction that would save it. The update above locks the
+            # head row, and engaging waits for that lock before it commits: either the stop is already visible here,
+            # or it takes effect after this fill.
+            if any(e.stream == "fill" and e.record[4] == "BUY" for e in en.unit.evidence) and s.scalar(
+                    select(SystemState.kill_switch).where(SystemState.id == 1)):
+                raise JournalError("the emergency stop is on: this buy was not filled")
             s.add(PaperJournalEntryRow(seq=en.seq, prev_hash=en.prev_hash, entry_hash=en.entry_hash,
                                        writer_epoch=en.writer_epoch, unit_type=en.unit.unit_type,
                                        unit_key=en.unit.unit_key))

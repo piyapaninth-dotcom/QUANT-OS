@@ -84,7 +84,7 @@ def message(symbol, timeframe, opened, closed=True):
                        "data": {"e": "kline", "E": opened + timeframe.duration_ms, "s": symbol, "k": kline}})
 
 
-def run(postgres_db, permit, clock, seconds, handler=fake, down=lambda: False):
+def run(postgres_db, permit, clock, seconds, handler=fake, down=lambda: False, after=None):
     engine = make_sessionmaker(postgres_db).kw["bind"]
     out = io.StringIO()
 
@@ -97,7 +97,7 @@ def run(postgres_db, permit, clock, seconds, handler=fake, down=lambda: False):
 
     with make_transport(http_transport=httpx.MockTransport(rest), clock=clock, sleep=clock.sleep) as http:
         ended = live(engine, http, permit, 1, out, local_ms=clock.ms, monotonic=clock, sleep=clock.sleep,
-                     keep_running=lambda: clock.s < seconds)
+                     keep_running=lambda: clock.s < seconds, after_candles=after)
     engine.dispose()
     return ended, out.getvalue()
 
@@ -305,3 +305,10 @@ def test_the_buy_price_is_kept_fresh(postgres_db, first_fails):
         stored = c.execute(text("select exchange_time_ms from tickers where symbol = 'BTCUSDT'")).scalar_one()
     engine.dispose()
     assert stored >= NOW + 20_000
+
+
+def test_new_candles_are_reported_once_per_batch(postgres_db):
+    clock, told = Time(), []
+    ended, out = run(postgres_db, Permit([Conn(clock)]), clock, 35, after=told.append)
+    assert ended, out
+    assert len(told) == 1 and told[0] >= NOW - 1_000, (told, out)  # the first fill of all 16 series, then nothing new
