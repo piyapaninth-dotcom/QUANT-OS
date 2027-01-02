@@ -282,3 +282,26 @@ def test_the_stream_needs_its_own_permission_and_revoke_ends_it(postgres_db, tmp
         held.check()
     assert command("status").count(": OFF") == 2
     engine.dispose()
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+def test_the_buy_price_is_kept_fresh(postgres_db, first_fails):
+    clock, failed = Time(), []
+
+    def moving(request):
+        if not request.url.path.endswith("/ticker/24hr"):
+            return fake(request)
+        if first_fails and clock.s < 8:  # outlasts the HTTP retries (about 4 s)
+            failed.append(1)
+            raise httpx.ConnectError("no network", request=request)
+        body = json.loads(fake(request).content)
+        return httpx.Response(200, json=[row | {"closeTime": clock.ms()} for row in body])
+
+    ended, out = run(postgres_db, Permit([Conn(clock)]), clock, 35, handler=moving)
+    assert ended, out
+    assert ("price refresh failed" in out) is first_fails is bool(failed), out
+    engine = make_sessionmaker(postgres_db).kw["bind"]
+    with engine.connect() as c:
+        stored = c.execute(text("select exchange_time_ms from tickers where symbol = 'BTCUSDT'")).scalar_one()
+    engine.dispose()
+    assert stored >= NOW + 20_000
