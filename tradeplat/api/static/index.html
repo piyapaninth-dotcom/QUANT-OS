@@ -44,14 +44,15 @@
   <p id="summary-note">Loading…</p>
 </section>
 <section aria-labelledby="buy-title">
-  <h2 id="buy-title">Pretend buy</h2>
+  <h2 id="buy-title">Pretend buy and sell</h2>
   <p>Pretend money only. The same risk rules as the command line decide. It fills only after a later 1-minute price is stored and "paper.cli update" is run.</p>
   <form id="buy">
     <label>Stop loss <input id="stop" inputmode="decimal" required autocomplete="off"></label>
     <label>Take profit <input id="target" inputmode="decimal" required autocomplete="off"></label>
     <label>Quantity (empty: the app picks) <input id="qty" inputmode="decimal" autocomplete="off"></label>
     <label>Operator password <input id="token" type="password" required autocomplete="off"></label>
-    <button>Review</button>
+    <button>Review buy</button>
+    <button id="sell" type="button">Review sell all</button>
   </form>
   <p id="review" role="status"></p>
   <p id="choose" hidden><button id="confirm" type="button">Confirm pretend buy</button> <button id="cancel" type="button">Cancel</button></p>
@@ -61,15 +62,25 @@
 "use strict";
 const AMOUNT = /^(?=.*[1-9])[0-9]{1,12}([.][0-9]{1,10})?$/;
 
+function passwordProblem(password) {
+  if (!password) return "Type the operator password.";
+  if (!/^[\x20-\x7e]+$/.test(password)) return "The password has characters a request cannot carry (keyboard language?).";
+  return "";
+}
+
+const post = (url, password, body) => [url, { method: "POST",
+  headers: { Authorization: "Bearer " + password, "Content-Type": "application/json" }, body: JSON.stringify(body) }];
+
 // what Confirm will send, or a sentence saying what is wrong
 function buyRequest(symbol, stop, target, qty, password, requestId) {
   if (![stop, target].every((x) => AMOUNT.test(x)) || (qty && !AMOUNT.test(qty)))
     return "Type plain numbers above zero, such as 95000 or 0.5.";
-  if (!password) return "Type the operator password.";
-  if (!/^[\x20-\x7e]+$/.test(password)) return "The password has characters a request cannot carry (keyboard language?).";
-  return ["/paper/orders", { method: "POST",
-    headers: { Authorization: "Bearer " + password, "Content-Type": "application/json" },
-    body: JSON.stringify({ symbol, stop, target, qty: qty || null, request_id: requestId }) }];
+  return passwordProblem(password)
+    || post("/paper/orders", password, { symbol, stop, target, qty: qty || null, request_id: requestId });
+}
+
+function sellRequest(symbol, password, requestId) {
+  return passwordProblem(password) || post("/paper/sell", password, { symbol, request_id: requestId });
 }
 
 // the age is judged by this computer's clock, to warn only: the app decides with exchange time
@@ -84,6 +95,11 @@ function reviewText(symbol, ticker, stop, target, qty, now) {
   return "Buy " + (qty || "the largest size the risk rules allow of") + " " + symbol + " at market. Stop loss " + stop
     + ", take profit " + target + ". " + savedPrice(ticker, now)
     + " This is NOT the price you will get: the buy fills later, at a newer candle's price.";
+}
+
+function sellText(symbol) {
+  return "Sell ALL your " + symbol + " at market. Its stop loss, take profit and any waiting buy are cancelled at once."
+    + " The sell fills later, at a newer candle's price; until then the holding has no stop loss.";
 }
 </script>
 <script>
@@ -158,15 +174,21 @@ function dropReview(message) {
 }
 
 const field = (id) => document.getElementById(id).value.trim();
+function askToConfirm(request, what, text) {
+  if (typeof request === "string") return dropReview(request);
+  pending = request;
+  document.getElementById("confirm").textContent = "Confirm pretend " + what;
+  document.getElementById("review").textContent = text;
+  document.getElementById("choose").hidden = false;
+}
+
+document.getElementById("sell").onclick = () =>
+  askToConfirm(sellRequest(symbol, field("token"), crypto.randomUUID()), "sell", sellText(symbol));
 document.getElementById("buy").onsubmit = (event) => {
   event.preventDefault();
   const request = buyRequest(symbol, field("stop"), field("target"), field("qty"), field("token"), crypto.randomUUID());
-  if (typeof request === "string") return dropReview(request);
-  pending = request;
   const ticker = markets.find((m) => m.symbol === symbol)?.ticker;
-  document.getElementById("review").textContent =
-    reviewText(symbol, ticker, field("stop"), field("target"), field("qty"), Date.now());
-  document.getElementById("choose").hidden = false;
+  askToConfirm(request, "buy", reviewText(symbol, ticker, field("stop"), field("target"), field("qty"), Date.now()));
 };
 // a changed number is a different order: review it again
 document.getElementById("buy").oninput = () => dropReview("");

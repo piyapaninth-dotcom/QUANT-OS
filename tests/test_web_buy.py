@@ -1,4 +1,4 @@
-"""The web buy (D-049): same function and risk checks as the command, never placed twice."""
+"""The web buy and sell (D-049): same functions and checks as the command, never placed twice."""
 import json
 import re
 import shutil
@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine, event
 
 from tests.conftest import NOW
 from tests.test_paper_cli import MIN, candle, main, sm, state  # noqa: F401 - `sm` is a fixture
@@ -148,3 +149,125 @@ def test_an_overtaken_writer_cannot_place_a_second_buy(sm, migrated_db, monkeypa
     assert answers[1][0] == 200 and answers[1][1]["accepted"], answers
     assert count(sm) == 3  # one buy, and the journal still reconciles
     state(sm)
+
+
+def holding(sm, c):  # noqa: F811
+    """A filled pretend buy, placed through the web."""
+    assert c.post("/paper/orders", json=ORDER, headers=AUTH).json()["accepted"]
+    candle(sm, 0)
+    assert main(["update"], now=NOW + 2 * MIN) == 0
+
+
+SELL = {"symbol": "BTCUSDT", "request_id": "sell-0001"}
+
+
+def test_sell_all_happens_once_and_works_during_an_emergency_stop(sm, migrated_db):  # noqa: F811
+    with app(migrated_db) as c:
+        assert "no paper account" in c.post("/paper/sell", json=SELL, headers=AUTH).json()["detail"]
+        holding(sm, c)
+    with app(migrated_db, now=NOW + 2 * MIN) as c:
+        assert c.post("/paper/sell", json=SELL).status_code == 401
+        assert c.post("/paper/sell", json=SELL | {"qty": "1"}, headers=AUTH).status_code == 422
+        assert count(sm) == 3
+        assert c.post("/kill-switch/engage", json={"reason": "drill"}).status_code == 200
+        first = c.post("/paper/sell", json=SELL, headers=AUTH).json()
+        again = c.post("/paper/sell", json=SELL, headers=AUTH).json()
+        second = c.post("/paper/sell", json=SELL | {"request_id": "sell-0002"}, headers=AUTH).json()
+        other = c.post("/paper/sell", json=SELL | {"symbol": "ETHUSDT"}, headers=AUTH)
+    assert "sell order placed" in first["messages"][-1] and "already received" in again["messages"][0]
+    assert "already waiting" in second["messages"][-1]
+    assert other.status_code == 409 and "different order" in other.json()["detail"]
+    assert count(sm) == 4  # entry, stop, target, one sell
+    candle(sm, 2)  # the first candle after the sell was placed
+    assert main(["update"], now=NOW + 4 * MIN) == 0
+    assert [t["side"] for t in state(sm)[1]] == ["BUY", "SELL"]
+    with app(migrated_db, now=NOW + 4 * MIN) as c:
+        assert "already received" in c.post("/paper/sell", json=SELL, headers=AUTH).json()["messages"][0]
+        gone = c.post("/paper/sell", json=SELL | {"request_id": "sell-0003"}, headers=AUTH)
+    assert gone.status_code == 409 and "no position" in gone.json()["detail"] and count(sm) == 4
+
+
+def test_an_overtaken_writer_cannot_place_a_second_sell(sm, migrated_db, monkeypatch):  # noqa: F811
+    with app(migrated_db) as c:
+        holding(sm, c)
+    real, reached, go = cli._update, threading.Event(), threading.Event()
+
+    def held(*args):
+        real(*args)
+        if not reached.is_set():  # only the web sell waits; the command goes straight through
+            reached.set()
+            assert go.wait(30)
+
+    monkeypatch.setattr(cli, "_update", held)
+    answers = []
+
+    def web():
+        with app(migrated_db, now=NOW + 2 * MIN) as c:
+            r = c.post("/paper/sell", json=SELL, headers=AUTH)
+            answers.append((r.status_code, r.json()))
+
+    thread = threading.Thread(target=web)
+    thread.start()
+    assert reached.wait(30), answers
+    assert main(["sell", "BTCUSDT"], now=NOW + 2 * MIN) == 0
+    go.set()
+    thread.join(30)
+    assert answers[0][0] == 409 and "another writer" in answers[0][1]["detail"], answers
+    assert count(sm) == 4
+    state(sm)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_the_page_builds_a_sell_the_app_accepts(sm, migrated_db):  # noqa: F811
+    logic = re.search(r'<script id="logic">(.*?)</script>', PAGE.read_text("utf-8"), re.S).group(1)
+    script = logic + """
+console.log(JSON.stringify([sellText("BTCUSDT"), sellRequest("BTCUSDT", "op-secret", "request-0009"),
+  sellRequest("BTCUSDT", "", "i")]));"""
+    node = str(shutil.which("node"))  # our own script, on stdin
+    out = subprocess.run([node, "-"], input=script, capture_output=True, text=True,  # noqa: S603
+                         encoding="utf-8", check=True)
+    text, (url, options), no_password = json.loads(out.stdout)
+    assert "no stop loss" in text and "password" in no_password
+    with app(migrated_db) as c:
+        holding(sm, c)
+    with app(migrated_db, now=NOW + 2 * MIN) as c:
+        assert c.post(url, content=options["body"], headers=options["headers"]).json()["accepted"]
+
+
+def test_a_sell_that_fails_to_save_keeps_the_stop_and_target(sm, migrated_db):  # noqa: F811
+    with app(migrated_db) as c:
+        holding(sm, c)
+
+    def fail(conn, cursor, statement, *args):
+        if statement.startswith("INSERT INTO paper_journal_evidence"):  # halfway through the one transaction
+            raise OSError("disk full")
+
+    with app(migrated_db, now=NOW + 2 * MIN) as c:
+        event.listen(Engine, "before_cursor_execute", fail)
+        try:
+            assert c.post("/paper/sell", json=SELL, headers=AUTH).status_code == 409
+        finally:
+            event.remove(Engine, "before_cursor_execute", fail)
+        statuses = state(sm)[0]
+        assert count(sm) == 3 and statuses["sl"] == statuses["tp"] == "OPEN"
+        assert "sell order placed" in c.post("/paper/sell", json=SELL, headers=AUTH).json()["messages"][-1]
+
+
+def test_a_slow_or_partial_sell_stays_waiting_until_it_is_done(sm, migrated_db):  # noqa: F811
+    with app(migrated_db) as c:
+        holding(sm, c)
+    with app(migrated_db, now=NOW + 2 * MIN) as c:
+        assert "NO stop loss" in c.post("/paper/sell", json=SELL, headers=AUTH).json()["messages"][-1]
+
+    def held():
+        return sum(t["side"] == "SELL" for t in state(sm)[1]), [
+            o["status"] for o in orders_view(SqlJournal.load(sm), frozenset()) if o["order_id"].startswith("close:")]
+
+    assert main(["update"], now=NOW + 9 * MIN) == 0 and held() == (0, ["OPEN"])  # no newer price: nothing happens
+    candle(sm, 2, low="98000", volume="0.1")  # only 0.01 of the 0.019 can be taken; the price is under the old stop
+    assert main(["update"], now=NOW + 4 * MIN) == 0 and held() == (1, ["PARTIALLY_FILLED"])
+    with app(migrated_db, now=NOW + 4 * MIN) as c:
+        again = c.post("/paper/sell", json=SELL | {"request_id": "sell-0002"}, headers=AUTH).json()
+    assert "already waiting" in again["messages"][-1]
+    candle(sm, 3)
+    assert main(["update"], now=NOW + 5 * MIN) == 0 and held() == (2, ["FILLED"])
