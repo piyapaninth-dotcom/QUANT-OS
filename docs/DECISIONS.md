@@ -713,7 +713,9 @@ Limits: a clock moved backwards across an API restart, or a clock stepped by han
 `download` ends by fetching symbol rules and 24h tickers for BTCUSDT and ETHUSDT and storing them with the
 existing fenced writers. It runs after the candles so that a recorded provider restriction has already stopped the
 run. It uses the same REST permission and endpoints (D-038); nothing new is allowed. Tickers are a snapshot from
-the last run (`/api/v1/markets` reports `NOT_EVALUATED` freshness); the live stream does not refresh them.
+the last run (`/api/v1/markets` reports `NOT_EVALUATED` freshness). Since 2027-01 the live stream also refreshes the
+tickers (not the rules) every 10 s, over the same REST permission, because a pretend buy is refused on a price older than
+60 s and `download` cannot run beside the stream. A failed or refused refresh is reported and tried again.
 First real run 2026-12-26: 2 rule rows and 2 tickers stored, `/api/v1/markets` showed both, access revoked after.
 CoinGecko market cap and the order book are not fetched.
 

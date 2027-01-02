@@ -31,9 +31,11 @@ from tradeplat.market_data.lease import (
     CommitOutcomeUnknown,
     Lease,
     LeaseLost,
+    MetadataRefused,
     acquire,
     release,
     renew,
+    store_tickers_fenced,
 )
 from tradeplat.market_data.models import Exchange
 from tradeplat.market_data.network_binance import open_binance_session, open_binance_stream_permit
@@ -71,6 +73,7 @@ from tradeplat.market_data.trusted_clock import ClockRefusal, TrustedNow, truste
 
 PERMIT_EVERY_S = 10.0  # permission is re-checked and the lease renewed this often
 CLOCK_EVERY_S = 20.0  # also keeps the REST session's marker alive (it lives 60 s)
+TICKER_EVERY_S = 10.0  # a buy refuses a price over 60 s old
 SETTLE_MS = 5_000  # wait after a "closed" message before asking REST for that candle
 _STATUS = {429: RestrictionKind.RATE_LIMIT, 418: RestrictionKind.BAN, 451: RestrictionKind.GEO}
 
@@ -116,7 +119,7 @@ class _Runtime:
         self.adapter = BinanceSpotAdapter(http, local_ms=local_ms)
         self.history: TrustedNow | None = None
         self.offset: Any = None
-        self.next_clock = self.next_check = 0.0
+        self.next_clock = self.next_check = self.next_ticker = 0.0
         self.series: dict[str, _Series] = {}
         self.conn: Any = None
         self.reconnect_at = 0.0
@@ -130,6 +133,12 @@ class _Runtime:
             self.lease = renew(self.engine, self.lease)
             self.permit.check()
             self.next_check = now + PERMIT_EVERY_S
+        if now >= self.next_ticker:  # the price a pretend buy is checked against; candles alone do not move it
+            self.next_ticker = now + TICKER_EVERY_S
+            try:
+                store_tickers_fenced(self.engine, self.lease, self.adapter.tickers(ALLOWED_SYMBOLS))
+            except (ProviderUnavailable, MetadataRefused) as exc:  # a restriction is another error and stops us
+                self.say(f"price refresh failed ({type(exc).__name__}); trying again")
         if now >= self.next_clock:
             self.next_clock = now + CLOCK_EVERY_S
             try:
