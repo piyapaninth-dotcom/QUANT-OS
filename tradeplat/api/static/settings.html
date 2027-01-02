@@ -49,7 +49,7 @@ function settingsSections(s, h) {
         : [["Settings file", "missing or invalid"]]],
     ["Health now", ["Item", "Value"], [
       ["App", h.status === "ok" ? "ok" : "PROBLEM"], ["Database", h.db ? "readable" : "NOT readable"],
-      ["Emergency stop", h.kill_switch === null ? "unknown" : h.kill_switch ? "ON" : "off"],
+      ["Emergency stop", h.kill_switch === true ? "ON" : h.kill_switch === false ? "off" : "unknown"],
       ["Exchange clock", data.checked ? (data.trusted_time ? "known" : "not available, so price age is unknown")
         : "not checked"],
       ["Checked at", h.time]]],

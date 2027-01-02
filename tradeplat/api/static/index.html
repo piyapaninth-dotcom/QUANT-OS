@@ -20,6 +20,11 @@
   form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
   input { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
   section p { padding: 4px 0; color: #9aa0ac; }
+  #safety { display: flex; flex-wrap: wrap; gap: 6px 10px; margin: 0 0 8px; }
+  [data-state] { border: 1px solid #2c3242; border-radius: 4px; padding: 3px 8px; }
+  [data-state="on"] { background: #a12b2b; border-color: #a12b2b; color: #fff; font-weight: 600; }
+  [data-state="off"], [data-state="ok"] { border-color: #2ebd85; }
+  [data-state="unknown"], [data-state="warn"] { border: 1px dashed #f0b90b; color: #f0b90b; }
 </style>
 </head>
 <body>
@@ -45,6 +50,12 @@
 </section>
 <section aria-labelledby="buy-title">
   <h2 id="buy-title">Pretend buy and sell</h2>
+  <div id="safety">
+    <strong data-state="ok">PAPER ONLY: pretend money</strong>
+    <span id="stop-state" role="status">Emergency stop: checking…</span>
+    <span id="price-state">Price: loading…</span>
+    <span id="clock-state">Exchange clock: checking…</span>
+  </div>
   <p>Pretend money only. The same risk rules as the command line decide. Orders fill, and stop loss and take profit are checked, by themselves ONLY while the live price stream is running. Without it nothing happens until "paper.cli update" is run.</p>
   <form id="buy">
     <label>Stop loss <input id="stop" inputmode="decimal" required autocomplete="off"></label>
@@ -58,6 +69,7 @@
   <p id="choose" hidden><button id="confirm" type="button">Confirm pretend buy</button> <button id="cancel" type="button">Cancel</button></p>
 </section>
 <script src="/static/lightweight-charts.standalone.production.js"></script>
+<script src="/static/stop.js"></script>
 <script id="logic">
 "use strict";
 const AMOUNT = /^(?=.*[1-9])[0-9]{1,12}([.][0-9]{1,10})?$/;
@@ -83,10 +95,35 @@ function sellRequest(symbol, password, requestId) {
   return passwordProblem(password) || post("/paper/sell", password, { symbol, request_id: requestId });
 }
 
+// the same time the risk rules read
+const priceAt = (ticker) => ticker.exchange_time_ms ?? Date.parse(ticker.fetched_at);
+const clockTime = (ms) => new Date(ms).toISOString().slice(11, 19) + " UTC";
+
+// for the status panel. `lastRead` is set only when the newest request for prices failed
+function priceView(ticker, now, lastRead) {
+  if (lastRead !== undefined) return { state: "unknown", text: "! Price not updating: the app did not answer. "
+    + (lastRead ? "Last answer " + clockTime(lastRead) + "." : "No answer yet.") };
+  if (!ticker?.ask) return { state: "warn", text: "✕ No price saved: a buy will be refused." };
+  const at = priceAt(ticker), age = now - at;
+  if (!Number.isFinite(age)) return { state: "warn", text: "⚠ Price time unknown: do not rely on it." };
+  if (age < -5000) return { state: "warn", text: "⚠ Price time is in the future: check this computer's clock." };
+  // 60 s is the risk rules' limit (config/risk.toml); this computer's clock is used, so it only warns
+  return age > 60000
+    ? { state: "warn", text: "⚠ Price OLD (from " + clockTime(at) + "): a buy is likely to be refused." }
+    : { state: "ok", text: "✓ Price from " + clockTime(at) + " (" + Math.max(0, Math.round(age / 1000)) + " s old)" };
+}
+
+function clockView(health) {
+  const known = health?.market_data?.trusted_time;
+  if (known === true) return { state: "ok", text: "✓ Exchange clock known" };
+  if (known === false) return { state: "warn", text: "⚠ Exchange clock not known: buys and sells are refused." };
+  return { state: "unknown", text: "? Exchange clock UNKNOWN" };
+}
+
 // the age is judged by this computer's clock, to warn only: the app decides with exchange time
 function savedPrice(ticker, now) {
   if (!ticker?.ask) return "No price is saved, so the app will refuse this.";
-  const at = ticker.exchange_time_ms ?? Date.parse(ticker.fetched_at);
+  const at = priceAt(ticker);
   return "Saved price " + ticker.ask + " from " + new Date(at).toISOString().slice(0, 19).replace("T", " ") + " UTC."
     + (now - at > 60000 ? " OLD: over 1 minute, so the risk rules will refuse it. Run the download command." : "");
 }
@@ -119,7 +156,8 @@ const say = (text) => { document.getElementById("status").textContent = text; };
 const utc = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 
 async function getJson(url) {
-  const reply = await fetch(url);
+  // a request that hangs would freeze the refresh, and an old price would keep looking new
+  const reply = await fetch(url, { signal: AbortSignal.timeout(8000) });
   if (!reply.ok) throw new Error("the app answered " + reply.status);
   return reply.json();
 }
@@ -213,6 +251,15 @@ document.getElementById("confirm").onclick = async () => {
 };
 addEventListener("pagehide", () => { document.getElementById("buy").reset(); dropReview(""); });
 
+let lastRead = 0, failed = false;
+const showPrice = () => showState(document.getElementById("price-state"),
+  priceView(markets.find((m) => m.symbol === symbol)?.ticker, Date.now(), failed ? lastRead : undefined));
+async function showSafety() {
+  const health = await readHealth();
+  showState(document.getElementById("stop-state"), stopView(health));
+  showState(document.getElementById("clock-state"), clockView(health));
+}
+
 async function show(refresh = false) {
   const mine = ++asked;  // a slow earlier answer must not overwrite a newer choice
   buttons("symbols", markets.map((m) => m.symbol), symbol, (name) => { symbol = name; show(); });
@@ -224,6 +271,7 @@ async function show(refresh = false) {
     summarised = "";
     summaryText([], "", "");
   }
+  showPrice();
   const market = markets.find((m) => m.symbol === symbol);
   const latest = market?.timeframes.find((t) => t.timeframe === timeframe)?.latest_stored_open_ms;
   if (latest == null) return say("No " + symbol + " " + timeframe + " prices are stored yet. Run the download command.");
@@ -250,7 +298,16 @@ async function show(refresh = false) {
 
 async function load(refresh) {
   try {
-    markets = (await getJson("/api/v1/markets")).markets;
+    try {
+      markets = (await getJson("/api/v1/markets")).markets;
+      lastRead = Date.now();
+      failed = false;
+    } catch (error) {
+      failed = true;
+      showPrice();
+      throw error;
+    }
+    showPrice();
     if (!markets.length) return say("No prices are stored yet. Run the download command.");
     if (!markets.some((m) => m.symbol === symbol)) symbol = markets[0].symbol;
     await show(refresh);
@@ -261,6 +318,8 @@ async function load(refresh) {
   }
 }
 load(false);
+showSafety();
+setInterval(showSafety, 10000);  // the stop can be pressed in another window
 </script>
 </body>
 </html>
