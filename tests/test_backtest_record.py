@@ -108,7 +108,7 @@ def test_the_assumptions_record_the_values_actually_used(cfg):
 
 def test_versions_are_explicit_and_the_calmar_flag_survives_serialization(cfg):
     a = BacktestRunRecord.from_json(make(cfg).to_json()).data()
-    assert a["versions"] == {"record": 2, "dataset": 1, "split": 1, "runner": 2, "metrics": 3, "adapter": 1}
+    assert a["versions"] == {"record": 2, "dataset": 1, "split": 1, "runner": 2, "metrics": 3, "adapter": 2}
     assert a["in_sample"]["metrics"]["calmar_overflow"] is False
 
 

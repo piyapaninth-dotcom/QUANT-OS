@@ -10,7 +10,8 @@
 * Entry is a LIMIT at the upper entry-zone boundary rounded DOWN to the tick (no MARKET mode). The stop and the first
   take-profit are also rounded DOWN to the tick (a wider stop and a nearer target: both conservative). The levels must
   keep stop < entry < target and the entry must stay inside the zone, otherwise INVALID_LEVELS.
-* Size = the existing exact `max_quantity` for the risk budget; the adapter never lowers risk checks or replaces them:
+* Size = the existing exact `max_quantity` for the risk budget, made smaller when that would break the position or order
+  notional limit (to 95% of the limit, as a pretend buy does). The adapter never lowers risk checks or replaces them:
   min size, notional, exposure, cash, freshness and spread rules are judged by `submit_entry` and rejections are stored
   by the exchange. A size of zero steps gives ZERO_SIZE and no order.
 * Market inputs are NOT fabricated: bid/ask are the last close +/- half of a spread the CALLER declares in
@@ -64,7 +65,7 @@ from tradeplat.trading.sizing import floor_to_step, max_quantity
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MS = timedelta(milliseconds=1)
-ADAPTER_VERSION = 1  # bump when the signal-to-intent mapping changes a result
+ADAPTER_VERSION = 2  # bump when the signal-to-intent mapping changes a result; 2: size fits the limits
 _BUILDERS: dict[type, Callable[[Any, Any], TimeframeInputs]] = {TrendFollowingConfig: trend_inputs}
 
 
@@ -212,6 +213,12 @@ def signal_to_intent(signal: Signal, view: View, portfolio: PortfolioSnapshot, m
                            cfg.slippage_bps, r.step_size)
     except ValueError:
         return Diag.INVALID_LEVELS
+    # a close stop lets the risk budget buy more than one position may be: fit the limit instead of being refused
+    # exact Fractions: the caller's Decimal context is never used
+    cap = min(Fraction(cfg.max_order_notional_usdt),
+              Fraction(portfolio.equity) * Fraction(cfg.max_position_notional_pct) / 100)
+    steps = int(cap * Fraction(95, 100) / Fraction(entry) / Fraction(r.step_size))
+    qty = min(qty, exact_decimal(steps * Fraction(r.step_size)))
     if qty <= 0:
         return Diag.ZERO_SIZE
     fee, slip = Fraction(cfg.taker_fee_rate), Fraction(cfg.slippage_bps) / 10_000

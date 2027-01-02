@@ -35,7 +35,8 @@ decides, and every entry goes through `PaperExchange.submit_entry` (the risk eng
 
 Long only, one symbol, one timeframe. **Only the trend-following strategy can be backtested**; the other three have no
 input builder and are refused, as is a config needing a higher timeframe. Entry is a limit order; size comes from the
-risk budget; the risk engine can still reject. Bid/ask are the close plus/minus a spread the caller declares; the spread
+risk budget, made smaller when it would break the position or order limit (adapter version 2; results recorded under
+version 1 differ); the risk engine can still reject. Bid/ask are the close plus/minus a spread the caller declares; the spread
 is used only by the risk check (`spread_too_wide`), fills do not pay it, so results exclude any spread cost.
 
 ## Evaluation
