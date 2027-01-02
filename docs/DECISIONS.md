@@ -823,7 +823,8 @@ step shows the last saved price, not the price at submission.
 
 After the stream stored new candles it runs the same step as `paper.cli update` (`auto_update`), so waiting buys and
 sells fill and stops and targets are checked without anyone typing it. A failure is reported and tried again with the
-next candle; it never stops the stream. It writes to the account as one more journal writer: a web or command order
+next candle; it never stops the stream. A buy fill is refused inside the transaction that would save it when the emergency
+stop is on; a stop pressed while that save is running waits for it and takes effect after. It writes to the account as one more journal writer: a web or command order
 made in the same instant can be refused ("another writer") and has to be sent again, and the other way round the update
 waits for the next candle. Limits: nothing is checked while the stream or the computer is off; the whole account is
 rebuilt on each run, which will need caching once it is slow. Paper only.
