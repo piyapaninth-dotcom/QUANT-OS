@@ -28,10 +28,11 @@
   <a href="/lab">Strategy Lab</a>
   <a href="/settings">Settings</a>
 </header>
-<p>No real AI is connected: the comments below come from a pretend stand-in. Not advice.</p>
+<p>The app works out every number. The AI only picks from them and gives an opinion, which may be wrong. Not advice.</p>
 <form id="form">
   <label>Coin <select id="symbol"></select></label>
   <label>Candle length <select id="timeframe"></select></label>
+  <label>Operator password (only for real AI) <input id="token" type="password" autocomplete="off"></label>
   <button>Show report</button>
 </form>
 <p id="status" role="status">Loading…</p>
@@ -55,7 +56,7 @@ function reportSections(r, timeframe, now) {
     section("Facts (worked out by the app from stored candles)", r.verified_facts),
     section("Points up", r.bullish_factors),
     section("Points down", r.bearish_factors),
-    section("Pretend AI's opinion (not checked)",
+    section(r.provider === "claude" ? "Claude's opinion (not checked)" : "Pretend AI's opinion (not checked)",
       ["Market state: " + r.unverified_market_regime, ...r.unverified_commentary]),
     section("Sources (internal data IDs)", r.data_references),
   ];
@@ -71,7 +72,9 @@ const options = (id, names) => $(id).replaceChildren(...names.map((name) =>
   Object.assign(document.createElement("option"), { textContent: name })));
 
 async function get(url) {
-  const reply = await fetch(url, { cache: "no-store" });
+  const token = $("token").value;
+  const headers = token ? { Authorization: "Bearer " + token } : {};
+  const reply = await fetch(url, { headers, cache: "no-store" });
   if (reply.ok) return reply.json();
   const body = await reply.json().catch(() => ({}));
   throw new Error(body.detail || "the app answered " + reply.status);

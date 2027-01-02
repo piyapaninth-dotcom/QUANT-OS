@@ -14,7 +14,8 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import NamedTuple, Protocol
 
-from pydantic import Field, ValidationError
+import anthropic
+from pydantic import Field, SecretStr, ValidationError
 from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.orm import Session
 
@@ -31,6 +32,9 @@ from tradeplat.market_data.closure import DEFAULT_SETTLE_MS
 from tradeplat.market_data.models import Candle, Exchange
 
 WINDOW = 500
+AI_MODEL = "claude-opus-5-6"
+# bounds what one report can cost: thinking and the reply together
+AI_MAX_TOKENS = 8000
 _DATA = "DATA: "
 
 
@@ -113,6 +117,7 @@ class Report(Strict):
     unverified_commentary: list[str]
     data_until: datetime
     generated_at: datetime
+    provider: str = "fake"  # who wrote the unverified parts
 
 
 class Provider(Protocol):
@@ -129,10 +134,38 @@ class FakeProvider:
                            "commentary": ["PRETEND AI: no analysis was done."]})
 
 
-def provider_for(name: str) -> Provider:
-    if name != "fake":
-        raise ValueError(f"unknown AI provider {name!r}: only 'fake' exists so far")
-    return FakeProvider()
+class ClaudeProvider:
+    """Anthropic's API: paid, and the market facts leave this computer. Its reply is checked like any other."""
+
+    def __init__(self, api_key: SecretStr, **client_options: object) -> None:
+        self._client = anthropic.Anthropic(api_key=api_key.get_secret_value(), timeout=90.0, max_retries=1,
+                                           **client_options)  # type: ignore[arg-type]
+
+    def complete(self, prompt: str) -> str:
+        try:
+            reply = self._client.beta.messages.create(
+                model=AI_MODEL, max_tokens=AI_MAX_TOKENS, messages=[{"role": "user", "content": prompt}],
+                output_config={"effort": "low", "format": {
+                    "type": "json_schema", "schema": anthropic.transform_schema(Draft)}},
+                betas=["server-side-fallback-2026-07-01"], fallbacks="default")  # a declined request is re-run
+        except anthropic.AuthenticationError:
+            raise ReportRejected("Claude refused the API key: check ANTHROPIC_API_KEY") from None
+        except anthropic.APIError as e:  # never the message: it is someone else's text
+            raise ReportRejected(f"Claude gave no answer ({type(e).__name__}); check the credit balance and the "
+                                 "network") from None
+        if reply.stop_reason != "end_turn":
+            raise ReportRejected(f"Claude did not finish its answer ({reply.stop_reason})")
+        return next((b.text for b in reversed(reply.content) if b.type == "text"), "")
+
+
+def provider_for(name: str, api_key: SecretStr | None = None) -> Provider:
+    if name == "fake":
+        return FakeProvider()
+    if name != "claude":
+        raise ValueError(f"unknown AI provider {name!r}: use 'fake' or 'claude'")
+    if api_key is None or not api_key.get_secret_value().strip():
+        raise ReportRejected("AI_PROVIDER is claude but ANTHROPIC_API_KEY is empty")
+    return ClaudeProvider(api_key)
 
 
 def context_from(candles: Sequence[Candle]) -> Context:
@@ -225,7 +258,8 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings()
     try:
         context = load_context(create_engine(settings.database_url), args.symbol, Timeframe(args.timeframe))
-        report = research(context, provider_for(settings.ai_provider))
+        report = research(context, provider_for(settings.ai_provider, settings.anthropic_api_key))
+        report = report.model_copy(update={"provider": settings.ai_provider})
     except (ValueError, AnalyticsError) as e:
         print(f"no report: {e}")
         return 1
