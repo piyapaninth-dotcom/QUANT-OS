@@ -828,3 +828,12 @@ stop is on; a stop pressed while that save is running waits for it and takes eff
 made in the same instant can be refused ("another writer") and has to be sent again, and the other way round the update
 waits for the next candle. Limits: nothing is checked while the stream or the computer is off; the whole account is
 rebuilt on each run, which will need caching once it is slow. Paper only.
+
+## D-051: Claude can write the opinion part of the AI research (owner asked, 2027-01)
+
+`AI_PROVIDER=claude` sends the computed market facts to Anthropic (`claude-opus-5-6`, low effort, at most 8000 tokens
+a reply, official SDK). No account, position or order data is sent, and the model has no tools. Its reply goes through the
+same checks as the pretend provider's: the app writes every factual sentence. It costs money, so the route then needs the
+operator token and stops at 20 reports in 24 hours. A declined request is re-run on another model by Anthropic
+(`fallbacks="default"`). The default stays `fake`. Limits: the daily count is in memory and reset by a restart; the
+commentary is an unverified opinion; Anthropic keeps requests to this model for 30 days.

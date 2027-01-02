@@ -5,7 +5,7 @@ place a real order. v1 covers **spot** markets only, long-only, no leverage.
 
 **What works today:** stored Binance public market data, indicators and market structure, four research strategies, a
 backtester, a risk engine, a pretend exchange driven by a local command, and two read-only web pages (price chart,
-portfolio). **What does not:** user accounts, a real AI provider, news, anything that runs on a schedule, and most of
+portfolio). **What does not:** user accounts, news, anything that runs on a schedule, and most of
 the planned screens. The strategies are unproven research baselines. See [docs/ROADMAP.md](docs/ROADMAP.md) for the
 status of each milestone and [docs/DECISIONS.md](docs/DECISIONS.md) for why.
 
@@ -126,7 +126,7 @@ The API is published on `127.0.0.1:8000` only. The database has no published por
 | GET | `/api/v1/backtest` | – | Test trend following on stored candles; nothing is saved |
 | GET | `/health` | – | DB, mode, kill switch, risk config hash, market data freshness |
 | GET | `/api/v1/candles`, `/api/v1/markets` | – | Stored market data |
-| GET | `/api/v1/ai/report` | – | Research summary (pretend AI provider) |
+| GET | `/api/v1/ai/report` | – | Research summary (pretend AI by default; Claude with `AI_PROVIDER=claude`) |
 | GET | `/risk/config` | – | Current risk limits (read-only) |
 | POST | `/paper/orders` | operator token | Pretend market buy with a stop and target |
 | POST | `/paper/sell` | operator token | Sell the whole pretend holding of a symbol |

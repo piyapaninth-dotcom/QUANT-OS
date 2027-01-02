@@ -50,7 +50,7 @@ order is placed. One test at a time (429 otherwise); 409 with a reason when no t
 
 ## GET /api/v1/ai/report
 
-`?symbol=BTCUSDT&timeframe=1h`: the research summary of D-044, computed on request from stored candles and shown under the chart. Returns `verified_facts`, `bullish_factors`, `bearish_factors`, `data_references`, `unverified_market_regime`, `unverified_commentary`, `data_until`, `generated_at`. Errors: 400 and 503 as for candles; 409 `NO_REPORT` if there is nothing to report on. Read-only and open; only the pretend provider exists, and a paid one needs authentication and a budget first.
+`?symbol=BTCUSDT&timeframe=1h`: the research summary of D-044, computed on request from stored candles and shown under the chart. Returns `verified_facts`, `bullish_factors`, `bearish_factors`, `data_references`, `unverified_market_regime`, `unverified_commentary`, `data_until`, `generated_at`. Errors: 400 and 503 as for candles; 409 `NO_REPORT` if there is nothing to report on. Read-only. With `AI_PROVIDER=fake` (the default) it is open and free. With `AI_PROVIDER=claude` it needs the operator token (`Authorization: Bearer ...`) and answers 429 after 20 reports in 24 hours (counted in memory).
 
 ## GET /api/v1/candles
 

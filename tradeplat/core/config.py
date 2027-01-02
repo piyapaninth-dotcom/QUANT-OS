@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     # AI research provider only (Milestone 8). No exchange trading credentials exist in this app.
     anthropic_api_key: SecretStr | None = None
-    ai_provider: str = "fake"  # only the offline pretend provider exists so far
+    ai_provider: str = "fake"  # "fake" (offline, free) or "claude" (paid)
 
 
 class RiskConfig(BaseModel):

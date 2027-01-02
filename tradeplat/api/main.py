@@ -81,6 +81,7 @@ SECURITY_HEADERS = {
 
 # After this many wrong operator tokens within the window, protected routes answer 429, right token or not.
 MAX_WRONG_TOKENS, WRONG_TOKEN_WINDOW_S = 10, 60.0
+PAID_REPORTS_PER_DAY = 20
 
 # A plain number in text: no sign, exponent or float. Zero is refused by the buy itself.
 AMOUNT = r"^[0-9]{1,12}(\.[0-9]{1,10})?$"
@@ -302,18 +303,34 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         except CandleApiError as e:
             return _api_error(e)
 
+    # shortcut: counted in this process only and reset by a restart; store the count if that ever matters
+    paid_reports: deque[float] = deque()
+    paid_reports_lock = threading.Lock()
+
     @app.get("/api/v1/ai/report", response_model=Report)
     def ai_report(request: Request, symbol: str | None = None, timeframe: str | None = None,
-                  s: Session = db) -> Any:
+                  authorization: str = Header(default=""), s: Session = db) -> Any:
         """A research summary of stored candles, computed on request. Read-only: it cannot touch orders (D-004)."""
-        # shortcut: open and uncached, fine for the offline pretend provider; a paid one needs auth and a budget first
+        settings = request.app.state.settings
+        paid = settings.ai_provider == "claude"
+        if paid:  # it costs money: the operator only, and no more than the daily limit
+            operator(request, authorization)
         try:
             query = parse_query(exchange="binance", symbol=symbol, timeframe=timeframe, start_ms=0)
             engine = s.get_bind()
             if not isinstance(engine, Engine):
                 raise CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read")
             context = load_context(engine, query.symbol, query.timeframe)
-            return research(context, provider_for(request.app.state.settings.ai_provider))
+            provider = provider_for(settings.ai_provider, settings.anthropic_api_key)
+            if paid:
+                with paid_reports_lock:
+                    now = time.monotonic()
+                    while paid_reports and now - paid_reports[0] >= 86_400:
+                        paid_reports.popleft()
+                    if len(paid_reports) >= PAID_REPORTS_PER_DAY:
+                        raise HTTPException(429, f"the limit of {PAID_REPORTS_PER_DAY} AI reports a day is reached")
+                    paid_reports.append(now)  # counted before the call: a failed one may still have cost money
+            return research(context, provider).model_copy(update={"provider": settings.ai_provider})
         except CandleApiError as e:
             return _api_error(e)
         except DBAPIError:
