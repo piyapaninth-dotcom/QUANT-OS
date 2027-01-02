@@ -8,6 +8,9 @@ from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
 os.environ["APP_ENV"] = "test"
+# environment beats .env: a developer who switched the paid AI on must never pay for a test run
+os.environ["AI_PROVIDER"] = "fake"
+os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ["PGTZ"] = "UTC"  # some tests read raw timestamps and expect UTC, as on the CI server
 
 from tests.pg_guard import UnsafeTestDatabase, validate_test_postgres_url  # noqa: E402

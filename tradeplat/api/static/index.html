@@ -150,12 +150,12 @@ async function summary(mine, latest) {
   if (key === summarised) return;
   if (!summarised.startsWith(symbol + "," + timeframe + ",")) summaryText([], "", "Loading…");
   try {
-    const r = await getJson("/api/v1/ai/report?" + new URLSearchParams({ symbol, timeframe }));
+    const r = await getJson("/api/v1/ai/report?" + new URLSearchParams({ symbol, timeframe, facts_only: "true" }));
     if (mine !== asked) return;
     const lean = (text) => r.bullish_factors.includes(text) ? "▲ points up: "
       : r.bearish_factors.includes(text) ? "▼ points down: " : "";
     summaryText(r.verified_facts.map((text) => lean(text) + text),
-      "AI comment (not checked): " + r.unverified_commentary.join(" "),
+      "For an AI opinion, open AI Research.",
       "Facts are worked out by the app from candles up to " + utc(Date.parse(r.data_until)) + ". Not advice.");
     summarised = key;
   } catch (error) {

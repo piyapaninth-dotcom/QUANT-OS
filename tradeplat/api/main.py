@@ -309,10 +309,12 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
 
     @app.get("/api/v1/ai/report", response_model=Report)
     def ai_report(request: Request, symbol: str | None = None, timeframe: str | None = None,
-                  authorization: str = Header(default=""), s: Session = db) -> Any:
+                  facts_only: bool = False, authorization: str = Header(default=""), s: Session = db) -> Any:
         """A research summary of stored candles, computed on request. Read-only: it cannot touch orders (D-004)."""
         settings = request.app.state.settings
-        paid = settings.ai_provider == "claude"
+        # facts_only is for the chart, which asks by itself on every new candle: never the paid provider
+        name = "fake" if facts_only else settings.ai_provider
+        paid = name == "claude"
         if paid:  # it costs money: the operator only, and no more than the daily limit
             operator(request, authorization)
         try:
@@ -321,7 +323,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
             if not isinstance(engine, Engine):
                 raise CandleApiError(CandleApiCode.DATABASE_UNAVAILABLE, "the database could not be read")
             context = load_context(engine, query.symbol, query.timeframe)
-            provider = provider_for(settings.ai_provider, settings.anthropic_api_key)
+            provider = provider_for(name, settings.anthropic_api_key)
             if paid:
                 with paid_reports_lock:
                     now = time.monotonic()
@@ -330,7 +332,7 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
                     if len(paid_reports) >= PAID_REPORTS_PER_DAY:
                         raise HTTPException(429, f"the limit of {PAID_REPORTS_PER_DAY} AI reports a day is reached")
                     paid_reports.append(now)  # counted before the call: a failed one may still have cost money
-            return research(context, provider).model_copy(update={"provider": settings.ai_provider})
+            return research(context, provider).model_copy(update={"provider": name})
         except CandleApiError as e:
             return _api_error(e)
         except DBAPIError:
