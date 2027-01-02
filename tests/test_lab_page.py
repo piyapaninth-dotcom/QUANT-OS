@@ -86,7 +86,8 @@ def test_a_second_run_is_refused_while_one_is_running(app_db, monkeypatch):
     assert ask(client).status_code == 200  # free again
 
 
-def test_a_run_reports_both_periods_and_writes_nothing(app_db):
+def test_a_run_reports_both_periods_and_writes_nothing(app_db, monkeypatch):
+    monkeypatch.setattr("tradeplat.backtest.web.MAX_CANDLES", 500)  # the newest candles only, and a quick test
     client, engine = app_db
     rules(engine)
     seed(engine, range(600))

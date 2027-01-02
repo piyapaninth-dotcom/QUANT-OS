@@ -18,7 +18,7 @@ from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import make_sessionmaker
 from tradeplat.market_data import clock_file
 from tradeplat.market_data.backfill import ALLOWED_SYMBOLS, BackfillStatus, run_backfill_on
-from tradeplat.market_data.backfill_plan import HARD_MAX_REQUESTS
+from tradeplat.market_data.backfill_plan import HARD_MAX_REQUESTS, MAX_CANDLES_PER_REQUEST
 from tradeplat.market_data.closure import (
     MAX_ROUND_TRIP_MS,
     ClockMeasurementRejected,
@@ -45,6 +45,7 @@ from tradeplat.market_data.trusted_clock import ClockRefusal, trusted_now
 DAY_MS = 86_400_000
 MIN_CANDLES = 30  # so daily and weekly series get a usable history even for a short window
 MAX_DAYS = 11  # 11 days of 1m candles still fit in the backfill's 16 requests
+MAX_LONG_DAYS = 366  # with --timeframe, as long as the candles fit in those requests
 LEASE_NAME = "market_sync"
 
 
@@ -74,7 +75,7 @@ def _store_details(engine: Engine, lease: Lease, adapter: BinanceSpotAdapter, ou
 
 def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
              local_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
-             clock_path: Path | None = None) -> bool:
+             clock_path: Path | None = None, timeframes: Sequence[Timeframe] = tuple(Timeframe)) -> bool:
     """One pass over every series. True only when every series is complete."""
     lease = acquire(engine, LEASE_NAME, str(uuid.uuid4()), label="download")
     if isinstance(lease, AcquireRefusal):
@@ -92,7 +93,7 @@ def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
         now = min(first.effective_ms, ceiling - MAX_ROUND_TRIP_MS // 2)
         complete = True
         for symbol in ALLOWED_SYMBOLS:
-            for timeframe in Timeframe:
+            for timeframe in timeframes:
                 start, end = target(timeframe, now, days)
                 got = run_backfill_on(engine, lease, http, (Exchange.BINANCE, symbol, timeframe),
                                       target_start_ms=start, target_end_ms=end, local_ms=local_ms,
@@ -115,8 +116,16 @@ def download(engine: Engine, http: JsonGetter, days: int, out: TextIO, *,
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tradeplat.market_data.download",
                                      description="Download BTC/ETH candles and market details (Binance public data).")
-    parser.add_argument("--days", type=int, default=7, choices=range(1, MAX_DAYS + 1), metavar=f"1..{MAX_DAYS}")
+    parser.add_argument("--days", type=int, default=7, help=f"1..{MAX_DAYS}; up to {MAX_LONG_DAYS} with --timeframe")
+    parser.add_argument("--timeframe", choices=[t.value for t in Timeframe], help="fetch only this candle length")
     args = parser.parse_args(argv)
+    timeframes = (Timeframe(args.timeframe),) if args.timeframe else tuple(Timeframe)
+    longest = MAX_LONG_DAYS if args.timeframe else MAX_DAYS
+    if not 1 <= args.days <= longest:
+        parser.error(f"--days must be 1..{longest}")
+    limit = HARD_MAX_REQUESTS * MAX_CANDLES_PER_REQUEST
+    if args.timeframe and args.days * DAY_MS // timeframes[0].duration_ms > limit:
+        parser.error(f"that is more than {limit} candles: use fewer days or longer candles")
     engine = make_sessionmaker(Settings().database_url).kw["bind"]
     identity = read_identity()
     if identity is None:
@@ -124,7 +133,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         with open_binance_session(engine, identity) as http:
-            return 0 if download(engine, http, args.days, sys.stdout, clock_path=clock_file.PATH) else 1
+            return 0 if download(engine, http, args.days, sys.stdout, clock_path=clock_file.PATH,
+                                 timeframes=timeframes) else 1
     except ProviderError as exc:
         print(f"refused: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

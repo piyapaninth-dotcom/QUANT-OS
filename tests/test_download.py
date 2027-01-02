@@ -8,7 +8,7 @@ import pytest
 from tradeplat.core.timeframes import Timeframe
 from tradeplat.db import make_sessionmaker
 from tradeplat.market_data.clock_file import ClockFileTime
-from tradeplat.market_data.download import MIN_CANDLES, download, target
+from tradeplat.market_data.download import MIN_CANDLES, download, main, target
 from tradeplat.market_data.providers.binance.adapter import make_transport
 
 NOW = 1_797_000_000_000
@@ -84,3 +84,11 @@ def test_the_target_is_aligned_closed_and_never_tiny():
         start, end = target(tf, NOW, 1)
         assert tf.is_aligned(start) and tf.is_aligned(end) and end + tf.duration_ms <= NOW
         assert (end - start) // tf.duration_ms + 1 >= MIN_CANDLES
+
+
+@pytest.mark.parametrize("argv", [["--days", "12"], ["--timeframe", "1h", "--days", "367"],
+                                  ["--timeframe", "1m", "--days", "12"]])
+def test_too_long_a_download_is_refused_before_anything_is_contacted(argv, capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+    assert stop.value.code == 2 and "days" in capsys.readouterr().err

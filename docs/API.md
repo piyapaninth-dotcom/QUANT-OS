@@ -45,7 +45,7 @@ it moves only while the live command (or a download) is storing new closed candl
 ## GET /api/v1/backtest
 
 `symbol` and `timeframe` as for candles. Runs trend following with its default settings on the newest unbroken run of
-stored candles (200 to 500 needed and used), 70% earlier and 30% later, with pretend money. Nothing is saved and no
+stored candles (200 needed, the newest 3000 used; 3000 take about a minute), 70% earlier and 30% later, with pretend money. Nothing is saved and no
 order is placed. One test at a time (429 otherwise); 409 with a reason when no test can be made.
 
 ## GET /api/v1/ai/report

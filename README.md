@@ -66,6 +66,10 @@ most 24 hours.
 ```powershell
 .venv\Scripts\python -m tradeplat.market_data.download --days 1
 ```
+For a longer strategy test, fetch one candle length further back (stop the live stream first):
+```powershell
+.venv\Scripts\python -m tradeplat.market_data.download --timeframe 1h --days 125
+```
 
 `network_cli status` shows whether access is on; `revoke` switches it off. With Docker, the database is PostgreSQL
 already: start it as below, then put `docker compose run --rm api` in front of each command, with `python` instead of

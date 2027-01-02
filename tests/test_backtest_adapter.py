@@ -353,3 +353,13 @@ def test_the_market_snapshot_is_derived_from_published_bars_and_a_declared_sprea
     m = _market(v, BacktestMarket("BTCUSDT", rules(), D("10")))
     assert m.quote_volume_24h == D(24_000)  # the 24 bars that closed in the last 24 h: 100 x 10 each
     assert (m.bid, m.ask) == (D("99.95"), D("100.05"))  # 10 bps declared spread, half each side
+
+
+def test_the_strategy_reads_only_the_newest_candles(monkeypatch):
+    import tradeplat.backtest.adapter as adapter
+
+    view = views(path(FILL_THEN_STOP))[-1]
+    everything = view_to_context(view, "BTCUSDT", CONFIG)
+    monkeypatch.setattr(adapter, "LOOKBACK_BARS", len(everything.lower.close) - 5)
+    newest = view_to_context(view, "BTCUSDT", CONFIG)
+    assert list(newest.lower.close) == list(everything.lower.close)[5:]
