@@ -14,6 +14,10 @@
   input, button { background: #1b1f2a; color: inherit; border: 1px solid #2c3242; border-radius: 4px; padding: 4px 10px; }
   #engage { background: #a12b2b; border-color: #a12b2b; color: #fff; }
   #stop-state { font-size: 16px; font-weight: 600; }
+  [data-state] { border: 1px solid #2c3242; border-radius: 4px; padding: 3px 8px; }
+  [data-state="on"] { background: #a12b2b; border-color: #a12b2b; color: #fff; font-weight: 600; }
+  [data-state="off"], [data-state="ok"] { border-color: #2ebd85; }
+  [data-state="unknown"], [data-state="warn"] { border: 1px dashed #f0b90b; color: #f0b90b; }
   table { border-collapse: collapse; }
   th, td { text-align: left; padding: 3px 18px 3px 0; border-bottom: 1px solid #2c3242; }
   td { font-variant-numeric: tabular-nums; }
@@ -31,7 +35,7 @@
   <a href="/lab">Strategy Lab</a>
   <a href="/settings">Settings</a>
 </header>
-<p id="stop-state" role="status">Emergency stop: checking…</p>
+<p><span id="stop-state" role="status">Emergency stop: checking…</span></p>
 <form id="stop">
   <label>Reason <input id="reason" maxlength="500" size="36"></label>
   <button id="engage">Stop trading</button>
@@ -47,6 +51,7 @@
 <main id="account"></main>
 <main id="config"></main>
 <script src="/static/table.js"></script>
+<script src="/static/stop.js"></script>
 <script id="logic">
 "use strict";
 const PROBLEMS = {
@@ -100,7 +105,7 @@ function stopRequest(release, reason, password) {
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-let token = "", asked = 0, looked = 0;
+let token = "", asked = 0, looked = 0, sending = 0, sent = 0;
 
 const say = (id, text) => { $(id).textContent = text; };
 
@@ -118,26 +123,33 @@ function takePassword() {
 
 async function showStop() {
   const mine = ++looked;
-  let state = "UNKNOWN (the app or its database did not answer)";
-  try {
-    const health = await (await fetch("/health", { cache: "no-store" })).json();
-    if (health.kill_switch !== null) state = health.kill_switch ? "ON: trading is stopped" : "off";
-  } catch { /* stays unknown */ }
-  if (mine === looked) say("stop-state", "Emergency stop: " + state);
+  const view = stopView(await readHealth());
+  if (mine === looked) showState($("stop-state"), view);
 }
 
 async function setStop(release) {
   takePassword();
   const request = stopRequest(release, $("reason").value, token);
   if (typeof request === "string") return say("stop-result", request);
-  say("stop-result", "Sending…");
+  say("stop-result", "Sending… waiting for the app to confirm.");
+  // Release cannot be pressed twice. Stop is never disabled: stopping twice is harmless, being unable to is not.
+  sending++;
+  $("release").disabled = true;
+  // an older request answering late must not overwrite what the newest one said
+  const mine = ++sent, report = (text) => { if (mine === sent) say("stop-result", text); };
   try {
-    const reply = await fetch(...request);
-    if (!reply.ok) throw new Error(PROBLEMS[reply.status] || "The app answered " + reply.status + ".");
-    say("stop-result", release ? "Stop released. Buys placed before the stop stay cancelled." : "Stop recorded.");
-    $("reason").value = "";
-  } catch (error) {
-    say("stop-result", "NOT DONE: " + error.message + " Check the state above.");
+    const [url, options] = request;
+    const reply = await fetch(url, { ...options, signal: AbortSignal.timeout(8000) });
+    if (reply.ok) {
+      report(release ? "Stop released. Buys placed before the stop stay cancelled." : "Stop recorded.");
+      $("reason").value = "";
+    } else {
+      report("NOT DONE: " + (PROBLEMS[reply.status] || "The app answered " + reply.status + "."));
+    }
+  } catch {
+    report("NOT CONFIRMED: no answer came. It may or may not have happened. Check the state above.");
+  } finally {
+    if (--sending === 0) $("release").disabled = false;
   }
   await showStop();
 }

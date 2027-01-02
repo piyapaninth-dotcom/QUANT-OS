@@ -43,3 +43,19 @@ console.log(JSON.stringify([reportSections(r, "1h", Date.parse(r.data_until) + 6
     assert sections[0][2][1] == ["Up to date."] and old.startswith("OLD DATA")
     assert sections[1][2] == [[fact] for fact in report["verified_facts"]]
     assert ["PRETEND AI: no analysis was done."] in sections[4][2] and "undefined" not in out.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_a_press_that_may_cost_money_says_so():
+    logic = re.search(r'<script id="logic">(.*?)</script>', PAGE.read_text("utf-8"), re.S).group(1)
+    script = logic + """
+console.log(JSON.stringify([["fake", "claude", undefined, "other"].map(providerView),
+  failedText("x", true), failedText("x", false), failedText("x", true, 401), failedText("x", true, 409)]));"""
+    node = str(shutil.which("node"))  # our own script, on stdin
+    out = subprocess.run([node, "-"], input=script, capture_output=True, text=True,  # noqa: S603
+                         encoding="utf-8", check=True)
+    views, paid, free, wrong_password, rejected = json.loads(out.stdout)
+    assert [v["paid"] for v in views] == [False, True, True, False]
+    assert "paid" in views[1]["button"] and "may cost money" in views[2]["button"]
+    assert "may have been charged" in paid and "charged" not in free
+    assert "charged" not in wrong_password and "charged" in rejected

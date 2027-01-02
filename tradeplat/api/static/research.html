@@ -33,8 +33,10 @@
   <label>Coin <select id="symbol"></select></label>
   <label>Candle length <select id="timeframe"></select></label>
   <label>Operator password (only for real AI) <input id="token" type="password" autocomplete="off"></label>
-  <button>Show report</button>
+  <button id="show" disabled>Show report</button>
+  <button type="button" id="forget">Forget password</button>
 </form>
+<p id="cost">Checking which AI is switched on…</p>
 <p id="status" role="status">Loading…</p>
 <main id="report"></main>
 <script src="/static/table.js"></script>
@@ -47,6 +49,23 @@ function age(dataUntil, timeframe, now) {
   return now - Date.parse(dataUntil) > LENGTH_MS[timeframe] + 60000
     ? "OLD DATA: newer candles are missing. This report does not describe the market now." : "Up to date.";
 }
+
+// what one press will do, said before it is pressed. `name` is the app's own setting; undefined: not known
+function providerView(name) {
+  if (name === "fake") return { button: "Show report (free, pretend AI)", paid: false,
+    note: "Pretend AI: no real analysis, no charge, nothing leaves this computer." };
+  if (name === "claude") return { button: "Ask Claude (paid)", paid: true,
+    note: "Claude is switched on: each press may charge your Anthropic account, and the market facts leave this "
+      + "computer." };
+  if (name === undefined) return { button: "Show report (may cost money)", paid: true,
+    note: "The app did not say which AI is switched on, so a press may cost money." };
+  return { button: "Show report", paid: false, note: "The AI setting is not one the app knows: no report can be made." };
+}
+
+// the app answers 400, 401 and 429 before it asks any AI; no status means no answer came back at all
+const failedText = (message, paid, status) => "No report: " + message
+  + (paid && ![400, 401, 429].includes(status)
+    ? " This attempt may have been charged. Pressing again makes a new request." : "");
 
 function reportSections(r, timeframe, now) {
   const section = (title, lines) => [title, ["Text"], lines.map((line) => [line])];
@@ -65,19 +84,17 @@ function reportSections(r, timeframe, now) {
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-let asked = 0;
+let asked = 0, busy = false, token = "", shownProvider;
 
 const say = (text) => { $("status").textContent = text; };
 const options = (id, names) => $(id).replaceChildren(...names.map((name) =>
   Object.assign(document.createElement("option"), { textContent: name })));
 
-async function get(url) {
-  const token = $("token").value;
-  const headers = token ? { Authorization: "Bearer " + token } : {};
-  const reply = await fetch(url, { headers, cache: "no-store" });
+async function get(url, options = {}) {
+  const reply = await fetch(url, { cache: "no-store", ...options });
   if (reply.ok) return reply.json();
   const body = await reply.json().catch(() => ({}));
-  throw new Error(body.detail || "the app answered " + reply.status);
+  throw Object.assign(new Error(body.detail || "the app answered " + reply.status), { status: reply.status });
 }
 
 function clear(message) {
@@ -86,30 +103,79 @@ function clear(message) {
   say(message);
 }
 
+async function readProvider() {
+  let name;
+  try {
+    name = (await get("/api/v1/system/status", { signal: AbortSignal.timeout(8000) })).ai_provider;
+  } catch { /* stays unknown */ }
+  const view = providerView(name);
+  $("show").textContent = view.button;
+  $("cost").textContent = view.note;
+  return { name, paid: view.paid };
+}
+
+function hold(on) {
+  busy = on;
+  $("show").disabled = on;
+}
+
+// shortcut: stops double presses on this page only; two tabs or a reload still ask twice (the app caps paid
+// reports at 20 a day). Deduplicate in the app if that is not enough.
 $("form").onsubmit = async (event) => {
   event.preventDefault();
+  if (busy) return;
+  hold(true);
   const symbol = $("symbol").value, timeframe = $("timeframe").value;
+  token = $("token").value.trim() || token;
+  $("token").value = "";
   clear("Loading…");
   const mine = asked;
+  let paid = false;
   try {
-    const r = await get("/api/v1/ai/report?" + new URLSearchParams({ symbol, timeframe }));
-    if (mine !== asked) return;
+    const now = await readProvider();  // the setting can change while the page is open
+    if (now.name !== shownProvider) {
+      shownProvider = now.name;
+      return say("The AI setting changed. Read the note above, then press again.");
+    }
+    if (mine !== asked) return say("Nothing was sent. Press the button for a report.");
+    paid = now.paid;
+    say(paid ? "Waiting for the AI. This can take a few minutes; do not reload." : "Loading…");
+    // The password goes only with a press that said it may cost money: if the app was restarted with Claude in
+    // between, a "free" press is refused instead of charged. 5 minutes is longer than the app's own worst case
+    // (two tries of 90 s); giving up does not stop any spending, it only frees the button.
+    const r = await get("/api/v1/ai/report?" + new URLSearchParams({ symbol, timeframe }),
+      { headers: paid && token ? { Authorization: "Bearer " + token } : {}, signal: AbortSignal.timeout(300000) });
+    if (mine !== asked) return say("The coin or candle length changed, so that report was not shown.");
     $("report").replaceChildren(...reportSections(r, timeframe, Date.now()).map(table));
     say(symbol + " " + timeframe + ". Press the button to read again.");
   } catch (error) {
-    if (mine === asked) say("No report: " + error.message);
+    say(failedText(error.message, paid, error.status));  // said even after a change of coin: money may have been spent
+  } finally {
+    hold(false);
   }
 };
+
+function forget() {
+  token = "";
+  $("token").value = "";
+}
+$("forget").onclick = () => { forget(); say("Password forgotten."); };
+addEventListener("pagehide", () => { forget(); $("report").replaceChildren(); });
 // an old report never stays beside a new choice
-$("symbol").onchange = $("timeframe").onchange = () => clear("Press Show report.");
+$("symbol").onchange = $("timeframe").onchange = () => clear(busy ? "Still waiting for the last request…"
+  : "Press the button for a report.");
 
 options("timeframe", Object.keys(LENGTH_MS));
 $("timeframe").value = "1h";
 // shortcut: the first 200 coins only; follow next_cursor if more are ever stored
 get("/api/v1/markets?limit=200").then((page) => {
   options("symbol", page.markets.map((m) => m.symbol));
-  say(page.markets.length ? "Press Show report." : "No prices are stored yet. Run the download command.");
+  say(page.markets.length ? "Press the button for a report." : "No prices are stored yet. Run the download command.");
 }).catch((error) => say("Could not load the coins: " + error.message));
+readProvider().then((now) => {
+  shownProvider = now.name;
+  hold(false);
+});
 </script>
 </body>
 </html>
