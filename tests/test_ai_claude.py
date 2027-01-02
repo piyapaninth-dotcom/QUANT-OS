@@ -62,7 +62,14 @@ def test_the_provider_is_chosen_by_name_and_claude_needs_a_key():
 def test_a_paid_report_needs_the_operator_and_stops_at_the_daily_limit(tmp_path, monkeypatch):
     url = migrate(f"sqlite:///{tmp_path / 'a.db'}")
     add(create_engine(url), range(3))
-    monkeypatch.setattr(main, "provider_for", lambda *_: FakeProvider())  # never the real one
+    asked = []
+
+    class Counted(FakeProvider):
+        def complete(self, prompt):
+            asked.append(1)
+            return super().complete(prompt)
+
+    monkeypatch.setattr(main, "provider_for", lambda *_: Counted())  # never the real one
     monkeypatch.setattr(main, "PAID_REPORTS_PER_DAY", 2)
     settings = Settings(_env_file=None, app_env="test", database_url=url, ai_provider="claude",
                         anthropic_api_key=KEY, operator_token=TOKEN)
@@ -74,6 +81,9 @@ def test_a_paid_report_needs_the_operator_and_stops_at_the_daily_limit(tmp_path,
         assert ask("").status_code == 401 and ask("wrong").status_code == 401
         assert [ask().status_code for _ in range(3)] == [200, 200, 429]
         assert "a day" in ask().json()["detail"]
+        bad = client.get("/api/v1/ai/report", params={"symbol": "x", "timeframe": "1h"},
+                         headers={"Authorization": f"Bearer {TOKEN}"})
+        assert bad.status_code == 400 and len(asked) == 2  # 401, 400 and 429 never reach the AI
 
 
 def test_a_broken_reply_is_rejected_whole():
