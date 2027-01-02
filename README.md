@@ -124,6 +124,7 @@ The API is published on `127.0.0.1:8000` only. The database has no published por
 | GET | `/api/v1/ai/report` | – | Research summary (pretend AI provider) |
 | GET | `/risk/config` | – | Current risk limits (read-only) |
 | POST | `/paper/orders` | operator token | Pretend market buy with a stop and target |
+| POST | `/paper/sell` | operator token | Sell the whole pretend holding of a symbol |
 | POST | `/kill-switch/engage` | – (token optional) | Stop all new trading. Body `{"reason": "..."}` |
 | POST | `/kill-switch/release` | operator token | Resume. Body `{"reason": "..."}` |
 | GET | `/paper/orders`, `/paper/orders/{id}`, `/paper/trades`, `/paper/reconciliation` | operator token | Pretend orders and trades |

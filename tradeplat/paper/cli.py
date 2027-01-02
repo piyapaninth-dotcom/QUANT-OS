@@ -255,6 +255,29 @@ def place_buy(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, a:
     return 0
 
 
+def place_sell(sm: sessionmaker[Session], cfg: RiskConfig, paper: PaperConfig, symbol: str, timeframe: str,
+               now: datetime, say: Say = print, request_id: str | None = None) -> None:
+    """The one way a holding is sold: all of it, at market, on a later candle; its stop and target are cancelled at
+    once. A caller's `request_id` sells at most once and never carries another symbol."""
+    action_id = uuid.uuid4().hex[:16] if request_id is None else f"web-{request_id}"
+    ex = _open(sm, cfg, paper, now)
+    wanted = f"close:{symbol}:{action_id}"
+    if wanted in ex.orders:
+        say("this request was already received; nothing new was placed. See the Portfolio page for its current state.")
+        return
+    if any(oid.startswith("close:") and oid.endswith(f":{action_id}") for oid in ex.orders):
+        raise Refused("this request id was already used for a different order")
+    _update(sm, ex, Timeframe(timeframe), now, say)
+    order = ex.close_position(symbol, now, action_id=action_id, actor=LOCAL_OPERATOR)
+    if order.order_id != wanted:
+        say(f"a sell of {symbol} is already waiting; nothing new was placed. It fills when newer prices are stored: "
+            "download prices, then run `update`.")
+        return
+    _note(sm, "paper_sell", say, symbol=symbol)
+    say(f"sell order placed for {symbol}. Until it fills there is NO stop loss. It fills when a newer price is stored: "
+        "download prices, then run `update`.")
+
+
 def _amount(text: str) -> Decimal:
     try:
         value = Decimal(text)
@@ -313,14 +336,13 @@ def main(argv: list[str] | None = None, *, clock: TrustedTimeProvider | None = N
                                       if o["status"] in LIVE]
             print(json.dumps(view, indent=2))
             return 0
+        if a.command == "sell":
+            place_sell(sm, cfg, paper, a.symbol, a.timeframe, now)
+            return 0
         ex = _open(sm, cfg, paper, now)
         _update(sm, ex, Timeframe(a.timeframe), now)
         if a.command == "cancel":
             _cancel(sm, ex, a.order_id, now)
-        elif a.command == "sell":
-            ex.close_position(a.symbol, now, action_id=uuid.uuid4().hex[:16], actor=LOCAL_OPERATOR)
-            _note(sm, "paper_sell", symbol=a.symbol)
-            print(f"sell order placed for {a.symbol}; it fills on a later stored candle: run `update`")
         return 0
     except (ValueError, RuntimeError, JournalError, OSError) as e:  # RuntimeError: outdated schema
         print(f"refused: {e}")

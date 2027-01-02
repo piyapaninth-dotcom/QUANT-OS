@@ -54,7 +54,7 @@ from tradeplat.market_data.candle_api import (
 from tradeplat.market_data.clock_file import ClockFileTime
 from tradeplat.market_data.health import TrustedTimeProvider, market_data_health, no_trusted_time, unchecked
 from tradeplat.market_data.markets_api import MarketsPage, parse_markets_query, read_markets_page
-from tradeplat.paper.cli import Refused, place_buy
+from tradeplat.paper.cli import Refused, place_buy, place_sell
 from tradeplat.paper.history import correlation_view, drawdown_view
 from tradeplat.paper.journal import JournalError
 from tradeplat.paper.journal_sql import SqlJournal
@@ -445,36 +445,52 @@ def create_app(settings: Settings | None = None, trusted_time: TrustedTimeProvid
         qty: str | None = Field(default=None, pattern=AMOUNT)
         request_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,40}$")  # the same id is never placed twice
 
-    # shortcut: one buy at a time in this process; the journal's writer fence covers other processes
-    buying = threading.Lock()
+    class Sell(BaseModel):
+        model_config = {"extra": "forbid"}
+        symbol: str = Field(pattern=r"^[A-Z0-9]{5,20}$")
+        request_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,40}$")
+
+    # shortcut: one paper order at a time in this process; the journal's writer fence covers other processes
+    ordering = threading.Lock()
+
+    def paper_action(run: Callable[[datetime], Any]) -> Any:
+        """A change to the paper account: trusted exchange time, one at a time, refusals as 409."""
+        time_now = trusted_time()
+        if not isinstance(time_now, int):
+            raise HTTPException(409, "no trusted exchange time (older than 10 minutes, or none): run the download "
+                                     "command first")
+        with ordering:
+            try:
+                return run(datetime.fromtimestamp(time_now / 1000, UTC))
+            except Refused as e:
+                raise HTTPException(409, str(e)) from None
+            except (ValueError, RuntimeError, JournalError, OSError) as e:
+                log.warning("web order refused: %s", type(e).__name__)
+                raise HTTPException(409, f"refused: {e}") from None
+            except DBAPIError as e:
+                log.error("web order: database error %s", type(e).__name__)
+                raise HTTPException(503, "the database could not be used") from None
 
     @app.post("/paper/orders")
     def paper_buy(body: Buy, request: Request, c: PaperConfig = Depends(paper_config)) -> Any:
         """A pretend market buy, by the same function and risk checks as `paper.cli buy` (D-049). Fills on a later
         candle."""
-        time_now = trusted_time()
-        if not isinstance(time_now, int):
-            raise HTTPException(409, "no trusted exchange time (older than 10 minutes, or none): run the download "
-                                     "command first")
         # 10000 is the command's own starting cash, used only if no account exists yet
         order = argparse.Namespace(symbol=body.symbol, stop=Decimal(body.stop), target=Decimal(body.target),
                                    qty=None if body.qty is None else Decimal(body.qty), cash=Decimal(10_000),
                                    timeframe="1m")
         messages: list[str] = []
-        with buying:
-            try:
-                code = place_buy(request.app.state.sessions, request.app.state.risk, c, order,
-                                 datetime.fromtimestamp(time_now / 1000, UTC), messages.append,
-                                 body.request_id)
-            except Refused as e:
-                raise HTTPException(409, str(e)) from None
-            except (ValueError, RuntimeError, JournalError, OSError) as e:
-                log.warning("web buy refused: %s", type(e).__name__)
-                raise HTTPException(409, f"refused: {e}") from None
-            except DBAPIError as e:
-                log.error("web buy: database error %s", type(e).__name__)
-                raise HTTPException(503, "the database could not be used") from None
+        code = paper_action(lambda now: place_buy(request.app.state.sessions, request.app.state.risk, c, order, now,
+                                                  messages.append, body.request_id))
         return {"accepted": code == 0, "messages": messages}
+
+    @app.post("/paper/sell")
+    def paper_sell(body: Sell, request: Request, c: PaperConfig = Depends(paper_config)) -> Any:
+        """Sell the whole pretend holding of a symbol, by the same function as `paper.cli sell` (D-049)."""
+        messages: list[str] = []
+        paper_action(lambda now: place_sell(request.app.state.sessions, request.app.state.risk, c, body.symbol, "1m",
+                                            now, messages.append, body.request_id))
+        return {"accepted": True, "messages": messages}
 
     @app.get("/paper/portfolio")
     def paper_portfolio(request: Request, c: PaperConfig = Depends(paper_config),
