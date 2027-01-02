@@ -93,3 +93,22 @@ def test_a_rate_limit_or_a_timeout_gives_no_report():
     with pytest.raises(ReportRejected, match="APITimeoutError") as refused:
         provider.complete("x")
     assert "SECRET-TEXT" not in str(refused.value)
+
+
+def test_the_chart_summary_is_free_even_with_claude_switched_on(tmp_path, monkeypatch):
+    url = migrate(f"sqlite:///{tmp_path / 'c.db'}")
+    add(create_engine(url), range(3))
+    asked = []
+    monkeypatch.setattr(main, "provider_for", lambda name, *_: asked.append(name) or FakeProvider())
+    settings = Settings(_env_file=None, app_env="test", database_url=url, ai_provider="claude",
+                        anthropic_api_key=KEY, operator_token=TOKEN)
+    with TestClient(main.create_app(settings)) as client:
+        out = client.get("/api/v1/ai/report",
+                         params={"symbol": "BTCUSDT", "timeframe": "1h", "facts_only": "true"})
+        assert 'facts_only: "true"' in client.get("/").text
+    assert out.status_code == 200 and out.json()["provider"] == "fake" and asked == ["fake"]
+
+
+def test_a_real_call_from_a_test_is_refused():
+    with pytest.raises(ReportRejected, match="APIConnectionError"):
+        ClaudeProvider(KEY).complete("x")  # the ordinary client: conftest's network block stops it
