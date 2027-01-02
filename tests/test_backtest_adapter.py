@@ -147,6 +147,16 @@ def test_the_intent_carries_provenance_levels_size_and_expiry(cfg):
     assert p.estimated_risk <= D(50)
 
 
+def test_a_close_stop_is_sized_to_the_position_limit_and_accepted(cfg):
+    v, s = signal_at()
+    out = signal_to_intent(tampered(s, stop_loss=D("109.00")), v, portfolio(), mkt(), cfg)
+    notional = out.proposal.proposed_position_size * out.proposal.proposed_entry
+    assert D(1890) < notional <= D(1900)  # 95 % of the 20 % position limit; the risk budget alone would buy over 9000
+    decision, order = fresh(cfg).submit_entry(out.proposal, out.market, kind=out.kind, now=v.now, marks={},
+                                              expires_at=out.expires_at)
+    assert decision.approved and order is not None, decision.violations
+
+
 def test_confidence_never_changes_the_size(cfg):
     v, s = signal_at()
     low = copy.copy(s)
